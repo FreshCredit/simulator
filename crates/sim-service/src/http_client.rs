@@ -88,3 +88,16 @@ pub async fn read_bounded_text(
     String::from_utf8(bytes)
         .map_err(|e| BoundedBodyError(format!("HTTP response body is not valid UTF-8: {e}")))
 }
+
+/// Stream-read and JSON-deserialize an HTTP response body up to `max_bytes`.
+///
+/// # Errors
+/// Returns an error if the body exceeds `max_bytes`, transport fails, or JSON decoding fails.
+pub async fn read_bounded_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, BoundedBodyError> {
+    let bytes = read_bounded_bytes(response, max_bytes).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| BoundedBodyError(format!("Failed decoding bounded JSON response: {e}")))
+}
