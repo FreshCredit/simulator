@@ -11,11 +11,17 @@ use serde_json::{json, Value};
 /// Metadata describing an interactively evaluable research battery
 #[derive(Debug, Clone, Serialize)]
 pub struct BatterySummary {
+    /// Unique battery identifier
     pub id: &'static str,
+    /// Human-readable battery title
     pub name: &'static str,
+    /// Associated paper or theorem reference
     pub paper: &'static str,
+    /// Verified empirical verdict
     pub verdict_v45: &'static str,
+    /// Summary of what the battery evaluates
     pub description: &'static str,
+    /// Default JSON parameters for live evaluation
     pub default_params: Value,
 }
 
@@ -104,8 +110,10 @@ pub async fn list_batteries() -> impl IntoResponse {
     Json(json!({ "count": catalog.len(), "batteries": catalog }))
 }
 
+/// Request payload for evaluating a live battery preset
 #[derive(Debug, Deserialize, Default)]
 pub struct BatteryEvalRequest {
+    /// Parameter overrides merged over the battery defaults
     #[serde(default)]
     pub params: Value,
 }

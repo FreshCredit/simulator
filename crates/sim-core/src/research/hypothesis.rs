@@ -102,6 +102,23 @@ pub struct HypothesisConfig {
     pub max_hypotheses: usize,
     /// auto promote.
     pub auto_promote: bool,
+    /// Benjamini-Hochberg false discovery rate level $q \in (0, 1)$.
+    #[serde(default = "default_fdr_q")]
+    pub fdr_q: f32,
+    /// Assumed effective sample size $n$ when caller passes summary correlations without explicit $n$.
+    #[serde(default = "default_sample_size")]
+    pub sample_size: usize,
+    /// Use Benjamini-Yekutieli (2001) harmonic correction for arbitrarily dependent test matrices.
+    #[serde(default)]
+    pub fdr_arbitrary_dependence: bool,
+}
+
+const fn default_fdr_q() -> f32 {
+    0.05
+}
+
+const fn default_sample_size() -> usize {
+    30
 }
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -112,6 +129,9 @@ impl Default for HypothesisConfig {
             min_observations: 5,
             max_hypotheses: 100,
             auto_promote: true,
+            fdr_q: 0.05,
+            sample_size: 30,
+            fdr_arbitrary_dependence: false,
         }
     }
 }
@@ -139,37 +159,86 @@ impl HypothesisGenerator {
         }
     }
 
-    /// Generate hypotheses from correlation matrix
+    /// Generate hypotheses from correlation matrix with Benjamini-Hochberg FDR control.
     pub fn generate_from_correlations(
         &mut self,
         correlations: &[(String, String, f32)],
         tick: u64,
     ) -> Vec<Hypothesis> {
-        let mut new_hypotheses = Vec::new();
+        let n = self.config.sample_size.max(4);
+        self.generate_from_correlations_with_n(correlations, tick, n)
+    }
 
-        for (var_a, var_b, corr) in correlations {
-            if !corr.is_finite() || corr.abs() < self.config.correlation_threshold {
+    /// Exact two-tailed Student-$t$ p-value for Pearson correlation $r$ at sample size $n \ge 4$ via $T^2 \sim F(1, n-2)$.
+    #[must_use]
+    pub fn correlation_p_value(r: f32, n: usize) -> f32 {
+        if !r.is_finite() || n < 4 {
+            return 1.0;
+        }
+        let r_abs = f64::from(r.abs()).min(0.999_999_9);
+        if r_abs >= 0.999_999 {
+            return 0.0;
+        }
+        let df = (n - 2) as f64;
+        let t_sq = df * (r_abs * r_abs) / (1.0 - r_abs * r_abs);
+        crate::wetlab_calibration::f_distribution_p_value(t_sq, 1.0, df) as f32
+    }
+
+    /// Generate hypotheses from correlations with sample-size p-values & BH/BY FDR control.
+    pub fn generate_from_correlations_with_n(
+        &mut self,
+        correlations: &[(String, String, f32)],
+        tick: u64,
+        sample_size: usize,
+    ) -> Vec<Hypothesis> {
+        let valid: Vec<(&String, &String, f32, f32)> = correlations
+            .iter()
+            .filter(|(_, _, corr)| {
+                corr.is_finite() && corr.abs() >= self.config.correlation_threshold
+            })
+            .map(|(a, b, corr)| (a, b, *corr, Self::correlation_p_value(*corr, sample_size)))
+            .collect();
+        let m = valid.len();
+        if m == 0 {
+            return Vec::new();
+        }
+        let q_fdr = f64::from(self.config.fdr_q.clamp(1e-6, 0.99));
+        let p_f64: Vec<f64> = valid.iter().map(|v| f64::from(v.3)).collect();
+        let q_vals_f64: Vec<f64> = if self.config.fdr_arbitrary_dependence {
+            crate::wetlab_calibration::benjamini_yekutieli_q_values(&p_f64)
+        } else {
+            let mut ord: Vec<usize> = (0..m).collect();
+            ord.sort_by(|&a, &b| p_f64[a].total_cmp(&p_f64[b]));
+            let mut out = vec![1.0_f64; m];
+            let mut run = 1.0_f64;
+            for (idx, &ci) in ord.iter().enumerate().rev() {
+                run = run.min((p_f64[ci] * (m as f64) / ((idx + 1) as f64)).min(1.0));
+                out[ci] = run;
+            }
+            out
+        };
+        let mut order: Vec<usize> = (0..m).collect();
+        order.sort_by(|&a, &b| p_f64[a].total_cmp(&p_f64[b]));
+        let mut new_hypotheses = Vec::new();
+        for &cand_idx in &order {
+            if q_vals_f64[cand_idx] > q_fdr {
                 continue;
             }
-
-            let relationship = if *corr > 0.0 {
+            let (var_a, var_b, corr, _p) = valid[cand_idx];
+            let relationship = if corr > 0.0 {
                 RelationshipType::PositiveCorrelation
             } else {
                 RelationshipType::NegativeCorrelation
             };
-
             let hypothesis = Hypothesis {
                 id: format!("H{}", self.observation_count),
                 statement: format!(
-                    "{} is {} correlated with {}",
-                    var_a,
-                    if *corr > 0.0 {
-                        // TAG: surface=simulation owner=research-team rule=SIM-001
+                    "{var_a} is {} correlated with {var_b}",
+                    if corr > 0.0 {
                         "positively"
                     } else {
                         "negatively"
-                    },
-                    var_b
+                    }
                 ),
                 priority: self.priority_from_correlation(corr.abs()),
                 status: HypothesisStatus::Generated,
@@ -177,16 +246,14 @@ impl HypothesisGenerator {
                 expected_relationship: relationship,
                 supporting_evidence: vec![],
                 rejecting_evidence: vec![],
-                confidence: corr.abs(),
+                confidence: (1.0 - q_vals_f64[cand_idx] as f32).clamp(0.0, 1.0),
                 generated_at: tick,
             };
             self.observation_count += 1;
-
             new_hypotheses.push(hypothesis);
         }
 
         self.hypotheses.extend(new_hypotheses.clone());
-
         if self.hypotheses.len() > self.config.max_hypotheses {
             self.hypotheses.sort_by(|a, b| {
                 b.priority
@@ -196,7 +263,6 @@ impl HypothesisGenerator {
             });
             self.hypotheses.truncate(self.config.max_hypotheses);
         }
-
         new_hypotheses
     }
 
@@ -454,5 +520,30 @@ mod tests {
 
         let ready = generator.publication_ready();
         assert!(!ready.is_empty());
+    }
+
+    #[test]
+    fn test_bh_fdr_suppresses_white_noise_multiplicity() {
+        let mut generator = HypothesisGenerator::default();
+        // 190 null/weak pairs (|r| ~ 0.31, p ~ 0.33 at n=12) should yield 0 BH-FDR promotions
+        let mut null_pairs = Vec::new();
+        for i in 0..20usize {
+            for j in (i + 1)..20usize {
+                let sign = if (i + j) % 2 == 0 { 1.0 } else { -1.0 };
+                null_pairs.push((format!("v{i}"), format!("v{j}"), sign * 0.31_f32));
+            }
+        }
+        let promoted = generator.generate_from_correlations_with_n(&null_pairs, 0, 12);
+        assert!(
+            promoted.is_empty(),
+            "BH-FDR must suppress white-noise correlation multiplicity, got {} false positives",
+            promoted.len()
+        );
+        // Exact T^2 ~ F(1, 2) calibration at n=4 (df=2): t_0.975,2 = sqrt(4*r^2/(1-r^2)) -> r = 0.950000 => p = 0.0500
+        let p_exact = HypothesisGenerator::correlation_p_value(0.95, 4);
+        assert!(
+            (p_exact - 0.05).abs() < 5e-4,
+            "expected exact p ~ 0.05 at n=4, r=0.95, got {p_exact}"
+        );
     }
 }

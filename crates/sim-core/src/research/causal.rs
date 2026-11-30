@@ -48,8 +48,12 @@ pub struct CausalEdge {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeType {
-    /// direct.
+    /// directed edge (`from -> to`).
     Direct,
+    /// undirected edge (`from - to`) in Markov equivalence class (PC-stable CPDAG).
+    Undirected,
+    /// bidirected edge (`from <-> to`) indicating collider conflict / latent confounding.
+    Bidirected,
     /// mediated.
     Mediated,
     /// confounded.
@@ -101,15 +105,14 @@ impl CausalInference {
     /// Granger causality test using multivariate OLS and Schwarz BIC lag selection
     #[must_use]
     pub fn granger_causality(&self, x: &[f32], y: &[f32], max_lag: usize) -> GrangerResult {
-        let clean_pairs: Vec<(f64, f64)> = x
-            .iter()
-            .zip(y.iter())
-            .filter(|(&a, &b)| a.is_finite() && b.is_finite())
-            .map(|(&a, &b)| (f64::from(a), f64::from(b)))
-            .collect();
-
+        let n = x.len().min(y.len());
         let max_lag = max_lag.max(1);
-        if clean_pairs.len() <= 2 * max_lag + 2 || clean_pairs.len() < 4 {
+        let finite_count = x[..n]
+            .iter()
+            .zip(&y[..n])
+            .filter(|(&a, &b)| a.is_finite() && b.is_finite())
+            .count();
+        if n <= 2 * max_lag + 2 || n < 4 || finite_count <= 2 * max_lag + 2 {
             return GrangerResult {
                 f_statistic: 0.0,
                 p_value: 1.0,
@@ -118,8 +121,11 @@ impl CausalInference {
             };
         }
 
-        let x_f64: Vec<f64> = clean_pairs.iter().map(|p| p.0).collect();
-        let y_f64: Vec<f64> = clean_pairs.iter().map(|p| p.1).collect();
+        // Preserve original temporal indices (including NaN positions) so
+        // `wetlab_calibration::test_granger_causality` enforces contiguous lag windows
+        // without stitching t-1 and t+1 across dropped missing epochs.
+        let x_f64: Vec<f64> = x[..n].iter().map(|&v| f64::from(v)).collect();
+        let y_f64: Vec<f64> = y[..n].iter().map(|&v| f64::from(v)).collect();
 
         if let Some(res) =
             crate::wetlab_calibration::test_granger_causality(&x_f64, &y_f64, max_lag)
@@ -147,6 +153,181 @@ impl CausalInference {
         crate::stats::pearson_correlation_f32(x, y)
     }
 
+    fn z_critical_two_tailed(alpha_in: f64) -> f64 {
+        let p = (1.0 - alpha_in.clamp(1e-9, 0.99) * 0.5).clamp(0.5, 1.0 - 1e-12);
+        crate::stats::norm_inv(p)
+    }
+
+    fn is_independent_corr(&self, r: f32, sample_size: Option<usize>, cond_order: usize) -> bool {
+        if let Some(n) = sample_size {
+            if n > cond_order + 3 {
+                let clamped = f64::from(r.clamp(-0.999_999, 0.999_999));
+                let fisher_z = 0.5
+                    * ((1.0 + clamped) / (1.0 - clamped)).ln()
+                    * ((n - cond_order - 3) as f64).sqrt();
+                let alpha = f64::from(self.config.significance_threshold.clamp(1e-6, 0.5));
+                return fisher_z.abs() <= Self::z_critical_two_tailed(alpha);
+            }
+        }
+        r.abs() <= self.config.min_effect_size
+    }
+
+    fn edge_exists(edges: &[CausalEdge], u: &str, v: &str) -> bool {
+        edges
+            .iter()
+            .any(|e| (e.from == u && e.to == v) || (e.from == v && e.to == u))
+    }
+
+    fn has_directed_edge(edges: &[CausalEdge], u: &str, v: &str) -> bool {
+        edges.iter().any(|e| {
+            (e.from == u
+                && e.to == v
+                && matches!(e.edge_type, EdgeType::Direct | EdgeType::Bidirected))
+                || (e.from == v && e.to == u && e.edge_type == EdgeType::Bidirected)
+        })
+    }
+
+    fn orient_edge_direct_or_bidir(edges: &mut [CausalEdge], u: &str, v: &str) {
+        for e in edges {
+            if e.from == u && e.to == v {
+                if e.edge_type == EdgeType::Undirected {
+                    e.edge_type = EdgeType::Direct;
+                }
+            } else if e.from == v && e.to == u {
+                match e.edge_type {
+                    EdgeType::Undirected => {
+                        e.from = u.to_string();
+                        e.to = v.to_string();
+                        e.edge_type = EdgeType::Direct;
+                    }
+                    EdgeType::Direct => {
+                        e.edge_type = EdgeType::Bidirected;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn orient_v_structure_colliders(
+        graph: &mut CausalGraph,
+        variables: &[String],
+        sep_sets: &HashMap<(String, String), std::collections::BTreeSet<String>>,
+    ) {
+        let snapshot = graph.edges.clone();
+        let mut triples: Vec<(&str, &str, &str)> = Vec::new();
+        for (i, x) in variables.iter().enumerate() {
+            for y in variables.iter().skip(i + 1) {
+                if x == y || Self::edge_exists(&snapshot, x, y) {
+                    continue;
+                }
+                let sep = sep_sets.get(&(x.to_owned(), y.to_owned()));
+                for z in variables {
+                    if z != x
+                        && z != y
+                        && Self::edge_exists(&snapshot, x, z)
+                        && Self::edge_exists(&snapshot, y, z)
+                        && sep.is_none_or(|s| !s.contains(z))
+                    {
+                        triples.push((x.as_str(), y.as_str(), z.as_str()));
+                    }
+                }
+            }
+        }
+        for (x, y, z) in triples {
+            Self::orient_edge_direct_or_bidir(&mut graph.edges, x, z);
+            Self::orient_edge_direct_or_bidir(&mut graph.edges, y, z);
+        }
+    }
+
+    fn meek_r3_or_r4(snap: &[CausalEdge], variables: &[String], u: &str, v: &str) -> bool {
+        // Meek R3: u - v and non-adjacent w1, w2 with u - w1 -> v and u - w2 -> v => u -> v
+        let w_cands: Vec<&str> = variables
+            .iter()
+            .map(String::as_str)
+            .filter(|&w| {
+                w != u
+                    && w != v
+                    && Self::edge_exists(snap, u, w)
+                    && !Self::has_directed_edge(snap, w, u)
+                    && Self::has_directed_edge(snap, w, v)
+            })
+            .collect();
+        let r3 = w_cands.iter().enumerate().any(|(i, &w1)| {
+            w_cands
+                .iter()
+                .skip(i + 1)
+                .any(|&w2| !Self::edge_exists(snap, w1, w2))
+        });
+        // Meek R4: u - v and non-adjacent w1, w2 with u - w1 -> w2 -> v (and w1 adj to v) => u -> v
+        let r4 = variables.iter().any(|w1| {
+            w1 != u
+                && w1 != v
+                && Self::edge_exists(snap, u, w1)
+                && !Self::has_directed_edge(snap, w1, u)
+                && Self::edge_exists(snap, w1, v)
+                && variables.iter().any(|w2| {
+                    w2 != u
+                        && w2 != v
+                        && w2 != w1
+                        && !Self::edge_exists(snap, u, w2)
+                        && Self::has_directed_edge(snap, w1, w2)
+                        && Self::has_directed_edge(snap, w2, v)
+                })
+        });
+        r3 || r4
+    }
+
+    fn apply_meek_rules_r1_r3(graph: &mut CausalGraph, variables: &[String]) {
+        for _ in 0..variables.len().max(1) {
+            let mut changed = false;
+            let snap = graph.edges.clone();
+            for e in &mut graph.edges {
+                if e.edge_type != EdgeType::Undirected {
+                    continue;
+                }
+                let (u, v) = (e.from.as_str(), e.to.as_str());
+                let r1 = variables.iter().any(|w| {
+                    w != u
+                        && w != v
+                        && Self::has_directed_edge(&snap, w, u)
+                        && !Self::edge_exists(&snap, w, v)
+                });
+                let r1_rev = variables.iter().any(|w| {
+                    w != u
+                        && w != v
+                        && Self::has_directed_edge(&snap, w, v)
+                        && !Self::edge_exists(&snap, w, u)
+                });
+                let r2 = variables.iter().any(|w| {
+                    w != u
+                        && w != v
+                        && Self::has_directed_edge(&snap, u, w)
+                        && Self::has_directed_edge(&snap, w, v)
+                });
+                let r2_rev = variables.iter().any(|w| {
+                    w != u
+                        && w != v
+                        && Self::has_directed_edge(&snap, v, w)
+                        && Self::has_directed_edge(&snap, w, u)
+                });
+                let r34 = Self::meek_r3_or_r4(&snap, variables, u, v);
+                let r34_rev = Self::meek_r3_or_r4(&snap, variables, v, u);
+                if (r1 || r2 || r34) && !(r1_rev || r2_rev || r34_rev) {
+                    e.edge_type = EdgeType::Direct;
+                    changed = true;
+                } else if (r1_rev || r2_rev || r34_rev) && !(r1 || r2 || r34) {
+                    std::mem::swap(&mut e.from, &mut e.to);
+                    e.edge_type = EdgeType::Direct;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     // TAG: surface=simulation owner=research-team rule=SIM-001
     /// PC algorithm skeleton with first-order conditional independence pruning (Spirtes et al. 2000)
     pub fn pc_skeleton(
@@ -154,86 +335,225 @@ impl CausalInference {
         variables: &[String],
         correlations: &HashMap<(String, String), f32>,
     ) -> CausalGraph {
-        let mut graph = CausalGraph {
-            nodes: variables.to_vec(),
-            edges: Vec::new(),
-        };
+        self.pc_skeleton_with_n(variables, correlations, None)
+    }
 
-        let get_corr = |u: &str, v: &str| -> f32 {
-            if u == v {
-                return 1.0;
-            }
-            let raw = correlations
-                .get(&(u.to_string(), v.to_string()))
-                .or_else(|| correlations.get(&(v.to_string(), u.to_string())))
-                .copied()
-                .unwrap_or(0.0);
-            if raw.is_finite() {
-                raw.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            }
-        };
-
-        let mut candidate_pairs = Vec::new();
-        for (i, var_i) in variables.iter().enumerate() {
-            for var_j in variables.iter().skip(i + 1) {
-                if var_i == var_j {
-                    continue;
-                }
-                let r_ij = get_corr(var_i, var_j);
-                if r_ij.abs() > self.config.min_effect_size {
-                    candidate_pairs.push((var_i.clone(), var_j.clone(), r_ij.abs()));
-                }
-            }
+    fn get_pair_corr(correlations: &HashMap<(String, String), f32>, u: &str, v: &str) -> f32 {
+        if u == v {
+            return 1.0;
         }
+        let raw = correlations
+            .get(&(u.to_string(), v.to_string()))
+            .or_else(|| correlations.get(&(v.to_string(), u.to_string())))
+            .copied()
+            .unwrap_or(0.0);
+        if raw.is_finite() {
+            raw.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }
 
-        for (var_i, var_j, weight) in candidate_pairs {
-            let r_ij = get_corr(&var_i, &var_j);
-            let mut conditionally_independent = false;
+    fn partial_corr_1(
+        correlations: &HashMap<(String, String), f32>,
+        a: &str,
+        b: &str,
+        cond: &str,
+        min_eff: f32,
+    ) -> Option<f32> {
+        let (r_ab, r_ac, r_bc) = (
+            Self::get_pair_corr(correlations, a, b),
+            Self::get_pair_corr(correlations, a, cond),
+            Self::get_pair_corr(correlations, b, cond),
+        );
+        let denom = ((1.0 - r_ac * r_ac).max(0.0) * (1.0 - r_bc * r_bc).max(0.0)).sqrt();
+        let num = r_ab - r_ac * r_bc;
+        if denom > 1e-4 {
+            Some((num / denom).clamp(-1.0, 1.0))
+        } else if num.abs() <= min_eff {
+            Some(0.0)
+        } else {
+            None
+        }
+    }
 
-            for var_z in variables {
-                if var_z == &var_i || var_z == &var_j {
+    fn prune_order1_and_2(
+        &self,
+        vars: &[String],
+        adj: &mut HashMap<String, std::collections::BTreeSet<String>>,
+        sep_sets: &mut HashMap<(String, String), std::collections::BTreeSet<String>>,
+        correlations: &HashMap<(String, String), f32>,
+        sample_size: Option<usize>,
+    ) {
+        let snap1 = adj.clone();
+        for (i, vi) in vars.iter().enumerate() {
+            for vj in vars.iter().skip(i + 1) {
+                if !snap1.get(vi).is_some_and(|s| s.contains(vj)) {
                     continue;
                 }
-                let r_iz = get_corr(&var_i, var_z);
-                let r_jz = get_corr(&var_j, var_z);
-
-                if r_iz.abs() > self.config.min_effect_size
-                    && r_jz.abs() > self.config.min_effect_size
-                {
-                    let denom =
-                        ((1.0 - r_iz * r_iz).max(0.0) * (1.0 - r_jz * r_jz).max(0.0)).sqrt();
-                    let num = r_ij - r_iz * r_jz;
-                    if denom > 1e-4 {
-                        let partial_r = num / denom;
-                        if partial_r.abs() <= self.config.min_effect_size {
-                            conditionally_independent = true;
-                            break;
+                let mut nbrs: Vec<&str> = snap1
+                    .get(vi)
+                    .into_iter()
+                    .flat_map(|s| s.iter())
+                    .chain(snap1.get(vj).into_iter().flat_map(|s| s.iter()))
+                    .filter(|&z| z != vi && z != vj)
+                    .map(String::as_str)
+                    .collect();
+                nbrs.sort_unstable();
+                nbrs.dedup();
+                for z in nbrs {
+                    if Self::partial_corr_1(correlations, vi, vj, z, self.config.min_effect_size)
+                        .is_some_and(|pr| self.is_independent_corr(pr, sample_size, 1))
+                    {
+                        if let Some(s) = adj.get_mut(vi) {
+                            s.remove(vj);
                         }
-                    } else if num.abs() <= self.config.min_effect_size {
-                        conditionally_independent = true;
+                        if let Some(s) = adj.get_mut(vj) {
+                            s.remove(vi);
+                        }
+                        sep_sets
+                            .entry((vi.to_owned(), vj.to_owned()))
+                            .or_default()
+                            .insert(z.to_owned());
+                        sep_sets
+                            .entry((vj.to_owned(), vi.to_owned()))
+                            .or_default()
+                            .insert(z.to_owned());
                         break;
                     }
                 }
             }
-
-            if !conditionally_independent {
-                graph.edges.push(CausalEdge {
-                    from: var_i,
-                    to: var_j,
-                    weight,
-                    edge_type: EdgeType::Direct,
-                });
+        }
+        let snap2 = adj.clone();
+        for (i, vi) in vars.iter().enumerate() {
+            for vj in vars.iter().skip(i + 1) {
+                if !snap2.get(vi).is_some_and(|s| s.contains(vj)) {
+                    continue;
+                }
+                let mut nbrs: Vec<&str> = snap2
+                    .get(vi)
+                    .into_iter()
+                    .flat_map(|s| s.iter())
+                    .chain(snap2.get(vj).into_iter().flat_map(|s| s.iter()))
+                    .filter(|&z| z != vi && z != vj)
+                    .map(String::as_str)
+                    .collect();
+                nbrs.sort_unstable();
+                nbrs.dedup();
+                'outer_order2: for (a_idx, &z1) in nbrs.iter().enumerate() {
+                    let Some(r_ij_z1) =
+                        Self::partial_corr_1(correlations, vi, vj, z1, self.config.min_effect_size)
+                    else {
+                        continue;
+                    };
+                    for &z2 in nbrs.iter().skip(a_idx + 1) {
+                        let (Some(r_iz2_z1), Some(r_jz2_z1)) = (
+                            Self::partial_corr_1(
+                                correlations,
+                                vi,
+                                z2,
+                                z1,
+                                self.config.min_effect_size,
+                            ),
+                            Self::partial_corr_1(
+                                correlations,
+                                vj,
+                                z2,
+                                z1,
+                                self.config.min_effect_size,
+                            ),
+                        ) else {
+                            continue;
+                        };
+                        let denom = ((1.0 - r_iz2_z1 * r_iz2_z1).max(0.0)
+                            * (1.0 - r_jz2_z1 * r_jz2_z1).max(0.0))
+                        .sqrt();
+                        let num = r_ij_z1 - r_iz2_z1 * r_jz2_z1;
+                        let pr2 = if denom > 1e-4 {
+                            (num / denom).clamp(-1.0, 1.0)
+                        } else if num.abs() <= self.config.min_effect_size {
+                            0.0
+                        } else {
+                            continue;
+                        };
+                        if self.is_independent_corr(pr2, sample_size, 2) {
+                            if let Some(s) = adj.get_mut(vi) {
+                                s.remove(vj);
+                            }
+                            if let Some(s) = adj.get_mut(vj) {
+                                s.remove(vi);
+                            }
+                            sep_sets
+                                .entry((vi.to_owned(), vj.to_owned()))
+                                .or_default()
+                                .extend([z1.to_owned(), z2.to_owned()]);
+                            sep_sets
+                                .entry((vj.to_owned(), vi.to_owned()))
+                                .or_default()
+                                .extend([z1.to_owned(), z2.to_owned()]);
+                            break 'outer_order2;
+                        }
+                    }
+                }
             }
         }
+    }
 
+    /// PC-stable CPDAG learning with sample-size-aware Fisher-z pruning and invariant ordering.
+    pub fn pc_skeleton_with_n(
+        &mut self,
+        variables: &[String],
+        correlations: &HashMap<(String, String), f32>,
+        sample_size: Option<usize>,
+    ) -> CausalGraph {
+        let mut vars: Vec<String> = variables.to_vec();
+        vars.sort();
+        vars.dedup();
+        let mut adj: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+        let mut sep_sets: HashMap<(String, String), std::collections::BTreeSet<String>> =
+            HashMap::new();
+        for (i, vi) in vars.iter().enumerate() {
+            for vj in vars.iter().skip(i + 1) {
+                let r_ij = Self::get_pair_corr(correlations, vi, vj);
+                if !self.is_independent_corr(r_ij, sample_size, 0) {
+                    adj.entry(vi.to_owned()).or_default().insert(vj.to_owned());
+                    adj.entry(vj.to_owned()).or_default().insert(vi.to_owned());
+                } else {
+                    sep_sets.entry((vi.to_owned(), vj.to_owned())).or_default();
+                    sep_sets.entry((vj.to_owned(), vi.to_owned())).or_default();
+                }
+            }
+        }
+        self.prune_order1_and_2(&vars, &mut adj, &mut sep_sets, correlations, sample_size);
+        let mut edges = Vec::new();
+        for (i, vi) in vars.iter().enumerate() {
+            for vj in vars.iter().skip(i + 1) {
+                if adj.get(vi).is_some_and(|s| s.contains(vj)) {
+                    let w = Self::get_pair_corr(correlations, vi, vj).abs();
+                    edges.push(CausalEdge {
+                        from: vi.to_owned(),
+                        to: vj.to_owned(),
+                        weight: w,
+                        edge_type: EdgeType::Undirected,
+                    });
+                }
+            }
+        }
+        let mut graph = CausalGraph {
+            nodes: vars.clone(),
+            edges,
+        };
+        Self::orient_v_structure_colliders(&mut graph, &vars, &sep_sets);
+        Self::apply_meek_rules_r1_r3(&mut graph, &vars);
+        graph
+            .edges
+            .sort_by(|a, b| a.from.cmp(&b.from).then_with(|| a.to.cmp(&b.to)));
         self.graph = graph.clone();
         graph
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Discover causal relationships from temporal data
+    /// Discover causal relationships from temporal data with Benjamini-Hochberg FDR control.
     #[must_use]
     /// # Panics
     ///
@@ -242,54 +562,269 @@ impl CausalInference {
         &self,
         time_series: &HashMap<String, Vec<f32>>,
     ) -> Vec<CausalRelationship> {
-        let mut relationships = Vec::new();
-
         let mut variables: Vec<String> = time_series.keys().cloned().collect();
         variables.sort();
+        variables.dedup();
 
+        // Collect all K*(K-1) directed Granger hypotheses for Benjamini-Hochberg FDR control.
+        struct CandidateEdge {
+            cause: String,
+            effect: String,
+            f_stat: f32,
+            p_value: f32,
+        }
+        let mut candidates: Vec<CandidateEdge> = Vec::new();
         for (i, cause) in variables.iter().enumerate() {
             for effect in variables.iter().skip(i + 1) {
                 let (Some(x), Some(y)) = (time_series.get(cause), time_series.get(effect)) else {
                     continue;
                 };
-
                 let result_xy = self.granger_causality(x, y, self.config.max_lag);
                 let result_yx = self.granger_causality(y, x, self.config.max_lag);
-
-                let is_bidirectional = result_xy.causal && result_yx.causal;
-                let mechanism = if is_bidirectional {
-                    Some("bidirectional_feedback".to_string())
-                } else {
-                    Some("unidirectional_granger".to_string())
-                };
-
-                if result_xy.causal {
-                    relationships.push(CausalRelationship {
-                        cause: cause.clone(),
-                        effect: effect.clone(),
-                        strength: result_xy.f_statistic.min(10.0) / 10.0,
-                        confidence: 1.0 - result_xy.p_value,
-                        mechanism: mechanism.clone(),
-                    });
-                }
-
-                if result_yx.causal {
-                    relationships.push(CausalRelationship {
-                        cause: effect.clone(),
-                        effect: cause.clone(),
-                        strength: result_yx.f_statistic.min(10.0) / 10.0,
-                        confidence: 1.0 - result_yx.p_value,
-                        mechanism,
-                    });
-                }
+                candidates.push(CandidateEdge {
+                    cause: cause.clone(),
+                    effect: effect.clone(),
+                    f_stat: result_xy.f_statistic,
+                    p_value: result_xy.p_value,
+                });
+                candidates.push(CandidateEdge {
+                    cause: effect.clone(),
+                    effect: cause.clone(),
+                    f_stat: result_yx.f_statistic,
+                    p_value: result_yx.p_value,
+                });
             }
+        }
+
+        let m = candidates.len();
+        if m == 0 {
+            return Vec::new();
+        }
+        let q = f64::from(self.config.significance_threshold.clamp(1e-6, 0.99));
+        let mut order: Vec<usize> = (0..m).collect();
+        order.sort_by(|&a, &b| candidates[a].p_value.total_cmp(&candidates[b].p_value));
+
+        let mut max_rejected_rank = 0usize;
+        for (rank_idx, &cand_idx) in order.iter().enumerate() {
+            let rank = rank_idx + 1;
+            let p = f64::from(candidates[cand_idx].p_value);
+            if p.is_finite() && p <= (rank as f64 / m as f64) * q {
+                max_rejected_rank = rank;
+            }
+        }
+
+        // Compute BH-adjusted q-values (step-up monotone from largest rank)
+        let mut q_values = vec![1.0_f32; m];
+        let mut running_min = 1.0_f64;
+        for rank_idx in (0..m).rev() {
+            let rank = rank_idx + 1;
+            let cand_idx = order[rank_idx];
+            let adj = (f64::from(candidates[cand_idx].p_value) * m as f64 / rank as f64).min(1.0);
+            running_min = running_min.min(adj);
+            q_values[cand_idx] = running_min as f32;
+        }
+
+        let mut accepted_pairs: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        for &cand_idx in order.iter().take(max_rejected_rank) {
+            if candidates[cand_idx].f_stat > 0.0 {
+                accepted_pairs.insert((
+                    candidates[cand_idx].cause.clone(),
+                    candidates[cand_idx].effect.clone(),
+                ));
+            }
+        }
+
+        let mut relationships = Vec::new();
+        for (idx, cand) in candidates.iter().enumerate() {
+            if !accepted_pairs.contains(&(cand.cause.clone(), cand.effect.clone())) {
+                continue;
+            }
+            let is_bidirectional =
+                accepted_pairs.contains(&(cand.effect.clone(), cand.cause.clone()));
+            let mechanism = if is_bidirectional {
+                Some("bidirectional_feedback_bh_fdr".to_string())
+            } else {
+                Some("unidirectional_granger_bh_fdr".to_string())
+            };
+            relationships.push(CausalRelationship {
+                cause: cand.cause.clone(),
+                effect: cand.effect.clone(),
+                strength: cand.f_stat.min(10.0) / 10.0,
+                confidence: (1.0 - q_values[idx]).clamp(0.0, 1.0),
+                mechanism,
+            });
         }
 
         relationships
     }
 
+    /// Estimate causal effect using Pearl backdoor covariate adjustment over confounders $Z$
+    /// (`E[Y | do(X = x)] = E_Z[E[Y | X = x, Z]]`), or unadjusted bivariate OLS when `confounders` is empty.
+    #[must_use]
+    pub fn estimate_causal_effect_adjusted(
+        &self,
+        cause_data: &[f32],
+        effect_data: &[f32],
+        confounders: &[&[f32]],
+        intervention_value: f32,
+    ) -> CausalEffect {
+        if !intervention_value.is_finite() {
+            return CausalEffect {
+                intervention_value: 0.0,
+                estimated_outcome: 0.0,
+                confidence_interval: (0.0, 0.0),
+                method: "invalid_intervention".to_string(),
+            };
+        }
+        if confounders.is_empty() {
+            let mut eff = self.estimate_causal_effect(cause_data, effect_data, intervention_value);
+            if eff.method == "linear_approximation" {
+                eff.method = "unadjusted_bivariate_ols".to_string();
+            }
+            return eff;
+        }
+        let n_raw = cause_data
+            .len()
+            .min(effect_data.len())
+            .min(confounders.iter().map(|c| c.len()).min().unwrap_or(0));
+        let p = 2 + confounders.len(); // [1, X, Z_1, ..., Z_k]
+        let mut rows: Vec<Vec<f64>> = Vec::with_capacity(n_raw);
+        let mut y_vals: Vec<f64> = Vec::with_capacity(n_raw);
+        for i in 0..n_raw {
+            let x = cause_data[i];
+            let y = effect_data[i];
+            if !x.is_finite() || !y.is_finite() || confounders.iter().any(|c| !c[i].is_finite()) {
+                continue;
+            }
+            let mut row = Vec::with_capacity(p);
+            row.push(1.0);
+            row.push(f64::from(x));
+            for c in confounders {
+                row.push(f64::from(c[i]));
+            }
+            rows.push(row);
+            y_vals.push(f64::from(y));
+        }
+        let n = rows.len();
+        if n <= p {
+            return CausalEffect {
+                intervention_value,
+                estimated_outcome: 0.0,
+                confidence_interval: (0.0, 0.0),
+                method: "insufficient_data".to_string(),
+            };
+        }
+
+        // Normal equations (X^T X) beta = X^T y via Gauss-Jordan with partial pivoting
+        let mut xtx = vec![vec![0.0_f64; p]; p];
+        let mut xty = vec![0.0_f64; p];
+        for (row, &y) in rows.iter().zip(&y_vals) {
+            for r in 0..p {
+                xty[r] += row[r] * y;
+                for c in 0..p {
+                    xtx[r][c] += row[r] * row[c];
+                }
+            }
+        }
+        let mut inv = vec![vec![0.0_f64; p]; p];
+        for (i, r) in inv.iter_mut().enumerate() {
+            r[i] = 1.0;
+        }
+        for col in 0..p {
+            let mut piv = col;
+            let mut best = xtx[col][col].abs();
+            for (r, row) in xtx.iter().enumerate().skip(col + 1) {
+                if row[col].abs() > best {
+                    best = row[col].abs();
+                    piv = r;
+                }
+            }
+            if best < 1e-12 {
+                return CausalEffect {
+                    intervention_value,
+                    estimated_outcome: 0.0,
+                    confidence_interval: (0.0, 0.0),
+                    method: "collinear_backdoor_design".to_string(),
+                };
+            }
+            xtx.swap(col, piv);
+            inv.swap(col, piv);
+            xty.swap(col, piv);
+            let diag = xtx[col][col];
+            for c in 0..p {
+                xtx[col][c] /= diag;
+                inv[col][c] /= diag;
+            }
+            xty[col] /= diag;
+            for r in 0..p {
+                if r == col {
+                    continue;
+                }
+                let factor = xtx[r][col];
+                if factor.abs() > 0.0 {
+                    for c in 0..p {
+                        xtx[r][c] -= factor * xtx[col][c];
+                        inv[r][c] -= factor * inv[col][c];
+                    }
+                    xty[r] -= factor * xty[col];
+                }
+            }
+        }
+
+        let beta = xty;
+        // Positivity / overlap diagnostic: 1 - R^2_{X ~ Z} = 1 / (TSS_X * (X^T X)^{-1}_{1,1})
+        let mean_x = rows.iter().map(|r| r[1]).sum::<f64>() / (n as f64);
+        let tss_x: f64 = rows.iter().map(|r| (r[1] - mean_x).powi(2)).sum();
+        let residual_var_share = if tss_x > 1e-12 && inv[1][1] > 0.0 && inv[1][1].is_finite() {
+            1.0 / (tss_x * inv[1][1])
+        } else {
+            0.0
+        };
+        if residual_var_share < 1e-4 {
+            return CausalEffect {
+                intervention_value,
+                estimated_outcome: 0.0,
+                confidence_interval: (0.0, 0.0),
+                method: "positivity_violation".to_string(),
+            };
+        }
+        let mut x_star = vec![0.0_f64; p];
+        x_star[0] = 1.0;
+        x_star[1] = f64::from(intervention_value);
+        for j in 0..confounders.len() {
+            let mean_z = rows.iter().map(|r| r[2 + j]).sum::<f64>() / (n as f64);
+            x_star[2 + j] = mean_z;
+        }
+        let est_f64: f64 = x_star.iter().zip(&beta).map(|(a, b)| a * b).sum();
+        let mut sse = 0.0_f64;
+        for (row, &y) in rows.iter().zip(&y_vals) {
+            let pred: f64 = row.iter().zip(&beta).map(|(a, b)| a * b).sum();
+            let err = y - pred;
+            sse += err * err;
+        }
+        let s2 = sse / ((n - p) as f64).max(1.0);
+        let mut quad = 0.0_f64;
+        for r in 0..p {
+            let mut inner = 0.0_f64;
+            for c in 0..p {
+                inner += inv[r][c] * x_star[c];
+            }
+            quad += x_star[r] * inner;
+        }
+        let t_crit = Self::t_critical_two_tailed(0.05, ((n - p) as f64).max(1.0));
+        let margin = (t_crit * (s2 * quad.max(0.0)).sqrt()).max(1e-4) as f32;
+        let est = est_f64 as f32;
+        CausalEffect {
+            intervention_value,
+            estimated_outcome: est,
+            confidence_interval: (est - margin, est + margin),
+            method: "backdoor_adjusted_ols".to_string(),
+        }
+    }
+
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Estimate causal effect using do-calculus approximation
+    /// Estimate causal effect using bivariate OLS approximation (use `estimate_causal_effect_adjusted` when confounders exist).
     #[must_use]
     pub fn estimate_causal_effect(
         &self,
@@ -361,7 +896,8 @@ impl CausalInference {
         } else {
             s_e / (n as f32).sqrt()
         };
-        let margin = (1.96 * se_pred).max(1e-4);
+        let t_crit = Self::t_critical_two_tailed(0.05, f64::from(df)) as f32;
+        let margin = (t_crit * se_pred).max(1e-4);
 
         CausalEffect {
             intervention_value,
@@ -371,7 +907,53 @@ impl CausalInference {
         }
     }
 
-    /// Identify confounders (common causes)
+    /// Exact two-tailed Student-$t$ quantile $t_{1-\alpha/2, \text{df}}$ via bounded bisection on $T^2 \sim F(1, \text{df})$.
+    fn t_critical_two_tailed(alpha_in: f64, df: f64) -> f64 {
+        let alpha = alpha_in.clamp(1e-9, 0.99);
+        if !df.is_finite() || df >= 10_000.0 {
+            return Self::z_critical_two_tailed(alpha);
+        }
+        let df_safe = df.max(1.0);
+        let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+        while crate::wetlab_calibration::f_distribution_p_value(hi * hi, 1.0, df_safe) > alpha
+            && hi < 1e6
+        {
+            hi *= 2.0;
+        }
+        for _ in 0..52 {
+            let mid = 0.5 * (lo + hi);
+            if crate::wetlab_calibration::f_distribution_p_value(mid * mid, 1.0, df_safe) > alpha {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+
+    fn is_directed_descendant(&self, src: &str, target: &str) -> bool {
+        let mut stack = vec![src];
+        let mut seen = std::collections::HashSet::with_capacity(self.graph.nodes.len().max(4));
+        for _ in 0..self.graph.edges.len().max(1) {
+            let Some(curr) = stack.pop() else {
+                break;
+            };
+            if !seen.insert(curr) {
+                continue;
+            }
+            for e in &self.graph.edges {
+                if e.from == curr && e.edge_type == EdgeType::Direct {
+                    if e.to == target {
+                        return true;
+                    }
+                    stack.push(e.to.as_str());
+                }
+            }
+        }
+        false
+    }
+
+    /// Identify confounders while excluding colliders ($X \to C \leftarrow Y$) and known post-treatment descendants of $X$.
     #[must_use]
     pub fn identify_confounders(
         &self,
@@ -382,28 +964,32 @@ impl CausalInference {
         correlations: &HashMap<(String, String), f32>,
     ) -> Vec<String> {
         let mut confounders = Vec::new();
+        let r_xy = Self::get_pair_corr(correlations, x, y);
+        let threshold = self.config.min_effect_size.max(0.3);
 
         for candidate in candidates {
             if candidate == x || candidate == y {
                 continue;
             }
-
-            let corr_cx = correlations
-                .get(&(candidate.clone(), x.to_string()))
-                .or_else(|| correlations.get(&(x.to_string(), candidate.clone())))
-                .copied()
-                .unwrap_or(0.0);
-
-            let corr_cy = correlations
-                .get(&(candidate.clone(), y.to_string()))
-                .or_else(|| correlations.get(&(y.to_string(), candidate.clone())))
-                .copied()
-                .unwrap_or(0.0);
-
-            let threshold = self.config.min_effect_size.max(0.3);
-            if corr_cx.abs() > threshold && corr_cy.abs() > threshold {
-                confounders.push(candidate.clone());
+            if !self.graph.edges.is_empty() && self.is_directed_descendant(x, candidate) {
+                continue;
             }
+            let r_cx = Self::get_pair_corr(correlations, candidate, x);
+            let r_cy = Self::get_pair_corr(correlations, candidate, y);
+            if r_cx.abs() <= threshold || r_cy.abs() <= threshold {
+                continue;
+            }
+            // Observational v-structure collider guard: marginally near-independent X,Y become correlated given collider C
+            if r_xy.abs() <= self.config.min_effect_size {
+                if let Some(pr_xy_c) =
+                    Self::partial_corr_1(correlations, x, y, candidate, self.config.min_effect_size)
+                {
+                    if pr_xy_c.abs() > threshold.max(r_xy.abs() + 0.15) {
+                        continue;
+                    }
+                }
+            }
+            confounders.push(candidate.clone());
         }
 
         confounders
@@ -640,5 +1226,309 @@ mod tests {
         let confounders =
             inference.identify_confounders("X", "Y", &["Z".to_string()], &correlations);
         assert!(confounders.contains(&"Z".to_string()));
+    }
+
+    #[test]
+    fn test_bh_fdr_controls_null_discovery_and_backdoor_unconfounds_fork() {
+        // 1. Null calibration over K = 10 independent white-noise series (90 directed tests):
+        //    under unadjusted alpha=0.05 one expects ~4.5 false positives; BH-FDR keeps FWER/FDR <= alpha.
+        let mut seed = 0x1234_5678_9ABC_DEF0_u64;
+        let mut next_unit = || -> f32 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let u = ((seed >> 11) as f64) / ((1u64 << 53) as f64);
+            (u - 0.5) as f32 * 2.0
+        };
+        let mut null_series = HashMap::new();
+        for k in 0..10 {
+            let v: Vec<f32> = (0..120).map(|_| next_unit()).collect();
+            null_series.insert(format!("N{k}"), v);
+        }
+        let inference = CausalInference::default();
+        let false_edges = inference.discover_causal_relationships(&null_series);
+        assert!(
+            false_edges.is_empty(),
+            "BH-FDR must control spurious Granger edges under complete null (got {})",
+            false_edges.len()
+        );
+
+        // 2. Confounded fork: Z -> X, Z -> Y, with ZERO causal effect from X -> Y.
+        //    Z ~ U(-1,1), X = 2*Z + eps_x, Y = 3*Z + eps_y => E[Y | do(X=10)] = 0 (at E[Z]=0),
+        //    whereas unadjusted bivariate OLS predicts ~15!
+        let n = 200;
+        let z: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let x: Vec<f32> = z
+            .iter()
+            .enumerate()
+            .map(|(i, &zi)| 2.0 * zi + 0.3 * ((i as f32) * 0.71).cos())
+            .collect();
+        let y: Vec<f32> = z
+            .iter()
+            .enumerate()
+            .map(|(i, &zi)| 3.0 * zi + 0.1 * ((i as f32) * 1.17).sin())
+            .collect();
+
+        let naive = inference.estimate_causal_effect(&x, &y, 10.0);
+        let adjusted = inference.estimate_causal_effect_adjusted(&x, &y, &[&z], 10.0);
+        assert_eq!(adjusted.method, "backdoor_adjusted_ols");
+        assert!(
+            naive.estimated_outcome > 10.0,
+            "Naive bivariate regression is severely biased by confounder Z"
+        );
+        assert!(
+            adjusted.estimated_outcome.abs() < 0.5,
+            "Backdoor-adjusted OLS must recover ~0 causal effect for do(X=10), got {}",
+            adjusted.estimated_outcome
+        );
+    }
+
+    #[test]
+    fn test_pc_skeleton_fisher_z_scaling_and_v_structure_collider() {
+        let mut inf = CausalInference::default();
+        // Weak r = 0.08 is noise at n=25 (|z|=0.37) but highly significant at n=2500 (|z|=4.0)
+        let mut corr = HashMap::new();
+        corr.insert(("X".to_string(), "Y".to_string()), 0.08);
+        assert_eq!(
+            inf.pc_skeleton_with_n(&["X".into(), "Y".into()], &corr, Some(25))
+                .edges
+                .len(),
+            0
+        );
+        assert_eq!(
+            inf.pc_skeleton_with_n(&["X".into(), "Y".into()], &corr, Some(2500))
+                .edges
+                .len(),
+            1
+        );
+
+        // V-structure collider X -> Z <- Y: X,Y uncorrelated marginally; conditioning on Z induces correlation
+        let mut vcorr = HashMap::new();
+        vcorr.insert(("X".to_string(), "Z".to_string()), 0.6);
+        vcorr.insert(("Z".to_string(), "Y".to_string()), 0.6);
+        vcorr.insert(("X".to_string(), "Y".to_string()), 0.0);
+        let vg = inf.pc_skeleton_with_n(&["Z".into(), "X".into(), "Y".into()], &vcorr, Some(500));
+        assert!(vg
+            .edges
+            .iter()
+            .any(|e| e.from == "X" && e.to == "Z" && e.edge_type == EdgeType::Direct));
+        assert!(vg
+            .edges
+            .iter()
+            .any(|e| e.from == "Y" && e.to == "Z" && e.edge_type == EdgeType::Direct));
+    }
+
+    #[test]
+    fn test_pc_stable_cpdag_permutation_invariance() {
+        let mut inf = CausalInference::default();
+        // Chain X - Z - Y (Markov-equivalent: must emit Undirected edges regardless of permutation)
+        let mut chain_corr = HashMap::new();
+        chain_corr.insert(("X".to_string(), "Z".to_string()), 0.8);
+        chain_corr.insert(("Z".to_string(), "Y".to_string()), 0.8);
+        chain_corr.insert(("X".to_string(), "Y".to_string()), 0.64);
+        let perms: [[&str; 3]; 6] = [
+            ["X", "Z", "Y"],
+            ["X", "Y", "Z"],
+            ["Z", "X", "Y"],
+            ["Z", "Y", "X"],
+            ["Y", "X", "Z"],
+            ["Y", "Z", "X"],
+        ];
+        let base = inf.pc_skeleton(&perms[0].map(str::to_string), &chain_corr);
+        assert!(base
+            .edges
+            .iter()
+            .all(|e| e.edge_type == EdgeType::Undirected));
+        for p in &perms[1..] {
+            let g = inf.pc_skeleton(&p.map(str::to_string), &chain_corr);
+            let sig = |gr: &CausalGraph| -> Vec<(String, String, EdgeType)> {
+                gr.edges
+                    .iter()
+                    .map(|e| (e.from.clone(), e.to.clone(), e.edge_type))
+                    .collect()
+            };
+            assert_eq!(
+                sig(&g),
+                sig(&base),
+                "PC-stable CPDAG must be invariant under {:?}",
+                p
+            );
+        }
+    }
+
+    #[test]
+    fn test_meek_r3_diamond_collider_exclusion_and_small_sample_t_ci() {
+        // 1. Meek R3 diamond: A - B, A - C, B -> D, C -> D, A - D (with B not adj to C) => A -> D
+        let mut graph = CausalGraph {
+            nodes: vec!["A".into(), "B".into(), "C".into(), "D".into()],
+            edges: vec![
+                CausalEdge {
+                    from: "A".into(),
+                    to: "B".into(),
+                    weight: 0.7,
+                    edge_type: EdgeType::Undirected,
+                },
+                CausalEdge {
+                    from: "A".into(),
+                    to: "C".into(),
+                    weight: 0.7,
+                    edge_type: EdgeType::Undirected,
+                },
+                CausalEdge {
+                    from: "B".into(),
+                    to: "D".into(),
+                    weight: 0.7,
+                    edge_type: EdgeType::Direct,
+                },
+                CausalEdge {
+                    from: "C".into(),
+                    to: "D".into(),
+                    weight: 0.7,
+                    edge_type: EdgeType::Direct,
+                },
+                CausalEdge {
+                    from: "A".into(),
+                    to: "D".into(),
+                    weight: 0.5,
+                    edge_type: EdgeType::Undirected,
+                },
+            ],
+        };
+        CausalInference::apply_meek_rules_r1_r3(
+            &mut graph,
+            &["D".into(), "C".into(), "B".into(), "A".into()],
+        );
+        assert!(graph
+            .edges
+            .iter()
+            .any(|e| e.from == "A" && e.to == "D" && e.edge_type == EdgeType::Direct));
+
+        // 2. Collider bias guard: X -> C <- Y where r(X,Y)=0.0, r(X,C)=0.7, r(Y,C)=0.7 => partial corr r(X,Y|C) = -0.96 -> excluded!
+        let inf = CausalInference::default();
+        let mut col_corr = HashMap::new();
+        col_corr.insert(("C".into(), "X".into()), 0.7);
+        col_corr.insert(("C".into(), "Y".into()), 0.7);
+        col_corr.insert(("X".into(), "Y".into()), 0.0);
+        assert!(inf
+            .identify_confounders("X", "Y", &["C".into()], &col_corr)
+            .is_empty());
+
+        // 3. Small-sample Student-t CI (df=4 -> t_0.975,4 = 2.776 >> 1.96)
+        let x = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let y = [1.2_f32, 3.1, 2.5, 4.9, 4.4, 6.8];
+        let eff = inf.estimate_causal_effect(&x, &y, 3.5);
+        let half_w = 0.5 * (eff.confidence_interval.1 - eff.confidence_interval.0);
+        assert!(
+            half_w > 0.5,
+            "Student-t CI must widen properly at n=6 (got {half_w})"
+        );
+    }
+
+    #[test]
+    fn test_pc_stable_minimal_sep_set_and_positivity_violation_guard() {
+        // 1. Faithful 5-node SEM: X -> Z1 -> Y and W -> C <- Y (with W independent of X, Z1, Y).
+        //    Exact correlations:
+        //    r(X,Z1)=0.8, r(Z1,Y)=0.8, r(X,Y)=0.64;
+        //    C = 0.5*W + 0.5*Y + eps => r(W,C)=0.5, r(Y,C)=0.5, r(Z1,C)=0.4, r(X,C)=0.32, r(W,*)=0.
+        //    PC-stable must prune X-Y via Z1, prune Z1-C & X-C via Y, keep W-C & Y-C,
+        //    and orient the v-structure W -> C <- Y (with zero spurious Bidirected edges).
+        let mut inf = CausalInference::new(CausalConfig {
+            min_effect_size: 0.10,
+            significance_threshold: 0.05,
+            max_lag: 3,
+        });
+        let mut corr = HashMap::new();
+        corr.insert(("X".into(), "Z1".into()), 0.8);
+        corr.insert(("Z1".into(), "Y".into()), 0.8);
+        corr.insert(("X".into(), "Y".into()), 0.64);
+        corr.insert(("W".into(), "C".into()), 0.5);
+        corr.insert(("Y".into(), "C".into()), 0.5);
+        corr.insert(("Z1".into(), "C".into()), 0.4);
+        corr.insert(("X".into(), "C".into()), 0.32);
+        let g = inf.pc_skeleton_with_n(
+            &["X".into(), "Y".into(), "Z1".into(), "W".into(), "C".into()],
+            &corr,
+            Some(500),
+        );
+        assert!(
+            g.edges
+                .iter()
+                .any(|e| e.from == "W" && e.to == "C" && e.edge_type == EdgeType::Direct),
+            "Expected collider edge W -> C, got {:?}",
+            g.edges
+        );
+        assert!(
+            g.edges
+                .iter()
+                .any(|e| e.from == "Y" && e.to == "C" && e.edge_type == EdgeType::Direct),
+            "Expected collider edge Y -> C, got {:?}",
+            g.edges
+        );
+        assert!(
+            !g.edges.iter().any(|e| e.edge_type == EdgeType::Bidirected),
+            "Faithful DAG must not emit spurious Bidirected conflict edges: {:?}",
+            g.edges
+        );
+
+        // 2. Positivity / overlap violation: X = 2*Z + 1e-5 * noise => 1 - R^2_{X~Z} < 1e-4
+        let n = 100;
+        let z: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let x: Vec<f32> = z
+            .iter()
+            .enumerate()
+            .map(|(i, &zi)| 2.0 * zi + 1e-5 * ((i as f32) * 0.71).cos())
+            .collect();
+        let y: Vec<f32> = z.iter().map(|&zi| 3.0 * zi).collect();
+        let pos_eff = inf.estimate_causal_effect_adjusted(&x, &y, &[&z], 5.0);
+        assert_eq!(pos_eff.method, "positivity_violation");
+    }
+
+    #[test]
+    fn test_acklam_upper_tail_alpha_001_and_granger_nan_gap_lag_isolation() {
+        let z_01 = CausalInference::z_critical_two_tailed(0.01);
+        assert!(
+            (z_01 - 2.575_829_3).abs() < 1e-5,
+            "z_critical_two_tailed(0.01) must equal ~2.575829, got {z_01}"
+        );
+        let z_001 = CausalInference::z_critical_two_tailed(0.001);
+        assert!(
+            (z_001 - 3.290_526_7).abs() < 1e-4,
+            "z_critical_two_tailed(0.001) must equal ~3.290527, got {z_001}"
+        );
+
+        let mut inf = CausalInference::new(CausalConfig {
+            significance_threshold: 0.01,
+            min_effect_size: 0.05,
+            max_lag: 2,
+        });
+        let mut corr = HashMap::new();
+        corr.insert(("X".into(), "Y".into()), 0.35);
+        // At n=100, Fisher-Z = 0.5*ln((1.35)/(0.65))*sqrt(97) = 3.598 > 2.5758 -> edge MUST survive!
+        let g = inf.pc_skeleton_with_n(&["X".into(), "Y".into()], &corr, Some(100));
+        assert_eq!(
+            g.edges.len(),
+            1,
+            "alpha=0.01 must retain strong edge (Fisher-Z=3.60 > 2.58)"
+        );
+
+        // NaN gap test: alternating finite pair + NaN gap ensures zero contiguous lag-1 windows exist,
+        // so pre-compaction bug cannot fabricate spurious lag-1 causality across missing epochs.
+        let mut x = Vec::with_capacity(90);
+        let mut y = Vec::with_capacity(90);
+        for i in 0..90 {
+            if i % 2 == 0 {
+                x.push(((i as f32) * 0.2).sin());
+                y.push(((i as f32) * 0.2).sin() * 0.9);
+            } else {
+                x.push(f32::NAN);
+                y.push(f32::NAN);
+            }
+        }
+        let res = inf.granger_causality(&x, &y, 2);
+        assert!(
+            !res.causal,
+            "Every odd index is NaN, so zero contiguous lag windows exist"
+        );
+        assert_eq!(res.optimal_lag, 0);
     }
 }

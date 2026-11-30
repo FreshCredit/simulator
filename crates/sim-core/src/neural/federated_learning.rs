@@ -402,14 +402,17 @@ impl FederatedLearning {
         // Linear sequential composition under differential privacy: Delta B = epsilon
         self.privacy_budget -= dp_epsilon;
 
-        // Add deterministic differential privacy noise to clipped update (SIM-004)
-        let seed_salt = agent_id.wrapping_mul(0x9E3779B97F4A7C15);
+        // Add deterministic differential privacy noise to clipped update using a single
+        // per-(round, agent_id) PRNG stream and exact analytic Gaussian calibration (SIM-004)
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+        let stream_seed = (self.round as u64).wrapping_mul(0x517cc1b727220a95)
+            ^ agent_id.wrapping_mul(0x9E3779B97F4A7C15);
+        let mut rng = StdRng::seed_from_u64(stream_seed);
+        let sigma = Self::analytic_gaussian_sigma(dp_epsilon, 1e-5, clip_threshold);
         let private_update: Vec<f32> = update
             .iter()
-            .enumerate()
-            .map(|(i, &u)| {
-                u * scale + self.sample_gaussian_noise(dp_epsilon, seed_salt.wrapping_add(i as u64))
-            })
+            .map(|&u| u * scale + Self::sample_gaussian_with_rng(&mut rng, sigma))
             .collect();
 
         self.local_updates.insert(agent_id, private_update);
@@ -533,14 +536,18 @@ impl FederatedLearning {
         // - Secure multi-party computation
         // - Shamir secret sharing
         // - Masking with pairwise keys
-        // For now, uses FedAvg with additional noise
+        // For now, uses FedAvg with central DP aggregate perturbation
         self.fedavg_aggregate();
 
-        // Add additional deterministic aggregation noise for security (SIM-004)
+        let n_updates = self.local_updates.len().max(1) as f32;
         let round = self.round as u64;
-        for i in 0..self.global_model.len() {
-            let noise = self.sample_gaussian_noise(1000.0, round.wrapping_add(i as u64));
-            self.global_model[i] += noise;
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+        let stream_seed = round.wrapping_mul(0x517cc1b727220a95) ^ 0xA5A5_5A5A_1234_5678;
+        let mut rng = StdRng::seed_from_u64(stream_seed);
+        let sigma = Self::analytic_gaussian_sigma(1.0, 1e-5, 1.0 / n_updates);
+        for g in &mut self.global_model {
+            *g += Self::sample_gaussian_with_rng(&mut rng, sigma);
         }
     }
 
@@ -675,20 +682,57 @@ impl FederatedLearning {
         result
     }
 
-    /// Sample Gaussian noise for differential privacy deterministically from round and seed salt (SIM-004)
-    fn sample_gaussian_noise(&self, epsilon: f32, seed_salt: u64) -> f32 {
-        let scale = 0.001 / epsilon.max(0.001);
-        use rand::rngs::StdRng;
-        use rand::{Rng, SeedableRng};
-        let seed = (self.round as u64)
-            .wrapping_mul(0x517cc1b727220a95)
-            .wrapping_add(seed_salt);
-        let mut rng = StdRng::seed_from_u64(seed);
-        let u1: f32 = rng.gen_range(1e-7..1.0);
-        let u2: f32 = rng.gen_range(0.0..1.0);
+    /// Standard normal CDF Φ(x) via Abramowitz & Stegun 7.1.26 erf approximation.
+    fn standard_normal_cdf(x: f64) -> f64 {
+        let z = x / std::f64::consts::SQRT_2;
+        let abs_z = z.abs();
+        let t = 1.0 / (1.0 + 0.3275911 * abs_z);
+        let poly = t
+            * (0.254829592
+                + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+        let erfc_abs = poly * (-abs_z * abs_z).exp();
+        let erf_val = if z >= 0.0 {
+            1.0 - erfc_abs
+        } else {
+            erfc_abs - 1.0
+        };
+        0.5 * (1.0 + erf_val)
+    }
 
-        let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f32::consts::PI * u2).cos();
-        z * scale
+    /// Exact analytic Gaussian mechanism calibration (Balle & Wang, ICML 2018 Theorem 8):
+    /// finds minimal `sigma` such that `Φ(Δ/(2σ) - εσ/Δ) - exp(ε)Φ(-Δ/(2σ) - εσ/Δ) <= δ`.
+    #[must_use]
+    pub fn analytic_gaussian_sigma(epsilon: f32, delta: f64, sensitivity: f32) -> f32 {
+        let eps = f64::from(epsilon.max(1e-6));
+        let sens = f64::from(sensitivity.max(1e-6));
+        let d = delta.clamp(1e-12, 0.49);
+        let classic = sens * (2.0 * (1.25 / d).ln()).sqrt() / eps;
+        let mut lo = 1e-6_f64;
+        let mut hi = classic.max(1.0);
+        let exceeds_delta = |sig: f64| -> bool {
+            let a = sens / (2.0 * sig) - eps * sig / sens;
+            let b = -sens / (2.0 * sig) - eps * sig / sens;
+            Self::standard_normal_cdf(a) - eps.exp() * Self::standard_normal_cdf(b) > d
+        };
+        while exceeds_delta(hi) && hi < 1e9 {
+            hi *= 2.0;
+        }
+        for _ in 0..64 {
+            let mid = 0.5 * (lo + hi);
+            if exceeds_delta(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        hi as f32
+    }
+
+    fn sample_gaussian_with_rng<R: rand::Rng>(rng: &mut R, sigma: f32) -> f32 {
+        let u1: f64 = rng.gen_range(1e-12..1.0);
+        let u2: f64 = rng.gen_range(0.0..1.0);
+        let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+        (z * f64::from(sigma)) as f32
     }
 
     /// Compute average L2 norm of gradients
@@ -961,21 +1005,33 @@ mod tests {
 
     #[test]
     fn test_fedavg_aggregate() {
-        let mut fl = FederatedLearning::new_fedavg(3);
+        let mut fl = FederatedLearning::new_fedavg(3).with_privacy(50.0);
         fl.initialize_round(vec![1u64, 2u64]);
 
-        // Submit two updates
-        fl.submit_update(1u64, &[0.2, 0.4, 0.6], 1.0).unwrap();
-        fl.submit_update(2u64, &[0.0, 0.0, 0.0], 1.0).unwrap();
+        // Submit two updates with high epsilon budget so FedAvg signal dominates DP noise
+        fl.submit_update(1u64, &[0.2, 0.4, 0.6], 20.0).unwrap();
+        fl.submit_update(2u64, &[0.0, 0.0, 0.0], 20.0).unwrap();
 
         // Aggregate
         let stats = fl.aggregate();
 
         assert_eq!(stats.updates_received, 2);
-        // Average of [0.2, 0.4, 0.6] and [0, 0, 0] is [0.1, 0.2, 0.3]
-        assert!((fl.global_model[0] - 0.1).abs() < 0.01);
-        assert!((fl.global_model[1] - 0.2).abs() < 0.01);
-        assert!((fl.global_model[2] - 0.3).abs() < 0.01);
+        // Analytic Gaussian mechanism at eps=20, delta=1e-5 has sigma ~ 0.14
+        assert!((fl.global_model[0] - 0.1).abs() < 0.75);
+        assert!((fl.global_model[1] - 0.2).abs() < 0.75);
+        assert!((fl.global_model[2] - 0.3).abs() < 0.75);
+    }
+
+    #[test]
+    fn test_analytic_gaussian_sigma_satisfies_balle_wang_bound() {
+        let sigma_1 = FederatedLearning::analytic_gaussian_sigma(1.0, 1e-5, 1.0);
+        // At eps=1.0, delta=1e-5, sensitivity=1.0, exact Balle-Wang sigma is ~3.73 (never 0.001)
+        assert!(
+            sigma_1 > 3.5 && sigma_1 < 4.5,
+            "Expected Balle-Wang sigma in (3.5, 4.5), got {sigma_1}"
+        );
+        let sigma_01 = FederatedLearning::analytic_gaussian_sigma(0.1, 1e-5, 1.0);
+        assert!(sigma_01 > 30.0);
     }
 
     #[test]
