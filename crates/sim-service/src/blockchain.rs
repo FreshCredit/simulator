@@ -11,7 +11,7 @@ use tracing::{debug, info};
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
 /// Configuration for blockchain anchoring
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BlockchainConfig {
     /// URL of the agent-bridge service
     pub bridge_url: String,
@@ -19,6 +19,19 @@ pub struct BlockchainConfig {
     pub bridge_api_key: Option<String>,
     /// Enable/disable anchoring
     pub enabled: bool,
+}
+
+impl std::fmt::Debug for BlockchainConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockchainConfig")
+            .field("bridge_url", &self.bridge_url)
+            .field(
+                "bridge_api_key",
+                &self.bridge_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("enabled", &self.enabled)
+            .finish()
+    }
 }
 
 impl Default for BlockchainConfig {

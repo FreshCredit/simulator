@@ -515,6 +515,14 @@ fn generate_suggestions(
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_mock_response_and_suggestions_cover_live_ai() {
+        let reply = generate_mock_response("status", Some(42), Some(12), &[]);
+        assert!(reply.contains("42") && reply.contains("12"));
+        let sugg = generate_suggestions(Some(150), Some(5), &[]);
+        assert!(sugg.iter().any(|s| s.contains("population")));
+    }
+
     /// Test that `genome_gains` field is correctly populated from `genome.docas_beta()`
     /// Per §10.5.2: `genome_gains` must be heritable DOCAS gain traits
     #[test]

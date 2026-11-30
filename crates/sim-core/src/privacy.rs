@@ -133,7 +133,7 @@ impl Clone for DifferentialPrivacy {
     fn clone(&self) -> Self {
         // Fork independent PRNG state via OS entropy + monotonic counter so cloned
         // privacy trackers NEVER emit identical correlated noise streams.
-        let nonce = CLONE_NONCE.fetch_add(1, Ordering::Relaxed);
+        let nonce = CLONE_NONCE.fetch_add(1, Ordering::AcqRel);
         let rng = StdRng::from_rng(rand::rngs::OsRng).unwrap_or_else(|_| {
             StdRng::seed_from_u64(
                 nonce

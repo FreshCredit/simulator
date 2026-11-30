@@ -241,7 +241,11 @@ impl super::Simulation {
 
 #[cfg(test)]
 mod tests {
-    // This file contains only pub(super) methods on Simulation.
-    // No standalone pure functions exist for unit testing without
-    // instantiating the full Simulation state.
+    #[test]
+    fn test_collect_and_apply_debt_settlements_on_default_sim() {
+        let mut sim = super::super::Simulation::new_default();
+        let settlements = sim.collect_debt_settlements();
+        assert!(settlements.is_empty());
+        sim.apply_debt_settlements(settlements);
+    }
 }

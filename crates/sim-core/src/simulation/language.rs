@@ -426,7 +426,10 @@ impl super::Simulation {
 
 #[cfg(test)]
 mod tests {
-    // This file contains only pub(super) methods on Simulation.
-    // No standalone pure functions exist for unit testing without
-    // instantiating the full Simulation state.
+    #[test]
+    fn test_process_stage4_language_on_default_sim() {
+        let mut sim = super::super::Simulation::new_default();
+        sim.process_stage4_language();
+        assert_eq!(sim.tick, 0);
+    }
 }

@@ -333,9 +333,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_truncate() {
+    fn test_truncate_and_prompt_builder() {
         assert_eq!(truncate("hello", 10), "hello");
         assert_eq!(truncate("hello world", 5), "hello... (truncated)");
+        assert_eq!(estimate_tokens("abcdefgh"), 2);
+        assert!(SimulationPromptBuilder::system_instruction().contains("simulation agent"));
     }
 
     #[test]

@@ -59,49 +59,86 @@ pub fn normal_cdf(x: f32) -> f32 {
 ///
 /// # Returns
 /// true if sample size is adequate
+/// Canonical Acklam inverse standard normal CDF $\Phi^{-1}(p)$ (max relative error $< 1.15 \times 10^{-9}$).
+#[must_use]
+pub fn norm_inv(p_in: f64) -> f64 {
+    if !p_in.is_finite() {
+        return 0.0;
+    }
+    let p = p_in.clamp(1e-12, 1.0 - 1e-12);
+    const A: [f64; 6] = [
+        -3.969_683_028_665_376e1,
+        2.209_460_984_245_205e2,
+        -2.759_285_104_469_687e2,
+        1.383_577_518_672_69e2,
+        -3.066_479_806_614_716e1,
+        2.506_628_277_459_239e0,
+    ];
+    const B: [f64; 5] = [
+        -5.447_609_879_822_406e1,
+        1.615_858_368_580_409e2,
+        -1.556_989_798_598_866e2,
+        6.680_131_188_771_972e1,
+        -1.328_068_155_288_572e1,
+    ];
+    const C: [f64; 6] = [
+        -7.784_894_002_430_293e-3,
+        -3.223_964_580_411_365e-1,
+        -2.400_758_277_161_838e0,
+        -2.549_732_539_343_734e0,
+        4.374_664_141_464_968e0,
+        2.938_163_982_698_783e0,
+    ];
+    const D: [f64; 4] = [
+        7.784_695_709_041_462e-3,
+        3.224_671_290_700_398e-1,
+        2.445_134_137_142_996e0,
+        3.754_408_661_907_416e0,
+    ];
+    const P_LOW: f64 = 0.02425;
+    const P_HIGH: f64 = 1.0 - P_LOW;
+
+    if p < P_LOW {
+        let q = (-2.0 * p.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if p <= P_HIGH {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    }
+}
+
+/// Continuous Acklam inverse standard normal CDF $\Phi^{-1}(p)$ for sample-size power planning.
+#[inline]
+fn norm_inv_prob(p_in: f64) -> f64 {
+    norm_inv(p_in)
+}
+
+/// Validate sample size for statistical power using continuous inverse-normal quantiles.
 #[must_use]
 pub fn validate_sample_size(n: usize, effect_size: f32, alpha: f32, power: f32) -> bool {
     if n < 2 {
         return false;
     }
-
-    // Simplified power calculation for two-sample t-test
-    // n = 2 * ((z_(1-alpha/2) + z_power) / d)^2
-    let z_alpha = match alpha {
-        0.10 => 1.645,
-        0.05 => 1.96,
-        0.01 => 2.576,
-        _ => 1.96,
-    };
-
-    let z_power = match power {
-        0.80 => 0.84,
-        0.90 => 1.28,
-        0.95 => 1.645,
-        _ => 0.84,
-    };
-
-    let required_n = (2.0 * ((z_alpha + z_power) / effect_size.max(0.01)).powi(2)) as usize;
-    n >= required_n
+    n >= required_sample_size(effect_size, alpha, power)
 }
 
-/// Get minimum sample size recommendation
+/// Get minimum sample size recommendation via continuous inverse-normal power formula
 #[must_use]
 // TAG: surface=simulation owner=platform-team rule=GENERAL-001
 pub fn required_sample_size(effect_size: f32, alpha: f32, power: f32) -> usize {
-    let z_alpha = match alpha {
-        0.10 => 1.645,
-        0.05 => 1.96,
-        0.01 => 2.576,
-        _ => 1.96,
-    };
-    let z_power = match power {
-        0.80 => 0.84,
-        0.90 => 1.28,
-        0.95 => 1.645,
-        _ => 0.84,
-    };
-    (2.0 * ((z_alpha + z_power) / effect_size.max(0.01)).powi(2)) as usize
+    let a = f64::from(alpha).clamp(1e-9, 0.5);
+    let pw = f64::from(power).clamp(0.5, 1.0 - 1e-9);
+    let z_alpha = norm_inv_prob(1.0 - a * 0.5);
+    let z_power = norm_inv_prob(pw);
+    let d = f64::from(effect_size).abs().max(0.01);
+    (2.0 * ((z_alpha + z_power) / d).powi(2)).ceil() as usize
 }
 
 /// Check for NaN or Infinity in data
@@ -138,7 +175,22 @@ pub fn clean_numeric(values: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-/// Detect outliers using IQR method
+fn quantile_type7_f32(sorted: &[f32], q: f64) -> f32 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return sorted[0];
+    }
+    let idx = (q.clamp(0.0, 1.0) * (n - 1) as f64).clamp(0.0, (n - 1) as f64);
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = (idx - lo as f64) as f32;
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+/// Detect outliers using IQR method (Hyndman & Fan 1996 Type 7 linear quartiles)
 ///
 /// Values outside [Q1 - 1.5×IQR, Q3 + 1.5×IQR] are outliers
 ///
@@ -153,10 +205,8 @@ pub fn detect_outliers(values: &[f32]) -> Vec<usize> {
     let mut sorted: Vec<f32> = values.to_vec();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
-    let q1_idx = values.len() / 4;
-    let q3_idx = 3 * values.len() / 4;
-    let q1 = sorted[q1_idx];
-    let q3 = sorted[q3_idx];
+    let q1 = quantile_type7_f32(&sorted, 0.25);
+    let q3 = quantile_type7_f32(&sorted, 0.75);
     let iqr = q3 - q1;
 
     let lower_bound = q1 - 1.5 * iqr;
@@ -572,12 +622,32 @@ pub fn cohens_d_with_ci(group1: &[f32], group2: &[f32]) -> (f32, f32, f32) {
     // SE_d = sqrt((n1+n2)/(n1*n2) + d²/(2*(n1+n2)))
     let se_d = ((n1 + n2) / (n1 * n2) + d.powi(2) / (2.0 * (n1 + n2))).sqrt();
 
-    // 95% CI using normal approximation
-    let z = 1.96; // 95% confidence
+    // 95% CI using Student-t critical value at df = n1 + n2 - 2
+    let df = (n1 as f64 + n2 as f64 - 2.0).max(1.0);
+    let z = t_critical_95(df) as f32;
     let lower_ci = d - z * se_d;
     let upper_ci = d + z * se_d;
 
     (d, lower_ci, upper_ci)
+}
+
+fn t_critical_95(df: f64) -> f64 {
+    if !df.is_finite() || df >= 10_000.0 {
+        return norm_inv(0.975);
+    }
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    while crate::wetlab_calibration::f_distribution_p_value(hi * hi, 1.0, df) > 0.05 && hi < 1e6 {
+        hi *= 2.0;
+    }
+    for _ in 0..48 {
+        let mid = 0.5 * (lo + hi);
+        if crate::wetlab_calibration::f_distribution_p_value(mid * mid, 1.0, df) > 0.05 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
 }
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -779,13 +849,8 @@ pub fn welch_t_test(group1: &[f32], group2: &[f32]) -> (f32, f32) {
     };
 
     let t_abs = (t as f64).abs();
-    let z_equiv = if df > 1000.0 {
-        t_abs
-    } else {
-        let arg = (1.0 + (t_abs * t_abs) / df).ln();
-        (df * arg).sqrt() * (1.0 - 0.25 / df)
-    };
-    let p = (2.0 * (1.0 - normal_cdf(z_equiv as f32))).clamp(0.0, 1.0);
+    let p = crate::wetlab_calibration::f_distribution_p_value(t_abs * t_abs, 1.0, df)
+        .clamp(0.0, 1.0) as f32;
 
     (t, p)
 }
@@ -896,6 +961,13 @@ mod tests {
         // Large effect size (d=0.8) requires less
         let n_large = required_sample_size(0.8, 0.05, 0.80);
         assert!(n_large < 30);
+
+        let n_strict = required_sample_size(0.5, 0.001, 0.99);
+        assert!(n_strict > required_sample_size(0.5, 0.05, 0.80));
+        assert!((200..=260).contains(&n_strict), "n_strict was {n_strict}");
+        assert!((norm_inv(0.995) - 2.575_829_303_5).abs() < 1e-7);
+        assert!((norm_inv(0.005) + 2.575_829_303_5).abs() < 1e-7);
+        assert!((norm_inv(0.975) - 1.959_963_984_5).abs() < 1e-7);
     }
 
     #[test]
