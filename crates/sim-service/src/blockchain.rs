@@ -239,7 +239,12 @@ impl BlockchainAnchor {
         }
 
         // TAG: surface=simulation owner=research-team rule=SIM-001
-        let anchor_response: AnchorResponse = response.json().await?;
+        let anchor_response: AnchorResponse = crate::http_client::read_bounded_json(
+            response,
+            crate::http_client::DEFAULT_MAX_RESPONSE_BYTES,
+        )
+        .await
+        .map_err(|e| BlockchainError::Bridge(e.to_string()))?;
 
         info!(
             "Anchored simulation {} to testnet block {}",
@@ -310,7 +315,12 @@ impl BlockchainAnchor {
             return Err(BlockchainError::Bridge(error_text));
         }
 
-        let result = response.json().await?;
+        let result = crate::http_client::read_bounded_json(
+            response,
+            crate::http_client::DEFAULT_MAX_RESPONSE_BYTES,
+        )
+        .await
+        .map_err(|e| BlockchainError::Bridge(e.to_string()))?;
         Ok(result)
     }
 
@@ -334,7 +344,12 @@ impl BlockchainAnchor {
             return Err(BlockchainError::Bridge(error_text));
         }
 
-        let result = response.json().await?;
+        let result = crate::http_client::read_bounded_json(
+            response,
+            crate::http_client::DEFAULT_MAX_RESPONSE_BYTES,
+        )
+        .await
+        .map_err(|e| BlockchainError::Bridge(e.to_string()))?;
         Ok(result)
     }
 }

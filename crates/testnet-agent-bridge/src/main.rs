@@ -72,20 +72,30 @@ async fn require_bridge_auth(req: Request, next: Next) -> Result<Response, Statu
     }
 }
 
+fn is_hosted_runtime() -> bool {
+    let env_val = std::env::var("ENVIRONMENT")
+        .or_else(|_| std::env::var("FRESHCREDIT_ENV"))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(env_val.as_str(), "production" | "prod" | "staging")
+        || std::env::var("K_SERVICE").is_ok_and(|v| !v.trim().is_empty())
+        || std::env::var("CLOUD_RUN_JOB").is_ok_and(|v| !v.trim().is_empty())
+        || std::env::var("KUBERNETES_SERVICE_HOST").is_ok_and(|v| !v.trim().is_empty())
+}
+
 /// Get service seed from environment
-/// SECURITY: Returns error in production if not set (CRITICAL-001)
+/// SECURITY: Returns error in hosted/production/staging runtimes if not set (CRITICAL-001)
 fn get_service_seed() -> anyhow::Result<String> {
     if let Ok(seed) = std::env::var("SERVICE_ACCOUNT_SEED") {
         Ok(seed)
     } else {
-        // Check if we're in production
+        // Check if we're in a hosted runtime (production, staging, Cloud Run, Kubernetes)
         // TAG: surface=blockchain owner=blockchain-team rule=BC-001
-        if let Ok(env) = std::env::var("ENVIRONMENT") {
-            if env == "production" {
-                return Err(anyhow::anyhow!(
-                    "SERVICE_ACCOUNT_SEED must be set in production environment"
-                ));
-            }
+        if is_hosted_runtime() {
+            return Err(anyhow::anyhow!(
+                "SERVICE_ACCOUNT_SEED must be set in hosted/production environment"
+            ));
         }
 
         // Development fallback with warning
@@ -94,6 +104,8 @@ fn get_service_seed() -> anyhow::Result<String> {
         Ok("//Alice".to_string())
     }
 }
+
+const MAX_BRIDGE_BODY_BYTES: usize = 1024 * 1024;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -126,6 +138,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/health", get(health_handler))
         .merge(protected)
         .layer(cors_layer())
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(
+            MAX_BRIDGE_BODY_BYTES,
+        ))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BRIDGE_BODY_BYTES))
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(bridge);
 

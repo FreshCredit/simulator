@@ -520,7 +520,13 @@ v_thresh = -20*mV : mV
 
         // Apply astrocyte-mediated glutamate clearance
         let clearance_rate = self.glial_system.statistics().glutamate_clearance;
-        synapse.glutamate_concentration *= clearance_rate.powf(dt / 10.0);
+        if clearance_rate.is_finite() && dt.is_finite() && dt >= 0.0 {
+            let safe_rate = clearance_rate.clamp(0.0, 1.0);
+            let factor = safe_rate.powf((dt / 10.0).max(0.0));
+            if factor.is_finite() {
+                synapse.glutamate_concentration *= factor;
+            }
+        }
     }
 
     /// Trigger presynaptic spike in synapse

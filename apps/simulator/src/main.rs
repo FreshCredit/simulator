@@ -90,6 +90,23 @@ fn cors_layer() -> CorsLayer {
 // Router Setup
 // ============================================================================
 
+const SIMULATOR_LLMS_TXT: &str = "\
+# FreshCredit Simulator
+
+> Interactive multi-agent credit network, CLICS-4, and neural-biomechanical simulation surface.
+
+## Endpoints
+- [Simulator UI](https://simulator.freshcredit.com/): Interactive 3D and time-series simulation workbench
+- [Health](https://simulator.freshcredit.com/health): Simulator service health probe
+";
+
+async fn llms_txt() -> impl axum::response::IntoResponse {
+    (
+        [(http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        SIMULATOR_LLMS_TXT,
+    )
+}
+
 fn create_router(state: Arc<AppState>) -> Router {
     // CORS layer for API endpoints
     let cors = cors_layer();
@@ -99,6 +116,7 @@ fn create_router(state: Arc<AppState>) -> Router {
         .layer(DefaultBodyLimit::max(types::MAX_BODY_SIZE))
         // Main page
         .route("/", get(handlers::index))
+        .route("/llms.txt", get(llms_txt))
         // Health check
         .route("/health", get(handlers::health))
         // API proxy routes (forward to sim-service)

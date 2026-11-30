@@ -304,11 +304,18 @@ pub fn create_router_with_config_and_key(
             sim_service_auth_middleware,
         ));
 
-    // Combine all routes
+    // Combine all routes with explicit ingress body size limits
+    const MAX_SIM_SERVICE_BODY_BYTES: usize = 16 * 1024 * 1024;
     Router::new()
         .route("/health", get(health))
         .route("/docas/viz", get(crate::api::docas::docas_visualizer))
         .merge(protected_api)
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(
+            MAX_SIM_SERVICE_BODY_BYTES,
+        ))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            MAX_SIM_SERVICE_BODY_BYTES,
+        ))
         .layer(cors)
 }
 
