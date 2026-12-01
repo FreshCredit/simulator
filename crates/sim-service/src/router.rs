@@ -101,8 +101,8 @@ use crate::api::research::{
     search_literature, ResearchState,
 };
 use crate::api::results::{
-    create_version, delete_result, export_result, get_result, get_result_versions, get_stats,
-    list_results, store_result, ResultsState,
+    create_version, delete_result, export_result, get_leaderboard, get_result, get_result_versions,
+    get_stats, list_results, store_result, ResultsState,
 };
 use crate::api::sensitivity::{
     compare_methods, generate_spider_plot, generate_tornado, get_parameter_templates, list_methods,
@@ -538,7 +538,7 @@ fn build_results_routes() -> Router {
         )
         .route("/results/export/:result_id", get(export_result))
         .route("/results/stats", get(get_stats))
-        .route("/leaderboard", get(crate::api::results::get_leaderboard))
+        .route("/leaderboard", get(get_leaderboard))
         .with_state(results_state)
 }
 

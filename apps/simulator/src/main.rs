@@ -191,6 +191,7 @@ fn create_router(state: Arc<AppState>) -> Router {
         )
         // Validation routes
         .route("/api/validate", post(handlers::run_validation))
+        // Public simulation leaderboard proxy
         .route("/api/leaderboard", get(handlers::get_leaderboard));
 
     let static_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("static");
@@ -199,10 +200,24 @@ fn create_router(state: Arc<AppState>) -> Router {
     } else {
         ServeDir::new("static")
     };
+    let static_router = Router::new().nest_service("/", static_service).layer(
+        axum::middleware::from_fn(
+            |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| async move {
+                let mut res = next.run(req).await;
+                if res.status().is_success() {
+                    res.headers_mut().insert(
+                        axum::http::header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=2592000, immutable"),
+                    );
+                }
+                res
+            },
+        ),
+    );
 
     router
-        // Static files (CSS, JS)
-        .nest_service("/static", static_service)
+        // Static files (CSS, JS) with >= 30-day success-only Cache-Control
+        .nest("/static", static_router)
         .layer(cors)
         // P1-SECURITY: Allow this service to be embedded as a credentialless
         // cross-origin iframe from the staging/production web app.
@@ -222,7 +237,7 @@ fn create_router(state: Arc<AppState>) -> Router {
             HeaderName::from_static("content-security-policy"),
             HeaderValue::from_static(
                 "default-src 'self'; \
-                 script-src 'self' 'wasm-unsafe-eval' https://cdn.jsdelivr.net; \
+                 script-src 'self' 'wasm-unsafe-eval'; \
                  style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \
                  font-src 'self' https://fonts.gstatic.com; \
                  img-src 'self' data: https: blob:; \

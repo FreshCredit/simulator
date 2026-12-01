@@ -155,9 +155,11 @@ pub async fn ai_chat(
     axum::Json(mut request): axum::Json<AiChatRequest>,
 ) -> axum::Json<AiChatResponse> {
     if request.message.len() > 8_192 {
-        request
-            .message
-            .truncate(request.message.floor_char_boundary(8_192));
+        let mut end = 8_192.min(request.message.len());
+        while end > 0 && !request.message.is_char_boundary(end) {
+            end -= 1;
+        }
+        request.message.truncate(end);
     }
     let conversation_id = request.conversation_id.unwrap_or_else(|| {
         format!(

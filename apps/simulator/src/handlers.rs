@@ -735,6 +735,21 @@ mod tests {
             .into_response();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
+
+    #[tokio::test]
+    async fn test_get_leaderboard_handler() {
+        let (state, mock_server) = setup_state().await;
+        Mock::given(method("GET"))
+            .and(path("/api/leaderboard"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"leaderboard":[{"rank":1,"run_id":"r1","score":0.95}]}),
+            ))
+            .mount(&mock_server)
+            .await;
+
+        let response = get_leaderboard(State(state)).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
 }
 
 // ============================================================================
@@ -901,11 +916,6 @@ pub async fn get_simulation_report(State(state): State<Arc<AppState>>) -> impl I
     proxy_get(state, "/api/live/report").await
 }
 
-/// Get ranked simulation leaderboard (HTTP proxy to sim-service)
-pub async fn get_leaderboard(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    proxy_get(state, "/api/leaderboard").await
-}
-
 // ============================================================================
 // AI Chat Proxy Routes
 // ============================================================================
@@ -967,6 +977,11 @@ pub async fn ai_chat(State(state): State<Arc<AppState>>, body: Body) -> impl Int
 /// Run validation suite
 pub async fn run_validation(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     proxy_post(state, "/api/validate").await
+}
+
+/// Public simulation leaderboard proxy
+pub async fn get_leaderboard(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    proxy_get(state, "/api/leaderboard").await
 }
 
 // ============================================================================

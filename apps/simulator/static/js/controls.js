@@ -106,7 +106,7 @@ const SimulatorControls = (function() {
                 'dial-trust-decay': 1,
                 'dial-reputation-threshold': 5
             },
-            hypothesis: 'Is trust measurable? Yes — trust functions as a scale-invariant stabilizing operator minimizing prediction error across biological (DOCAS), linguistic (CLICS³), and financial systems.',
+            hypothesis: 'Is trust measurable? Yes — trust functions as a scale-invariant stabilizing operator minimizing prediction error across biological (DOCAS), linguistic (CLICS-4), and financial systems.',
             math: 'ΔS_t = r_t[λ⁺ε_t⁺ - λ⁻ε_t⁻] - δ_S(S_t - S_base)  |  Corridor: [S_base - λ⁻/δ_S, S_base + λ⁺/δ_S]',
             nullHypothesis: 'Trust is an unmeasurable subjective sentiment; multi-agent inequality emerges from noise (λ⁺ = λ⁻ = 0, ΔH ≥ 0).'
         },
@@ -115,7 +115,7 @@ const SimulatorControls = (function() {
             stage: 5,
             params: {},
             batteryId: 'master-law',
-            hypothesis: 'Is trust measurable? Yes — trust functions as a scale-invariant stabilizing operator minimizing prediction error across biological (DOCAS), linguistic (CLICS³), and financial systems.',
+            hypothesis: 'Is trust measurable? Yes — trust functions as a scale-invariant stabilizing operator minimizing prediction error across biological (DOCAS), linguistic (CLICS-4), and financial systems.',
             math: 'ΔS_t = r_t[λ⁺ε_t⁺ - λ⁻ε_t⁻] - δ_S(S_t - S_base)  |  Corridor: [S_base - λ⁻/δ_S, S_base + λ⁺/δ_S]',
             nullHypothesis: 'Trust is an unmeasurable subjective sentiment; multi-agent inequality emerges from noise (λ⁺ = λ⁻ = 0, ΔH ≥ 0).'
         },

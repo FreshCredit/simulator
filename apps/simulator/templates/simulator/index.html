@@ -190,7 +190,7 @@
                     <div class="hypothesis-box" id="hypothesis-box">
                         <div class="hypothesis-label" id="hypothesis-title">Core Question: Is Trust Measurable?</div>
                         <p class="hypothesis-text" id="hypothesis-text">
-                            Trust functions as a scale-invariant stabilizing operator minimizing prediction error across biological (DOCAS), linguistic (CLICS³), and financial systems.
+                            Trust functions as a scale-invariant stabilizing operator minimizing prediction error across biological (DOCAS), linguistic (CLICS-4), and financial systems.
                         </p>
                         <div class="math-model-box" id="hypothesis-math">
                             ΔS_t = r_t[λ⁺ε_t⁺ - λ⁻ε_t⁻] - δ_S(S_t - S_base)  |  Corridor: [S_base - λ⁻/δ_S, S_base + λ⁺/δ_S]
@@ -1374,7 +1374,7 @@
                 </section>
                 </div> <!-- End Left Pane -->
 
-                <!-- Right Pane: 3D Cortical Brain & CLICS³ Colexification Graph -->
+                <!-- Right Pane: 3D Cortical Brain & CLICS-4 Colexification Graph -->
                 <div class="inspector-col">
                 <!-- Wet-Lab & IoT Wearable Biomarkers -->
                 <section class="inspector-section">
@@ -1432,14 +1432,14 @@
                     </p>
                 </section>
                 
-                <!-- 6. CLICS³ Language Graph (Colexification visualization) -->
+                <!-- 6. CLICS-4 Language Graph (Colexification visualization) -->
                 <section class="inspector-section">
-                    <h3 class="inspector-section-title">Language Structure (CLICS³)</h3>
+                    <h3 class="inspector-section-title">Language Structure (CLICS-4)</h3>
                     <div class="clics-canvas-container" style="position: relative; width: 100%; height: 260px; background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%); border-radius: 8px; overflow: hidden;"> <!-- UI-EXEMPT: UI-001 WebGL canvas gradient -->
                         <div id="clics-canvas" class="clics-canvas" style="width: 100%; height: 100%;"></div>
                     </div>
                     <p class="text-xs text-muted-foreground mt-2" style="font-size: 0.75rem; color: #888; margin-top: 0.5rem;"> <!-- UI-EXEMPT: UI-001 muted text -->
-                        CLICS³ colexification graph showing concept relationships.
+                        CLICS-4 colexification graph showing concept relationships.
                         Nodes are concepts, edges show cross-linguistic colexification patterns weighted by embedding cosine similarity.
                         Drag nodes to explore connections.
                     </p>
@@ -1452,12 +1452,12 @@
 {% endblock %}
 
 {% block scripts %}
-    <!-- Three.js for Brain Visualization -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    <!-- Local Vendored Three.js for Brain Visualization (zero external CDN dependency) -->
+    <script src="/static/js/vendor/three.min.js?v=4.0.1"></script>
+    <script src="/static/js/vendor/OrbitControls.js?v=4.0.1"></script>
     
-    <!-- D3.js for CLICS Visualization -->
-    <script src="https://d3js.org/d3.v7.min.js"></script>
+    <!-- Local Vendored D3.js for CLICS-4 Visualization -->
+    <script src="/static/js/vendor/d3.v7.min.js?v=4.0.1"></script>
     
     <!-- Simulator Scripts -->
     <script src="/static/js/pixelated_loader.js?v=4.0.1"></script>

@@ -281,15 +281,22 @@ pub async fn list_results(
 /// Public leaderboard entry ranked by verifiable simulation score.
 #[derive(Debug, Clone, Serialize)]
 pub struct LeaderboardEntry {
+    /// 1-based rank on the leaderboard
     pub rank: usize,
+    /// Simulation run identifier
     pub run_id: String,
+    /// Experiment identifier
     pub experiment_id: String,
+    /// Creator identifier
     pub created_by: String,
+    /// Verifiable composite score
     pub score: f64,
+    /// Execution duration in seconds
     pub duration_secs: f64,
 }
 
 /// GET /api/leaderboard - Ranked simulation leaderboard for public "magnet" verification.
+/// Uses IEEE-754 total-order `f64::total_cmp` descending with deterministic ascending `run_id` tie-breaking.
 pub async fn get_leaderboard(State(state): State<ResultsState>) -> Json<serde_json::Value> {
     let query = crate::persistence::result_store::ResultQuery {
         experiment_id: None,
@@ -312,7 +319,10 @@ pub async fn get_leaderboard(State(state): State<ResultsState>) -> Json<serde_js
             (s, r)
         })
         .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.run_id.cmp(&b.1.run_id))
+    });
     let entries: Vec<LeaderboardEntry> = scored
         .into_iter()
         .take(25)
@@ -529,5 +539,43 @@ mod tests {
         let state = test_results_state();
         let response = get_stats(State(state)).await;
         assert_eq!(response.0.total_results, 0);
+    }
+
+    #[tokio::test]
+    async fn test_get_leaderboard_total_cmp_nan_safe_and_tie_break() {
+        let state = test_results_state();
+        for (run_id, metrics) in [
+            ("run_b", serde_json::json!({"score": 0.85})),
+            ("run_a", serde_json::json!({"score": 0.85})),
+            ("run_top", serde_json::json!({"mean_trust": 0.92})),
+            ("run_nan", serde_json::json!({"score": f64::NAN})),
+        ] {
+            let _ = store_result(
+                State(state.clone()),
+                Json(StoreResultRequest {
+                    experiment_id: "exp_1".to_string(),
+                    experiment_name: Some("Exp 1".to_string()),
+                    run_id: run_id.to_string(),
+                    config: serde_json::json!({}),
+                    metrics,
+                    artifacts: None,
+                    figures: None,
+                    created_by: "researcher".to_string(),
+                    duration_secs: 1.5,
+                    tags: None,
+                    description: None,
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        let resp = get_leaderboard(State(state)).await;
+        let board = resp.0["leaderboard"].as_array().unwrap();
+        assert_eq!(board.len(), 4);
+        assert_eq!(board[0]["run_id"], "run_top");
+        assert_eq!(board[1]["run_id"], "run_a");
+        assert_eq!(board[2]["run_id"], "run_b");
+        assert_eq!(board[3]["run_id"], "run_nan");
+        assert_eq!(board[3]["score"], 0.0);
     }
 }
