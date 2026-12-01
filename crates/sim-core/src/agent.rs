@@ -602,7 +602,9 @@ impl Agent {
                     as f32
                     + 0.5)
                     / 10000.0;
-                (u.powf(0.5) * (1.0 - (1.0 - u).powf(0.2))).clamp(0.02, 0.98)
+                let u_safe = u.clamp(1e-6, 1.0 - 1e-6).max(0.0);
+                (u_safe.max(0.0).powf(0.5) * (1.0 - (1.0 - u_safe).max(0.0).powf(0.2)))
+                    .clamp(0.02, 0.98)
             },
             biomarkers: initial_biomarkers,
         }

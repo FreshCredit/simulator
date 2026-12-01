@@ -901,6 +901,11 @@ pub async fn get_simulation_report(State(state): State<Arc<AppState>>) -> impl I
     proxy_get(state, "/api/live/report").await
 }
 
+/// Get ranked simulation leaderboard (HTTP proxy to sim-service)
+pub async fn get_leaderboard(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    proxy_get(state, "/api/leaderboard").await
+}
+
 // ============================================================================
 // AI Chat Proxy Routes
 // ============================================================================

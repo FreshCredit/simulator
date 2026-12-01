@@ -538,6 +538,7 @@ fn build_results_routes() -> Router {
         )
         .route("/results/export/:result_id", get(export_result))
         .route("/results/stats", get(get_stats))
+        .route("/leaderboard", get(crate::api::results::get_leaderboard))
         .with_state(results_state)
 }
 

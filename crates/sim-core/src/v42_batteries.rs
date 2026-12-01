@@ -247,7 +247,8 @@ pub fn run_sim_patch1_hcn1_transfer_ratio(camp_concentration_um: f64) -> f64 {
     let storm_ratio = 0.318;
     let camp = camp_concentration_um.clamp(0.01, 2.0);
     // Hill equation transition representing cAMP-binding shift in v_half
-    let shift = (camp.powf(1.5)) / (camp.powf(1.5) + 0.35f64.powf(1.5));
+    let camp_pow = camp.max(0.0).powf(1.5);
+    let shift = camp_pow / (camp_pow + 0.35f64.max(0.0).powf(1.5));
     basal_ratio - (shift * (basal_ratio - storm_ratio))
 }
 

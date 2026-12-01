@@ -278,6 +278,57 @@ pub async fn list_results(
     }))
 }
 
+/// Public leaderboard entry ranked by verifiable simulation score.
+#[derive(Debug, Clone, Serialize)]
+pub struct LeaderboardEntry {
+    pub rank: usize,
+    pub run_id: String,
+    pub experiment_id: String,
+    pub created_by: String,
+    pub score: f64,
+    pub duration_secs: f64,
+}
+
+/// GET /api/leaderboard - Ranked simulation leaderboard for public "magnet" verification.
+pub async fn get_leaderboard(State(state): State<ResultsState>) -> Json<serde_json::Value> {
+    let query = crate::persistence::result_store::ResultQuery {
+        experiment_id: None,
+        status: Some(ResultStatus::Completed),
+        created_by: None,
+        tags: None,
+        limit: 100,
+        offset: 0,
+    };
+    let (results, _) = state.store.list(query).await;
+    let mut scored: Vec<(f64, StoredResult)> = results
+        .into_iter()
+        .map(|r| {
+            let s = r.metrics["score"]
+                .as_f64()
+                .or_else(|| r.metrics["mean_trust"].as_f64())
+                .or_else(|| r.metrics["accuracy"].as_f64())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            (s, r)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let entries: Vec<LeaderboardEntry> = scored
+        .into_iter()
+        .take(25)
+        .enumerate()
+        .map(|(i, (score, r))| LeaderboardEntry {
+            rank: i + 1,
+            run_id: r.run_id,
+            experiment_id: r.experiment_id,
+            created_by: r.created_by,
+            score,
+            duration_secs: r.duration_secs,
+        })
+        .collect();
+    Json(serde_json::json!({ "leaderboard": entries }))
+}
+
 // TAG: surface=simulation owner=research-team rule=SIM-001
 /// GET /api/results/:id - Get specific result
 /// # Errors

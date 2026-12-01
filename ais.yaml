@@ -1,0 +1,11 @@
+version: 1.0.0
+profile: "rust"
+pallets:
+  - "core"
+languages: ["rust"]
+root_allow_dirs:
+  - "crates"
+  - "apps"
+exclude:
+  - "**/target/**"
+  - "**/.ais/**"

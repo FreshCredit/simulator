@@ -273,7 +273,9 @@ fn evaluate_battery_part2(id: &str, p: &Value) -> axum::response::Response {
                 .map(|_| {
                     let u1: f32 = rng.gen_range(0.001..1.0);
                     let u2: f32 = rng.gen_range(0.001..1.0);
-                    (u1.powf(0.5) * u2.powf(0.2)).clamp(0.05, 0.95)
+                    (u1.clamp(0.001, 1.0).max(0.0).powf(0.5)
+                        * u2.clamp(0.001, 1.0).max(0.0).powf(0.2))
+                    .clamp(0.05, 0.95)
                 })
                 .collect();
             let res = sim_core::baylor_gating::run_baylor_simulation(&kappas, seed);

@@ -190,7 +190,8 @@ fn create_router(state: Arc<AppState>) -> Router {
             get(handlers::stream_experiment_progress),
         )
         // Validation routes
-        .route("/api/validate", post(handlers::run_validation));
+        .route("/api/validate", post(handlers::run_validation))
+        .route("/api/leaderboard", get(handlers::get_leaderboard));
 
     let static_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("static");
     let static_service = if static_dir.is_dir() {

@@ -102,7 +102,8 @@ impl IonChannel {
 /// Temperature-corrected rate constant
 #[must_use]
 pub fn temperature_correction(rate: f32, temp_c: f32, base_temp_c: f32) -> f32 {
-    let q10_factor = HH_Q10.powf((temp_c - base_temp_c) / 10.0);
+    let q10_exp = ((temp_c - base_temp_c) / 10.0).clamp(-10.0, 10.0);
+    let q10_factor = HH_Q10.max(0.0).powf(q10_exp);
     rate * q10_factor
 }
 
