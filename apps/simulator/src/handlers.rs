@@ -880,17 +880,17 @@ pub async fn live_intervention(
 
 /// Pause live simulation
 pub async fn pause_simulation(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    proxy_post_empty(state, "/api/live/pause").await
+    proxy_post(state, "/api/live/pause").await
 }
 
 /// Resume live simulation
 pub async fn resume_simulation(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    proxy_post_empty(state, "/api/live/resume").await
+    proxy_post(state, "/api/live/resume").await
 }
 
 /// Stop live simulation
 pub async fn stop_simulation(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    proxy_post_empty(state, "/api/live/stop").await
+    proxy_post(state, "/api/live/stop").await
 }
 
 /// Get live simulation status
@@ -1088,26 +1088,4 @@ async fn proxy_post_body(state: Arc<AppState>, path: &str, body: Body) -> Respon
         }
     }
     // TAG: surface=simulation owner=research-team rule=SIM-001
-}
-
-async fn proxy_post_empty(state: Arc<AppState>, path: &str) -> Response {
-    let req = state
-        .http_client
-        .post(format!("{}{}", state.sim_service_url, path))
-        .timeout(PROXY_TIMEOUT);
-    match attach_service_auth(req, &state).send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            let body = read_bounded_text_sim(resp, MAX_BODY_SIZE).await;
-            (
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                body,
-            )
-                .into_response()
-        }
-        Err(e) => {
-            warn!("sim-service error: {e}");
-            service_unavailable_response()
-        }
-    }
 }
