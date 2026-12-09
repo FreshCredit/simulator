@@ -762,7 +762,7 @@ pub const fn cognitive_cost(action: &Action) -> f32 {
 /// Per §6.4: Cognitive costs reduce available DMN budget
 pub fn compute_dmn_budget_reduction(
     actions: &[Action],
-    adapter: &dyn ChoiceArchitectureAdapter,
+    adapter: &impl ChoiceArchitectureAdapter,
     context: &Context,
 ) -> f32 {
     actions
@@ -816,7 +816,7 @@ pub fn apply_nudges_with_adapter(
     candidates: &[(Action, f32)],
     agent: &Agent,
     context: &Context,
-    adapter: &dyn ChoiceArchitectureAdapter,
+    adapter: &impl ChoiceArchitectureAdapter,
 ) -> Vec<(Action, f32)> {
     if !adapter.is_enabled() {
         return uniform_weights(candidates);

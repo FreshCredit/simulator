@@ -368,6 +368,7 @@ fn test_docas_toggle_off() {
 #[test]
 fn test_9_cell_movement_selects_best_cell() {
     let mut sim = Simulation::new_default();
+    sim.config.toggles.dmn_enabled = false;
 
     // Spawn agent at center
     // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -377,11 +378,13 @@ fn test_9_cell_movement_selects_best_cell() {
     // Clear all resources
     for resource in &mut sim.environment.resources {
         resource.amount = 0.0;
+        resource.regrowth_rate = 0.0;
     }
 
     // Put high resources to the east (33, 32)
     let east_idx = 33 + 32 * 64;
     sim.environment.resources[east_idx].amount = 100.0;
+    sim.environment.resources[east_idx].capacity = 150.0;
 
     // Set agent's Dopamine high (drives toward resources)
     sim.agents[0].docas.levels[crate::types::D] = 0.9;

@@ -48,7 +48,15 @@ fn verify_bridge_api_key(headers: &HeaderMap, expected_key: Option<&str>, is_pro
             headers
                 .get(axum::http::header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.strip_prefix("Bearer "))
+                .and_then(|s| {
+                    let t = s.trim_start();
+                    if t.get(..6)?.eq_ignore_ascii_case("bearer") && t[6..].starts_with(' ') {
+                        let tok = t[6..].trim();
+                        (!tok.is_empty()).then_some(tok)
+                    } else {
+                        None
+                    }
+                })
         });
     let Some(token) = provided else {
         return false;
@@ -62,26 +70,36 @@ fn verify_bridge_api_key(headers: &HeaderMap, expected_key: Option<&str>, is_pro
     diff == 0
 }
 
-async fn require_bridge_auth(req: Request, next: Next) -> Result<Response, StatusCode> {
-    let expected = std::env::var("BRIDGE_API_KEY").ok();
-    let is_prod = std::env::var("ENVIRONMENT").is_ok_and(|e| e == "production");
-    if verify_bridge_api_key(req.headers(), expected.as_deref(), is_prod) {
-        Ok(next.run(req).await)
-    } else {
-        Err(StatusCode::UNAUTHORIZED)
-    }
+fn is_truthy_flag(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 fn is_hosted_runtime() -> bool {
     let env_val = std::env::var("ENVIRONMENT")
-        .or_else(|_| std::env::var("FRESHCREDIT_ENV"))
+        .or_else(|_| std::env::var("HOSTED_ENV"))
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
     matches!(env_val.as_str(), "production" | "prod" | "staging")
+        || std::env::var("PRODUCTION").is_ok_and(|v| is_truthy_flag(&v))
         || std::env::var("K_SERVICE").is_ok_and(|v| !v.trim().is_empty())
         || std::env::var("CLOUD_RUN_JOB").is_ok_and(|v| !v.trim().is_empty())
         || std::env::var("KUBERNETES_SERVICE_HOST").is_ok_and(|v| !v.trim().is_empty())
+}
+
+async fn require_bridge_auth(req: Request, next: Next) -> Result<Response, StatusCode> {
+    let expected = std::env::var("BRIDGE_API_KEY").ok();
+    let hosted = is_hosted_runtime();
+    if verify_bridge_api_key(req.headers(), expected.as_deref(), hosted) {
+        Ok(next.run(req).await)
+    } else if hosted && expected.as_deref().is_none_or(str::is_empty) {
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
 }
 
 /// Get service seed from environment

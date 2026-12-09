@@ -561,12 +561,8 @@ impl DataQualityReport {
 #[must_use]
 pub fn cohens_d_with_ci(group1: &[f32], group2: &[f32]) -> (f32, f32, f32) {
     // Validate numeric inputs
-    if let Err(invalid) = validate_numeric(group1) {
-        eprintln!("Warning: NaN/Inf in group1 at indices: {invalid:?}");
-    }
-    if let Err(invalid) = validate_numeric(group2) {
-        eprintln!("Warning: NaN/Inf in group2 at indices: {invalid:?}");
-    }
+    let _ = validate_numeric(group1);
+    let _ = validate_numeric(group2);
 
     // Clean the data
     let g1_clean = clean_numeric(group1);
@@ -580,19 +576,8 @@ pub fn cohens_d_with_ci(group1: &[f32], group2: &[f32]) -> (f32, f32, f32) {
     }
 
     // Check sample size adequacy for medium effect size (d=0.5)
-    if !validate_sample_size(g1_clean.len(), 0.5, 0.05, 0.80) {
-        eprintln!(
-            "Warning: Sample size {} may be underpowered for detecting medium effects",
-            g1_clean.len()
-        );
-        // TAG: surface=simulation owner=platform-team rule=GENERAL-001
-    }
-    if !validate_sample_size(g2_clean.len(), 0.5, 0.05, 0.80) {
-        eprintln!(
-            "Warning: Sample size {} may be underpowered for detecting medium effects",
-            g2_clean.len()
-        );
-    }
+    let _underpowered_g1 = !validate_sample_size(g1_clean.len(), 0.5, 0.05, 0.80);
+    let _underpowered_g2 = !validate_sample_size(g2_clean.len(), 0.5, 0.05, 0.80);
 
     // Means
     let mean1 = g1_clean.iter().sum::<f32>() / n1;

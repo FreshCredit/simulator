@@ -1,8 +1,7 @@
 # Testnet Agent Bridge - Dockerfile
 # Bridges agent requests to testnet nodes
 
-ARG DEPS_IMAGE=us-central1-docker.pkg.dev/${PROJECT_ID}/websites/freshcredit-deps:latest
-FROM ${DEPS_IMAGE} AS builder
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 
 USER root
 WORKDIR /app
@@ -26,7 +25,7 @@ RUN mkdir -p /app/target-testnet-agent-bridge/release
 RUN cargo build --release --locked -p testnet-agent-bridge
 
 # Runtime stage
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 # Install runtime dependencies
 RUN apt-get update && apt-get upgrade -y && apt-get install -y ca-certificates libssl3 curl && rm -rf /var/lib/apt/lists/*

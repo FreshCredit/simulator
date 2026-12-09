@@ -15,6 +15,109 @@ use crate::agent::Agent;
 use crate::genome::Genome;
 use crate::types::{AgentId, Tick, DOCAS_SIZE};
 
+/// 5x5 DOCAS channel coupling matrix W with Gershgorin strict row diagonal dominance:
+/// |W_ii| > sum_{j != i} |W_ij| for all i in 0..5.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DocasCouplingMatrix {
+    /// Row-major 5x5 coupling gain matrix W over [D, O, C, A, S].
+    pub weights: [[f32; DOCAS_SIZE]; DOCAS_SIZE],
+}
+
+impl Default for DocasCouplingMatrix {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl DocasCouplingMatrix {
+    /// Purely diagonal identity coupling matrix (preserves legacy uncoupled trajectories).
+    #[must_use]
+    pub const fn identity() -> Self {
+        Self {
+            weights: [
+                [1.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
+    /// Construct a coupling matrix validated for strict Gershgorin row diagonal dominance.
+    pub fn try_new(weights: [[f32; DOCAS_SIZE]; DOCAS_SIZE]) -> Result<Self, &'static str> {
+        let candidate = Self { weights };
+        if !candidate.is_strictly_diagonally_dominant() {
+            return Err("DocasCouplingMatrix violates strict Gershgorin row diagonal dominance");
+        }
+        Ok(candidate)
+    }
+
+    /// Minimum Gershgorin dominance ratio min_i (|W_ii| / sum_{j != i} |W_ij|).
+    #[must_use]
+    pub fn min_gershgorin_ratio(&self) -> f32 {
+        let mut min_ratio = f32::INFINITY;
+        for i in 0..DOCAS_SIZE {
+            let diag = self.weights[i][i].abs();
+            let off: f32 = (0..DOCAS_SIZE)
+                .filter(|&j| j != i)
+                .map(|j| self.weights[i][j].abs())
+                .sum();
+            let r = if off <= 1e-12 {
+                if diag > 0.0 {
+                    f32::INFINITY
+                } else {
+                    0.0
+                }
+            } else {
+                diag / off
+            };
+            min_ratio = min_ratio.min(r);
+        }
+        min_ratio
+    }
+
+    /// Returns true iff all entries are finite and |W_ii| > sum_{j != i} |W_ij| for every channel i.
+    #[must_use]
+    pub fn is_strictly_diagonally_dominant(&self) -> bool {
+        for i in 0..DOCAS_SIZE {
+            let mut off = 0.0f32;
+            for j in 0..DOCAS_SIZE {
+                let w = self.weights[i][j];
+                if !w.is_finite() {
+                    return false;
+                }
+                if i != j {
+                    off += w.abs();
+                }
+            }
+            if self.weights[i][i].abs() <= off {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Project a 5-channel stimulus vector through W (clamped to [-1, 1] per channel).
+    #[must_use]
+    pub fn project_stimuli(&self, stimuli: [f32; DOCAS_SIZE]) -> [f32; DOCAS_SIZE] {
+        let mut out = [0.0f32; DOCAS_SIZE];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let mut acc = 0.0f32;
+            for (j, &raw_s) in stimuli.iter().enumerate() {
+                let s = if raw_s.is_finite() {
+                    raw_s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                acc += self.weights[i][j] * s;
+            }
+            *slot = acc.clamp(-1.0, 1.0);
+        }
+        out
+    }
+}
+
 /// Default window size for trust curvature calculation  // SIM-TRUST-001: Uses `compute_tau()`
 pub const CURVATURE_WINDOW_SIZE: usize = 10;
 
@@ -122,6 +225,24 @@ impl DocasState {
             threat_signal,
             action_urgency,
             stability_signal,
+        );
+    }
+
+    /// Update DOCAS state using a Gershgorin-validated 5x5 coupling matrix W.
+    pub fn update_coupled(
+        &mut self,
+        genome: &Genome,
+        coupling: &DocasCouplingMatrix,
+        stimuli: [f32; DOCAS_SIZE],
+    ) {
+        let projected = coupling.project_stimuli(stimuli);
+        self.update(
+            genome,
+            projected[0],
+            projected[1],
+            projected[2],
+            projected[3],
+            projected[4],
         );
     }
 
@@ -867,6 +988,29 @@ mod tests {
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
         // τ = (0.8 + 0.6 + 0.7) / (1 + 0.2 + 0.1) = 2.1 / 1.3 ≈ 1.615
         assert!((tau - 1.615).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_docas_coupling_matrix_gershgorin_dominance() {
+        let diag = DocasCouplingMatrix::identity();
+        assert!(diag.is_strictly_diagonally_dominant());
+        let coupled = DocasCouplingMatrix::try_new([
+            [0.85, 0.05, -0.05, 0.03, 0.02],
+            [0.04, 0.85, -0.04, 0.02, 0.05],
+            [-0.06, -0.04, 0.85, 0.08, -0.03],
+            [0.03, 0.02, 0.08, 0.85, -0.04],
+            [0.04, 0.05, -0.04, -0.03, 0.85],
+        ])
+        .expect("strictly diagonally dominant matrix must pass");
+        assert!(coupled.min_gershgorin_ratio() > 3.5);
+        assert!(DocasCouplingMatrix::try_new([
+            [0.30, 0.25, 0.25, 0.25, 0.25],
+            [0.0, 1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 1.0],
+        ])
+        .is_err());
     }
 
     #[test]

@@ -70,8 +70,8 @@ impl TwinHeritabilityExperiment {
 
     /// Generate MZ twin pair (identical genome)
     fn generate_mz_pair(parent: &UnifiedAgent) -> TwinPair {
-        let twin1 = parent.create_mz_twin(0);
-        let twin2 = parent.create_mz_twin(0);
+        let twin1 = crate::unified_agent::spawn_mz_twin(parent, 0);
+        let twin2 = crate::unified_agent::spawn_mz_twin(parent, 0);
 
         TwinPair {
             twin1,
@@ -82,8 +82,8 @@ impl TwinHeritabilityExperiment {
 
     /// Generate DZ twin pair (50% shared genes)
     fn generate_dz_pair(parent1: &UnifiedAgent, parent2: &UnifiedAgent) -> TwinPair {
-        let twin1 = parent1.create_dz_twin(parent2, 0);
-        let twin2 = parent1.create_dz_twin(parent2, 0);
+        let twin1 = crate::unified_agent::spawn_dz_twin(parent1, parent2, 0);
+        let twin2 = crate::unified_agent::spawn_dz_twin(parent1, parent2, 0);
 
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
         TwinPair {

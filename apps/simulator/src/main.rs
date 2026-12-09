@@ -334,7 +334,10 @@ mod tests {
         let state = Arc::new(AppState {
             sim_service_url: "http://localhost:8082".to_string(),
             sim_service_api_key: None,
-            http_client: reqwest::Client::new(),
+            http_client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap(),
         });
         let router = create_router(state);
         let _ = router;

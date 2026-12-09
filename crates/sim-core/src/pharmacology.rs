@@ -85,19 +85,36 @@ impl PharmIntervention {
     }
 
     /// Create roflumilast (PDE4B inhibitor) intervention
-    /// Effect: Increases dopamine (simulating PDE4B inhibition)
+    /// Effect: Inhibits PDE4B degradation in `pde4b_pathway`, elevating cAMP/D signaling.
     #[must_use]
     pub fn roflumilast(start_tick: Tick) -> Self {
+        let d_delta = Self::roflumilast_camp_dopamine_delta(0.5, 0.70);
         Self {
             name: "Roflumilast".to_string(),
             drug_type: DrugType::Roflumilast,
             target_components: vec![0], // D = Dopamine
-            effect_magnitudes: vec![0.1],
+            effect_magnitudes: vec![d_delta],
             duration: 72, // ~72 hours (3 days)
             onset_delay: 2,
             start_tick,
             active: true,
         }
+    }
+
+    /// Compute DOCAS D-channel modulation from fractional PDE4B inhibition via `pde4b_pathway::compute_pathway`.
+    #[must_use]
+    pub fn roflumilast_camp_dopamine_delta(
+        basal_pde4b_level: f32,
+        inhibition_fraction: f32,
+    ) -> f32 {
+        use crate::neural::pde4b_pathway::{compute_pathway, PDE4BPathwayParams};
+        let params = PDE4BPathwayParams::default();
+        let basal = compute_pathway(basal_pde4b_level.clamp(0.0, 1.0), &params);
+        let inhibited_level =
+            (basal_pde4b_level * (1.0 - inhibition_fraction.clamp(0.0, 0.95))).clamp(0.0, 1.0);
+        let inhibited = compute_pathway(inhibited_level, &params);
+        ((inhibited.maturation_modulation() - basal.maturation_modulation()) * 0.45)
+            .clamp(0.02, 0.35)
     }
 
     /// Check if intervention is currently active at given tick

@@ -553,34 +553,6 @@ impl UnifiedAgent {
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Create MZ twin (identical genome)
-    /// Addresses DOCAS-P0-2: Twin study implementation
-    #[must_use]
-    pub fn create_mz_twin(&self, new_id: u64) -> Self {
-        let mut twin = self.clone();
-        twin.id = new_id;
-        twin.birth_time = self.birth_time; // Same age
-        twin.stability = twin.calculate_stability();
-        twin
-    }
-
-    /// Create DZ twin (50% genome recombination)
-    /// Addresses DOCAS-P0-2: Twin study implementation
-    #[must_use]
-    pub fn create_dz_twin(&self, other: &Self, new_id: u64) -> Self {
-        let mut twin = self.clone();
-        twin.id = new_id;
-        twin.birth_time = self.birth_time;
-
-        // Recombine genome deterministically from agent IDs
-        let seed = self.id.rotate_left(13) ^ other.id.rotate_right(7) ^ new_id;
-        twin.genome = self.genome.recombine_for_dz_seeded(&other.genome, seed);
-        twin.stability = twin.calculate_stability();
-
-        twin
-    }
-
-    // TAG: surface=simulation owner=research-team rule=SIM-001
     /// Update DOCAS and derived fields
     /// Addresses DOCAS-P0-3: Criticality analysis
     pub fn update_docas(&mut self, new_docas: DocasVector, time: u64) {
@@ -633,6 +605,31 @@ impl UnifiedAgent {
     }
 }
 
+/// Spawn a monozygotic twin with an identical genome (`DOCAS-P0-2`).
+#[must_use]
+pub fn spawn_mz_twin(parent: &UnifiedAgent, new_id: u64) -> UnifiedAgent {
+    let mut twin = parent.clone();
+    twin.id = new_id;
+    twin.birth_time = parent.birth_time;
+    twin.stability = twin.calculate_stability();
+    twin
+}
+
+/// Spawn a dizygotic twin with 50% deterministic genome recombination (`DOCAS-P0-2`).
+#[must_use]
+pub fn spawn_dz_twin(parent1: &UnifiedAgent, parent2: &UnifiedAgent, new_id: u64) -> UnifiedAgent {
+    let mut twin = parent1.clone();
+    twin.id = new_id;
+    twin.birth_time = parent1.birth_time;
+
+    let seed = parent1.id.rotate_left(13) ^ parent2.id.rotate_right(7) ^ new_id;
+    twin.genome = parent1
+        .genome
+        .recombine_for_dz_seeded(&parent2.genome, seed);
+    twin.stability = twin.calculate_stability();
+    twin
+}
+
 // Deterministic SplitMix64 PRNG for genome recombination (SIM-002: never wall-clock or shared atomic)
 fn deterministic_coin(seed: u64) -> bool {
     let mut x = seed.wrapping_add(0x9e3779b97f4a7c15);
@@ -656,7 +653,7 @@ mod tests {
     #[test]
     fn test_mz_twin() {
         let agent1 = UnifiedAgent::new(0, 0);
-        let agent2 = agent1.create_mz_twin(1);
+        let agent2 = spawn_mz_twin(&agent1, 1);
 
         // MZ twins have identical genomes
         assert_eq!(agent1.genome, agent2.genome);

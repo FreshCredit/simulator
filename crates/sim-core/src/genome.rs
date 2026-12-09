@@ -17,14 +17,26 @@ use crate::neural::pde4b_pathway::{
 use crate::types::{GENOME_LOCI, TRAIT_COUNT};
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
-/// Genome with 44 diploid loci encoding 22 traits
-/// Per §6.6.5: Extended from 40 to 44 loci to include PDE4B gene
+/// Genome with 52 diploid loci encoding 26 non-overlapping traits
+/// Per §6.6.5: Includes PDE4B loci 24-25 for cAMP-mediated learning rate control
 /// Note: Using Vec<[f32; 2]> instead of fixed array for serde compatibility
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Genome {
-    /// 44 loci, each with 2 alleles (diploid)
+    /// 52 loci, each with 2 alleles (diploid)
     /// Per §6.6.5: Includes PDE4B loci 24-25 for cAMP-mediated learning rate control
+    #[serde(deserialize_with = "deserialize_padded_alleles")]
     pub alleles: Vec<[f32; 2]>,
+}
+
+fn deserialize_padded_alleles<'de, D>(deserializer: D) -> Result<Vec<[f32; 2]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut v = Vec::<[f32; 2]>::deserialize(deserializer)?;
+    if v.len() < GENOME_LOCI {
+        v.resize(GENOME_LOCI, [0.5, 0.5]);
+    }
+    Ok(v)
 }
 
 impl Default for Genome {
@@ -138,29 +150,29 @@ impl Genome {
         (1.0 + self.get_trait(11) * 4.0) as u32
     }
 
-    /// Isolation resilience per §6.21 - attenuates isolation effect
+    /// Isolation resilience per §6.21 - attenuates isolation effect (trait 22, loci 44-45)
     #[must_use]
     pub fn isolation_resilience(&self) -> f32 {
-        self.get_trait(12)
+        self.get_trait(22)
     }
 
-    /// Default susceptibility for choice architecture per §8.2.1 line 4537
-    /// Returns multiplier 1.6-1.9
+    /// Default susceptibility for choice architecture per §8.2.1 line 4537 (trait 23, loci 46-47)
+    /// Returns multiplier 0.6-0.9
     #[must_use]
     pub fn default_susceptibility(&self) -> f32 {
-        0.6 + self.get_trait(13) * 0.3
+        0.6 + self.get_trait(23) * 0.3
     }
 
-    /// Cooperation tendency: heritable tendency to cooperate vs defect
+    /// Cooperation tendency: heritable tendency to cooperate vs defect (trait 24, loci 48-49)
     /// Range [0.0, 1.0] where 0.5 is neutral
     /// This affects game-theoretic strategy selection, not trust directly
     #[must_use]
     pub fn cooperation_tendency(&self) -> f32 {
-        self.get_trait(14)
+        self.get_trait(24)
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Risk tolerance: heritable willingness to take risks
+    /// Risk tolerance: heritable willingness to take risks (trait 15, loci 30-31)
     /// Range [0.0, 1.0] where 0.5 is neutral
     /// This affects exploration/exploitation trade-offs
     #[must_use]
@@ -194,10 +206,10 @@ impl Genome {
     /// Per §6.6.5: `λ_personal` = `λ_base` × (1.5 - 0.5 × `pde4b_level`)
     ///
     /// Base λ = 0.61 (universal constant)
-    /// PDE4B modulation range: [0.305, 0.915] (varies by genetics)
+    /// PDE4B modulation range: [0.610, 0.915] (varies by genetics)
     ///
     /// # Returns
-    /// Learning rate λ in range [0.305, 0.915]
+    /// Learning rate λ in range [0.610, 0.915]
     #[must_use]
     pub fn compute_lambda(&self) -> f32 {
         const LAMBDA_BASE: f32 = 0.61;
@@ -252,8 +264,7 @@ impl Genome {
         1.0 + trait_value * 1.0
     }
 
-    /// Emotion sensitivity for Russell's circumplex model
-    /// Loci 30-31 (trait index 15)
+    /// Emotion sensitivity for Russell's circumplex model (trait 25, loci 50-51)
     ///
     /// Determines how strongly DOCAS maps to emotional responses.
     /// Higher sensitivity = more volatile emotions.
@@ -262,12 +273,7 @@ impl Genome {
     /// Sensitivity multiplier (0.5-1.5)
     #[must_use]
     pub fn emotion_sensitivity(&self) -> f32 {
-        // Loci 30-31 for emotion sensitivity
-        let locus_30_avg = (self.alleles[30][0] + self.alleles[30][1]) / 2.0;
-        let locus_31_avg = (self.alleles[31][0] + self.alleles[31][1]) / 2.0;
-        let trait_value = (locus_30_avg + locus_31_avg) / 2.0;
-        // Map [0, 1] to [0.5, 1.5]
-        0.5 + trait_value * 1.0
+        self.get_trait(25) + 0.5
     }
 
     // === Neural Maturation Traits (Research: MATURITY_NEURAL_DEVELOPMENT) ===
@@ -809,6 +815,28 @@ mod tests {
     }
 
     // P2-3: Emotion Sensitivity Tests
+    #[test]
+    fn test_trait_loci_bijection_and_legacy_44_locus_deser() {
+        // Mutating PDE4B (loci 24-25) must NOT mutate isolation_resilience (loci 44-45).
+        let mut g = Genome::default();
+        let baseline_iso = g.isolation_resilience();
+        g.alleles[24] = [0.0, 0.0];
+        g.alleles[25] = [0.0, 0.0];
+        assert!((g.isolation_resilience() - baseline_iso).abs() < 1e-6);
+
+        // Mutating risk_tolerance (loci 30-31) must NOT mutate emotion_sensitivity (loci 50-51).
+        let baseline_emo = g.emotion_sensitivity();
+        g.alleles[30] = [1.0, 1.0];
+        g.alleles[31] = [1.0, 1.0];
+        assert!((g.emotion_sensitivity() - baseline_emo).abs() < 1e-6);
+
+        // Legacy 44-locus serialized snapshots pad seamlessly to GENOME_LOCI.
+        let legacy_json = serde_json::json!({ "alleles": vec![[0.25f32, 0.25f32]; 44] });
+        let decoded: Genome = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(decoded.alleles.len(), GENOME_LOCI);
+        assert!((decoded.cooperation_tendency() - 0.5).abs() < 1e-6);
+    }
+
     #[test]
     fn test_emotion_sensitivity_default() {
         let g = Genome::default();

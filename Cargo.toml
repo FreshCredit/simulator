@@ -44,3 +44,5 @@ unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = "warn"
+unwrap_used = "deny"
+disallowed_methods = "deny"

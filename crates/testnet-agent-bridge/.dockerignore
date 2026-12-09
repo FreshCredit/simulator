@@ -1,7 +1,12 @@
-# Rust build artifacts
+# Rust build artifacts & caches
 target/
+node_modules/
 **/*.rs.bk
 Cargo.lock
+
+# Secrets
+.env
+.env.*
 
 # IDE
 .idea/

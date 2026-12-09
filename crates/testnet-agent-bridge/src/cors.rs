@@ -5,21 +5,20 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 /// CORS layer configuration - environment-aware
 /// P1-SECURITY: Restricted origins to prevent CSRF attacks
 pub fn cors_layer() -> CorsLayer {
-    // Allow specific origins based on environment
+    // Allow specific origins via ALLOWED_ORIGINS or safe localhost defaults
     // P1-SECURITY: Never use AllowOrigin::any() - even in development
-    let allowed_origins = if std::env::var("PRODUCTION").is_ok() {
-        let origins: Vec<_> = [
-            "https://freshcredit.com",
-            "https://app.freshcredit.com",
-            "https://testnet.freshcredit.com",
-        ]
-        .iter()
-        .filter_map(|o| o.parse().ok())
-        .collect();
-        AllowOrigin::list(origins)
-    } else {
-        // Development: restrict to known local origins
-        let origins: Vec<_> = [
+    let configured: Vec<axum::http::HeaderValue> = std::env::var("ALLOWED_ORIGINS")
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|o| !o.is_empty() && *o != "*")
+                .filter_map(|o| o.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let allowed_origins = if configured.is_empty() {
+        let defaults: Vec<_> = [
             "http://localhost:3000",
             "http://localhost:3001",
             "http://localhost:5173",
@@ -30,7 +29,9 @@ pub fn cors_layer() -> CorsLayer {
         .iter()
         .filter_map(|o| o.parse().ok())
         .collect();
-        AllowOrigin::list(origins)
+        AllowOrigin::list(defaults)
+    } else {
+        AllowOrigin::list(configured)
     };
 
     CorsLayer::new()

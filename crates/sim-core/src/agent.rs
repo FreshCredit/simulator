@@ -882,7 +882,7 @@ impl Agent {
     ) {
         let current_tau = self.compute_trust() as f64;
         let current_s = (current_tau * 0.5).clamp(0.0, 1.0);
-        let expectation_s = (current_tau * 0.5).clamp(0.0, 1.0);
+        let expectation_s = (f64::from(self.expectation) * 0.5).clamp(0.0, 1.0);
         let validation_s = (validation as f64).clamp(0.0, 1.0);
         let eps = config.compute_normalized_mismatch(validation_s, expectation_s);
         let new_s = config.step(current_s, eps).clamp(0.0, 1.0);

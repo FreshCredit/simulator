@@ -122,7 +122,10 @@ mod tests {
         let state = AppState {
             sim_service_url: "http://test:8080".to_string(),
             sim_service_api_key: None,
-            http_client: reqwest::Client::new(),
+            http_client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap(),
         };
         assert_eq!(state.sim_service_url, "http://test:8080");
     }

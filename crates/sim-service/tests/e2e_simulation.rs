@@ -15,7 +15,7 @@ use sim_service::create_router;
 
 /// Helper to create a test app with temporary directories
 fn create_test_app() -> axum::Router {
-    let temp_dir = tempfile::tempdir().unwrap();
+    let temp_dir = tempfile::tempdir().expect("tempdir");
     create_router(temp_dir.path().to_path_buf())
 }
 

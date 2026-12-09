@@ -255,12 +255,19 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    fn test_http_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap()
+    }
+
     async fn setup_state() -> (Arc<AppState>, MockServer) {
         let mock_server = MockServer::start().await;
         let state = Arc::new(AppState {
             sim_service_url: mock_server.uri(),
             sim_service_api_key: None,
-            http_client: reqwest::Client::new(),
+            http_client: test_http_client(),
             // TAG: surface=simulation owner=research-team rule=SIM-001
         });
         (state, mock_server)
@@ -271,7 +278,7 @@ mod tests {
         let state = Arc::new(AppState {
             sim_service_url: "http://localhost:8082".to_string(),
             sim_service_api_key: None,
-            http_client: reqwest::Client::new(),
+            http_client: test_http_client(),
         });
         let response = index(State(state)).await.into_response();
         assert_eq!(response.status(), StatusCode::OK);
@@ -538,7 +545,7 @@ mod tests {
         let state = Arc::new(AppState {
             sim_service_url: "http://127.0.0.1:1".to_string(),
             sim_service_api_key: None,
-            http_client: reqwest::Client::new(),
+            http_client: test_http_client(),
         });
         let response = stream_experiment_progress(State(state), Path("run-123".to_string()))
             .await
@@ -626,7 +633,7 @@ mod tests {
             // TAG: surface=simulation owner=research-team rule=SIM-001
             sim_service_url: "http://127.0.0.1:1".to_string(),
             sim_service_api_key: None,
-            http_client: reqwest::Client::new(),
+            http_client: test_http_client(),
         });
         let response = live_stream(State(state)).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);

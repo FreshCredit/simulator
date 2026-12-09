@@ -103,22 +103,49 @@ impl MasterLawConfig {
     /// Compute Definition 2a normalized mismatch: ε̃ = (V - E) / s_d
     #[must_use]
     pub fn compute_normalized_mismatch(&self, validation: f64, expectation: f64) -> f64 {
-        let s_d = if self.scale_s_d > 1e-6 {
+        if !validation.is_finite() || !expectation.is_finite() {
+            return 0.0;
+        }
+        let s_d = if self.scale_s_d.is_finite() && self.scale_s_d > 1e-6 {
             self.scale_s_d
         } else {
             1.0
         };
-        (validation - expectation) / s_d
+        let eps = (validation - expectation) / s_d;
+        if eps.is_finite() {
+            eps
+        } else {
+            0.0
+        }
     }
 
-    /// Advance trust standing by one step of the Master Law
+    /// Advance trust standing by one step of the Master Law (fail-closed finite guard)
     #[must_use]
     pub fn step(&self, current_s: f64, normalized_epsilon: f64) -> f64 {
+        if !current_s.is_finite()
+            || !normalized_epsilon.is_finite()
+            || !self.lambda_plus.is_finite()
+            || !self.lambda_minus.is_finite()
+            || !self.recognition_gate.is_finite()
+            || !self.leak_delta.is_finite()
+            || !self.s_base.is_finite()
+        {
+            return if self.s_base.is_finite() {
+                self.s_base.clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+        }
         let eps = normalized_epsilon;
         let pos_term = self.lambda_plus * eps.max(0.0) * self.recognition_gate;
         let neg_term = self.lambda_minus * eps.min(0.0) * self.recognition_gate;
         let leak_term = self.leak_delta * (current_s - self.s_base);
-        current_s + pos_term + neg_term - leak_term
+        let next = current_s + pos_term + neg_term - leak_term;
+        if next.is_finite() {
+            next
+        } else {
+            current_s.clamp(0.0, 1.0)
+        }
     }
 
     /// Advance trust standing directly from raw validation and expectation signals
@@ -128,8 +155,8 @@ impl MasterLawConfig {
         self.step(current_s, eps)
     }
 
-    /// Exact fixed-point integer Master Stability Law step (`FIXED_SCALE = 10^9`, `div_euclid`),
-    /// matching `fresh-protocol-spec::MasterLawParams::step_fixed_i64`, `uniffi_bridge`, and `ZK-STP v8` bit-for-bit.
+    /// Exact fixed-point integer Master Stability Law step (`FIXED_SCALE = 10^9`, `div_euclid`, checked i128),
+    /// matching `fresh-protocol-spec::MasterLawParams::step_fixed_i64`, `rust_trust_suite`, and `ZK-STP v8` bit-for-bit.
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn step_fixed_i64(
@@ -140,26 +167,40 @@ impl MasterLawConfig {
         r_fixed: i64,
     ) -> i64 {
         const FIXED_SCALE: i128 = 1_000_000_000;
-        let lp = (self.lambda_plus * (FIXED_SCALE as f64)).round() as i128;
-        let ln = (self.lambda_minus * (FIXED_SCALE as f64)).round() as i128;
-        let delta = (self.leak_delta * (FIXED_SCALE as f64)).round() as i128;
-        let s_base = (self.s_base * (FIXED_SCALE as f64)).round() as i128;
-        let s = i128::from(current_s_fixed);
+        let lp = (self.lambda_plus.clamp(0.0, 10.0) * (FIXED_SCALE as f64)).round() as i128;
+        let ln = (self.lambda_minus.clamp(0.0, 10.0) * (FIXED_SCALE as f64)).round() as i128;
+        let delta = (self.leak_delta.clamp(0.0, 1.0) * (FIXED_SCALE as f64)).round() as i128;
+        let s_base = (self.s_base.clamp(0.0, 1.0) * (FIXED_SCALE as f64)).round() as i128;
+        let s = i128::from(current_s_fixed).clamp(0, FIXED_SCALE);
         let v = i128::from(v_fixed);
         let e = i128::from(e_fixed);
-        let r = i128::from(r_fixed);
-        let s_d_fixed = (self.scale_s_d.max(1e-4) * (FIXED_SCALE as f64))
+        let r = i128::from(r_fixed).clamp(0, FIXED_SCALE);
+        let s_d_fixed = (self.scale_s_d.clamp(1e-4, 100.0) * (FIXED_SCALE as f64))
             .round()
             .max(1.0) as i128;
+        let diff = v.saturating_sub(e);
         let eps = if s_d_fixed == FIXED_SCALE {
-            v - e
+            diff
         } else {
-            ((v - e) * FIXED_SCALE).div_euclid(s_d_fixed)
+            diff.saturating_mul(FIXED_SCALE).div_euclid(s_d_fixed)
         };
-        let (eps_p, eps_n) = if eps >= 0 { (eps, 0) } else { (0, -eps) };
-        let q_d = ((lp * eps_p - ln * eps_n) * r).div_euclid(FIXED_SCALE * FIXED_SCALE);
-        let q_l = (delta * (s - s_base)).div_euclid(FIXED_SCALE);
-        let clamped = (s + q_d - q_l).clamp(0, FIXED_SCALE);
+        let (eps_p, eps_n) = if eps >= 0 {
+            (eps, 0)
+        } else {
+            (0, eps.saturating_neg())
+        };
+        let q_d = lp
+            .saturating_mul(eps_p)
+            .saturating_sub(ln.saturating_mul(eps_n))
+            .saturating_mul(r)
+            .div_euclid(FIXED_SCALE * FIXED_SCALE);
+        let q_l = delta
+            .saturating_mul(s.saturating_sub(s_base))
+            .div_euclid(FIXED_SCALE);
+        let clamped = s
+            .saturating_add(q_d)
+            .saturating_sub(q_l)
+            .clamp(0, FIXED_SCALE);
         i64::try_from(clamped).unwrap_or(0)
     }
 

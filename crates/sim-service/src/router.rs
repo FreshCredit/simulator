@@ -151,14 +151,41 @@ pub fn create_router(artifacts_dir: PathBuf) -> Router {
     )
 }
 
+#[derive(Clone, Debug)]
+struct SimAuthState {
+    api_key: Option<String>,
+    fail_closed: bool,
+}
+
+fn is_truthy_env_flag(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn is_hosted_runtime() -> bool {
+    let env_val = std::env::var("ENVIRONMENT")
+        .or_else(|_| std::env::var("HOSTED_ENV"))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(env_val.as_str(), "production" | "prod" | "staging")
+        || std::env::var("PRODUCTION").is_ok_and(|v| is_truthy_env_flag(&v))
+        || std::env::var("K_SERVICE").is_ok_and(|v| !v.trim().is_empty())
+        || std::env::var("CLOUD_RUN_JOB").is_ok_and(|v| !v.trim().is_empty())
+        || std::env::var("KUBERNETES_SERVICE_HOST").is_ok_and(|v| !v.trim().is_empty())
+}
+
 // TAG: surface=simulation owner=research-team rule=SIM-001
-/// Constant-time API key authentication guard for `/api/*` and WS routes when `SIM_SERVICE_API_KEY` is configured.
+/// Constant-time API key authentication guard for `/api/*` and WS routes.
+/// Fails closed (503) on hosted runtimes when `SIM_SERVICE_API_KEY` is unset.
 async fn sim_service_auth_middleware(
-    axum::extract::State(expected_key): axum::extract::State<Option<String>>,
+    axum::extract::State(auth): axum::extract::State<SimAuthState>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, axum::http::StatusCode> {
-    if let Some(ref expected) = expected_key {
+    if let Some(ref expected) = auth.api_key {
         if !expected.is_empty() {
             use sha2::{Digest, Sha256};
             let provided = req
@@ -169,7 +196,16 @@ async fn sim_service_auth_middleware(
                     req.headers()
                         .get(axum::http::header::AUTHORIZATION)
                         .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.strip_prefix("Bearer "))
+                        .and_then(|s| {
+                            let t = s.trim_start();
+                            if t.get(..6)?.eq_ignore_ascii_case("bearer") && t[6..].starts_with(' ')
+                            {
+                                let tok = t[6..].trim();
+                                (!tok.is_empty()).then_some(tok)
+                            } else {
+                                None
+                            }
+                        })
                 })
                 .unwrap_or("");
             let a: [u8; 32] = Sha256::digest(provided.as_bytes()).into();
@@ -181,7 +217,11 @@ async fn sim_service_auth_middleware(
             if diff != 0 {
                 return Err(axum::http::StatusCode::UNAUTHORIZED);
             }
+            return Ok(next.run(req).await);
         }
+    }
+    if auth.fail_closed {
+        return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
     }
     Ok(next.run(req).await)
 }
@@ -195,7 +235,14 @@ pub fn create_router_with_config(
     let api_key = std::env::var("SIM_SERVICE_API_KEY")
         .ok()
         .filter(|v| !v.is_empty());
-    create_router_with_config_and_key(artifacts_dir, executor_config, api_key)
+    create_router_with_config_and_auth(
+        artifacts_dir,
+        executor_config,
+        SimAuthState {
+            api_key,
+            fail_closed: is_hosted_runtime(),
+        },
+    )
 }
 
 /// Builds the main router with an explicit optional `SIM_SERVICE_API_KEY`.
@@ -204,6 +251,22 @@ pub fn create_router_with_config_and_key(
     artifacts_dir: PathBuf,
     executor_config: ExecutorConfig,
     api_key: Option<String>,
+) -> Router {
+    create_router_with_config_and_auth(
+        artifacts_dir,
+        executor_config,
+        SimAuthState {
+            api_key,
+            fail_closed: is_hosted_runtime(),
+        },
+    )
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn create_router_with_config_and_auth(
+    artifacts_dir: PathBuf,
+    executor_config: ExecutorConfig,
+    auth: SimAuthState,
 ) -> Router {
     let cors = build_cors_layer();
 
@@ -258,11 +321,17 @@ pub fn create_router_with_config_and_key(
     let ws_routes = build_ws_routes();
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    // Protect /api/* and WS routes with optional SIM_SERVICE_API_KEY; keep /health & /docas/viz open
-    if api_key.as_ref().is_none_or(String::is_empty) {
-        tracing::warn!(
-            "[Router] SIM_SERVICE_API_KEY unset — /api/* endpoints are running in open local mode"
-        );
+    // Protect /api/* and WS routes with SIM_SERVICE_API_KEY (fail closed when hosted; open local dev mode)
+    if auth.api_key.as_ref().is_none_or(String::is_empty) {
+        if auth.fail_closed {
+            tracing::error!(
+                "[Router] SIM_SERVICE_API_KEY unset in hosted runtime — /api/* endpoints fail closed (503)"
+            );
+        } else {
+            tracing::warn!(
+                "[Router] SIM_SERVICE_API_KEY unset — /api/* endpoints are running in open local mode"
+            );
+        }
     }
 
     let protected_api = Router::new()
@@ -300,7 +369,7 @@ pub fn create_router_with_config_and_key(
             config: Arc::new(crate::rate_limit::Tier::Internal.config()),
         })
         .layer(axum::middleware::from_fn_with_state(
-            api_key,
+            auth,
             sim_service_auth_middleware,
         ));
 
@@ -321,17 +390,20 @@ pub fn create_router_with_config_and_key(
 
 /// Builds the CORS layer for browser access (ENT-008 compliance).
 fn build_cors_layer() -> CorsLayer {
-    // Use ALLOWED_ORIGINS env var or default to safe localhost and FreshCredit origins
+    // Use ALLOWED_ORIGINS env var or default to safe localhost origins
     let allowed_origins: Vec<String> = std::env::var("ALLOWED_ORIGINS").map_or_else(
         |_| {
             vec![
-                "https://app.freshcredit.io".to_string(),
-                "https://staging.freshcredit.io".to_string(),
                 "http://localhost:3000".to_string(),
                 "http://localhost:8081".to_string(),
             ]
         },
-        |s| s.split(',').map(|o| o.trim().to_string()).collect(),
+        |s| {
+            s.split(',')
+                .map(|o| o.trim().to_string())
+                .filter(|o| !o.is_empty())
+                .collect()
+        },
     );
 
     // ENT-008: Never use Any for origins - always use explicit whitelist
@@ -1072,5 +1144,31 @@ mod tests {
             hit_429,
             "GovernorLayer must enforce 429 on flood from same rightmost peer"
         );
+    }
+
+    #[tokio::test]
+    async fn test_sim_service_hosted_runtime_fails_closed_without_api_key() {
+        let dir = tempdir().unwrap();
+        let app = create_router_with_config_and_auth(
+            dir.path().to_path_buf(),
+            ExecutorConfig {
+                sim_runner_path: PathBuf::from("sim-runner"),
+                artifacts_dir: dir.path().to_path_buf(),
+            },
+            SimAuthState {
+                api_key: None,
+                fail_closed: true,
+            },
+        );
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/presets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

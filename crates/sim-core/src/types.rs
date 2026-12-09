@@ -642,13 +642,11 @@ pub const S: usize = 4; // Serotonin - Stabilization
 /// Number of DOCAS components
 pub const DOCAS_SIZE: usize = 5;
 
-/// Number of genome loci (per §6.6.5: 44 loci for 22 traits including PDE4B)
-/// Extended to 48 loci for 24 traits including neural maturation
-pub const GENOME_LOCI: usize = 48;
+/// Number of genome loci (extended to 52 loci for 26 non-overlapping traits)
+pub const GENOME_LOCI: usize = 52;
 
-/// Number of traits (per §6.6.5: 22 traits including PDE4B)
-/// Extended to 24 traits including neural maturation controls
-pub const TRAIT_COUNT: usize = 24;
+/// Number of traits (extended to 26 non-overlapping traits)
+pub const TRAIT_COUNT: usize = 26;
 
 /// Temperature modifier per altitude level
 /// Higher altitude = lower temperature
