@@ -43,6 +43,6 @@ askama = { version = "0.14", features = ["alloc"] }
 unsafe_code = "deny"
 
 [workspace.lints.clippy]
-all = "warn"
+all = { level = "warn", priority = -1 }
 unwrap_used = "deny"
 disallowed_methods = "deny"

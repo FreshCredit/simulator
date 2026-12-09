@@ -2,7 +2,7 @@
 name = "simulator"
 version.workspace = true
 edition.workspace = true
-authors = ["FreshCredit Team"]
+authors = ["Agent Society Simulator Contributors"]
 description = "Agent Society Simulator - Standalone visualization service"
 license = "MIT"
 

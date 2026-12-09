@@ -792,9 +792,10 @@ impl CausalInference {
         let mut x_star = vec![0.0_f64; p];
         x_star[0] = 1.0;
         x_star[1] = f64::from(intervention_value);
+        let mut mean_z = vec![0.0_f64; confounders.len()];
         for j in 0..confounders.len() {
-            let mean_z = rows.iter().map(|r| r[2 + j]).sum::<f64>() / (n as f64);
-            x_star[2 + j] = mean_z;
+            mean_z[j] = rows.iter().map(|r| r[2 + j]).sum::<f64>() / (n as f64);
+            x_star[2 + j] = mean_z[j];
         }
         let est_f64: f64 = x_star.iter().zip(&beta).map(|(a, b)| a * b).sum();
         let mut sse = 0.0_f64;
@@ -812,8 +813,19 @@ impl CausalInference {
             }
             quad += x_star[r] * inner;
         }
+        // Law of Total Variance G-computation term: Var(\hat{\beta}_Z^T \bar{Z}) = (\hat{\beta}_Z^T \hat{\Sigma}_Z \hat{\beta}_Z) / n
+        let mut ssq_z_lin = 0.0_f64;
+        for row in &rows {
+            let mut dz = 0.0_f64;
+            for j in 0..confounders.len() {
+                dz += beta[2 + j] * (row[2 + j] - mean_z[j]);
+            }
+            ssq_z_lin += dz * dz;
+        }
+        let var_z_mean = ssq_z_lin / ((n as f64) * ((n - 1) as f64).max(1.0));
         let t_crit = Self::t_critical_two_tailed(0.05, ((n - p) as f64).max(1.0));
-        let margin = (t_crit * (s2 * quad.max(0.0)).sqrt()).max(1e-4) as f32;
+        let total_var = (s2 * quad.max(0.0)) + var_z_mean.max(0.0);
+        let margin = (t_crit * total_var.sqrt()).max(1e-4) as f32;
         let est = est_f64 as f32;
         CausalEffect {
             intervention_value,
@@ -953,7 +965,15 @@ impl CausalInference {
         false
     }
 
-    /// Identify confounders while excluding colliders ($X \to C \leftarrow Y$) and known post-treatment descendants of $X$.
+    fn has_bidirected_conflict(&self, u: &str, v: &str) -> bool {
+        self.graph.edges.iter().any(|e| {
+            e.edge_type == EdgeType::Bidirected
+                && ((e.from == u && e.to == v) || (e.from == v && e.to == u))
+        })
+    }
+
+    /// Identify confounders while excluding colliders ($X \to C \leftarrow Y$), bidirected conflicts,
+    /// and known descendants of $X$ or $Y$ (Pearl Backdoor Criterion).
     #[must_use]
     pub fn identify_confounders(
         &self,
@@ -971,7 +991,12 @@ impl CausalInference {
             if candidate == x || candidate == y {
                 continue;
             }
-            if !self.graph.edges.is_empty() && self.is_directed_descendant(x, candidate) {
+            if !self.graph.edges.is_empty()
+                && (self.is_directed_descendant(x, candidate)
+                    || self.is_directed_descendant(y, candidate)
+                    || self.has_bidirected_conflict(x, candidate)
+                    || self.has_bidirected_conflict(y, candidate))
+            {
                 continue;
             }
             let r_cx = Self::get_pair_corr(correlations, candidate, x);
@@ -1530,5 +1555,79 @@ mod tests {
             "Every odd index is NaN, so zero contiguous lag windows exist"
         );
         assert_eq!(res.optimal_lag, 0);
+    }
+
+    #[test]
+    fn test_gcomp_total_variance_coverage_and_backdoor_collider_vs_suppressor() {
+        // 1. Monte Carlo coverage for Pearl G-computation E[Y | do(X=1.0)] with random Z ~ U(-sqrt(3), sqrt(3))
+        //    Y = 2.0 * X + 10.0 * Z + eps (sigma_eps = 0.01): true E[Y | do(X=1)] = 2.0.
+        let mut seed = 0xCAFE_BABE_1234_5678_u64;
+        let mut next_u = || -> f64 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let inf_plain = CausalInference::default();
+        let mut covered = 0usize;
+        let trials = 400;
+        for _ in 0..trials {
+            let n = 60;
+            let mut z = Vec::with_capacity(n);
+            let mut x = Vec::with_capacity(n);
+            let mut y = Vec::with_capacity(n);
+            for _ in 0..n {
+                let zi = (next_u() - 0.5) * 3.464_101_6;
+                let xi = 0.5 * zi + (next_u() - 0.5) * 1.5;
+                let yi = 2.0 * xi + 10.0 * zi + (next_u() - 0.5) * 0.03;
+                z.push(zi as f32);
+                x.push(xi as f32);
+                y.push(yi as f32);
+            }
+            let eff = inf_plain.estimate_causal_effect_adjusted(&x, &y, &[&z], 1.0);
+            if eff.confidence_interval.0 <= 2.0 && 2.0 <= eff.confidence_interval.1 {
+                covered += 1;
+            }
+        }
+        let cov_rate = covered as f64 / trials as f64;
+        assert!(
+            (0.90..=0.99).contains(&cov_rate),
+            "G-computation 95% CI coverage under random Z must be ~0.95 (got {cov_rate:.3})"
+        );
+
+        // 2. Backdoor graph excludes Y-descendant/bidirected colliders while keeping true suppressor confounders
+        let mut inf_graph = CausalInference::default();
+        inf_graph.graph = CausalGraph {
+            nodes: vec!["X".into(), "Y".into(), "C_col".into(), "S_sup".into()],
+            edges: vec![
+                CausalEdge {
+                    from: "Y".into(),
+                    to: "C_col".into(),
+                    weight: 0.7,
+                    edge_type: EdgeType::Direct,
+                },
+                CausalEdge {
+                    from: "S_sup".into(),
+                    to: "X".into(),
+                    weight: 0.7,
+                    edge_type: EdgeType::Direct,
+                },
+                CausalEdge {
+                    from: "S_sup".into(),
+                    to: "Y".into(),
+                    weight: 0.7,
+                    edge_type: EdgeType::Direct,
+                },
+            ],
+        };
+        let mut corr = HashMap::new();
+        corr.insert(("X".into(), "Y".into()), 0.35);
+        corr.insert(("C_col".into(), "X".into()), 0.6);
+        corr.insert(("C_col".into(), "Y".into()), 0.7);
+        corr.insert(("S_sup".into(), "X".into()), 0.7);
+        corr.insert(("S_sup".into(), "Y".into()), -0.7);
+        let selected =
+            inf_graph.identify_confounders("X", "Y", &["C_col".into(), "S_sup".into()], &corr);
+        assert_eq!(selected, vec!["S_sup".to_string()]);
     }
 }

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+cd "$REPO_ROOT"
+
+cargo fmt --all -- --check
+
+AIS_BIN="$(command -v ais || true)"
+if [ -z "$AIS_BIN" ] && [ -x "${HOME}/.cargo/bin/ais" ]; then
+    AIS_BIN="${HOME}/.cargo/bin/ais"
+fi
+if [ -n "$AIS_BIN" ]; then
+    "$AIS_BIN" scan --json >/dev/null
+    "$AIS_BIN" doctor >/dev/null
+fi
