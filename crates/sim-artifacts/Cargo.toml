@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 description = "Simulation artifact schemas: manifest, metrics, replay formats"
 license.workspace = true
-authors = ["FreshCredit Simulation Team"]
+authors = ["Agent Society Simulator Contributors"]
 
 # SIM-001: No product dependencies allowed
 # This crate only depends on serialization and file format libraries

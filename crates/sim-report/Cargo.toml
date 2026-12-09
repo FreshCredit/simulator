@@ -2,7 +2,7 @@
 name = "sim-report"
 version.workspace = true
 edition.workspace = true
-description = "Report generation for FreshCredit Agent Society Simulator"
+description = "Report generation for Agent Society Simulator"
 license = "MIT OR Apache-2.0"
 
 repository.workspace = true

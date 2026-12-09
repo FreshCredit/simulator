@@ -3,7 +3,7 @@ name = "testnet-agent-bridge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Testnet agent bridge - anchors simulation results to FreshCredit testnet"
+description = "Testnet agent bridge - anchors simulation results to Substrate testnet"
 
 repository.workspace = true
 readme.workspace = true
