@@ -1596,29 +1596,31 @@ mod tests {
         );
 
         // 2. Backdoor graph excludes Y-descendant/bidirected colliders while keeping true suppressor confounders
-        let mut inf_graph = CausalInference::default();
-        inf_graph.graph = CausalGraph {
-            nodes: vec!["X".into(), "Y".into(), "C_col".into(), "S_sup".into()],
-            edges: vec![
-                CausalEdge {
-                    from: "Y".into(),
-                    to: "C_col".into(),
-                    weight: 0.7,
-                    edge_type: EdgeType::Direct,
-                },
-                CausalEdge {
-                    from: "S_sup".into(),
-                    to: "X".into(),
-                    weight: 0.7,
-                    edge_type: EdgeType::Direct,
-                },
-                CausalEdge {
-                    from: "S_sup".into(),
-                    to: "Y".into(),
-                    weight: 0.7,
-                    edge_type: EdgeType::Direct,
-                },
-            ],
+        let inf_graph = CausalInference {
+            graph: CausalGraph {
+                nodes: vec!["X".into(), "Y".into(), "C_col".into(), "S_sup".into()],
+                edges: vec![
+                    CausalEdge {
+                        from: "Y".into(),
+                        to: "C_col".into(),
+                        weight: 0.7,
+                        edge_type: EdgeType::Direct,
+                    },
+                    CausalEdge {
+                        from: "S_sup".into(),
+                        to: "X".into(),
+                        weight: 0.7,
+                        edge_type: EdgeType::Direct,
+                    },
+                    CausalEdge {
+                        from: "S_sup".into(),
+                        to: "Y".into(),
+                        weight: 0.7,
+                        edge_type: EdgeType::Direct,
+                    },
+                ],
+            },
+            ..Default::default()
         };
         let mut corr = HashMap::new();
         corr.insert(("X".into(), "Y".into()), 0.35);
