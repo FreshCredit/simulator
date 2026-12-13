@@ -66,7 +66,7 @@ pub fn mann_whitney_u_test(sample_a: &[f64], sample_b: &[f64]) -> StatisticalTes
         .chain(valid_b.iter().map(|&x| (x, 1)))
         .collect();
 
-    combined.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    combined.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let n_total = combined.len();
     let mut sum_ranks_a = 0.0f64;
@@ -76,7 +76,7 @@ pub fn mann_whitney_u_test(sample_a: &[f64], sample_b: &[f64]) -> StatisticalTes
     let mut i = 0;
     while i < n_total {
         let mut j = i + 1;
-        while j < n_total && (combined[j].0 - combined[i].0).abs() <= 1e-12 {
+        while j < n_total && combined[j].0 == combined[i].0 {
             j += 1;
         }
         let tie_count = (j - i) as f64;
@@ -101,7 +101,7 @@ pub fn mann_whitney_u_test(sample_a: &[f64], sample_b: &[f64]) -> StatisticalTes
     let u2 = sum_ranks_b - (n2 * (n2 + 1.0)) / 2.0;
     let u = u1.min(u2);
 
-    // Normal approximation with Lehmann/Mann-Whitney tie correction
+    // Normal approximation with Lehmann/Mann-Whitney tie & continuity correction
     let mean_u = (n1 * n2) / 2.0;
     let n = n1 + n2;
     let tie_correction = if n > 1.0 {
@@ -110,15 +110,19 @@ pub fn mann_whitney_u_test(sample_a: &[f64], sample_b: &[f64]) -> StatisticalTes
         0.0
     };
     let var_u = ((n1 * n2) / 12.0) * (n + 1.0 - tie_correction);
-    let std_u = if var_u > 0.0 { var_u.sqrt() } else { 0.0 };
 
-    // Two-tailed p-value with degenerate-variance protection
-    let p_value = if std_u <= 1e-12 {
+    let p_value = if !var_u.is_finite() || var_u <= f64::MIN_POSITIVE {
         1.0
     } else {
-        let z = (u - mean_u) / std_u;
+        let std_u = var_u.sqrt();
+        let diff = (u - mean_u).abs();
+        let z = if diff > 0.5 {
+            (diff - 0.5) / std_u
+        } else {
+            0.0
+        };
         if let Ok(normal) = Normal::new(0.0, 1.0) {
-            (2.0 * (1.0 - normal.cdf(z.abs()))).clamp(0.0, 1.0)
+            (2.0 * (1.0 - normal.cdf(z))).clamp(0.0, 1.0)
         } else {
             1.0
         }
@@ -145,73 +149,147 @@ pub fn mann_whitney_u_test(sample_a: &[f64], sample_b: &[f64]) -> StatisticalTes
     }
 }
 
-/// Granger causality test (simplified)
-#[allow(dead_code)]
-/// Tests if time series X "Granger-causes" time series Y
-/// Used to detect if simulation parameters predict fraud scores
-// Allow: sample lengths and lags are tiny compared to 2^52, so the
-// usize→f64 conversion is exact for every realistic input.
-#[allow(clippy::cast_precision_loss)]
+fn apply_householder_col(mat: &mut [Vec<f64>], rhs: &mut [f64], j: usize, row: usize) -> bool {
+    let n = rhs.len();
+    let col_norm: f64 = mat[j].iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !col_norm.is_finite() || col_norm == 0.0 {
+        return false;
+    }
+    let tail_sq: f64 = mat[j][row..].iter().map(|v| v * v).sum();
+    let norm = tail_sq.sqrt();
+    if !norm.is_finite() || norm <= col_norm * f64::EPSILON * 64.0 {
+        return false;
+    }
+    let x0 = mat[j][row];
+    let alpha = if x0 >= 0.0 { -norm } else { norm };
+    let v0 = x0 - alpha;
+    let v_sq = v0 * v0 + (tail_sq - x0 * x0);
+    if v_sq <= f64::MIN_POSITIVE {
+        return false;
+    }
+    mat[j][row] = v0;
+    let inv_beta = 2.0 / v_sq;
+    let (left, right) = mat.split_at_mut(j + 1);
+    let pivot_col = &left[j];
+    for mat_k in right {
+        let dot: f64 = (row..n).map(|r| pivot_col[r] * mat_k[r]).sum();
+        let scale = inv_beta * dot;
+        for r in row..n {
+            mat_k[r] -= scale * pivot_col[r];
+        }
+    }
+    let dot_y: f64 = (row..n).map(|r| pivot_col[r] * rhs[r]).sum();
+    let scale_y = inv_beta * dot_y;
+    for r in row..n {
+        rhs[r] -= scale_y * pivot_col[r];
+    }
+    true
+}
+
+/// Householder QR residual sum of squares for OLS regression `y ~ cols`,
+/// skipping rank-deficient / collinear columns in a scale-relative way so
+/// constant or linearly dependent regressors add zero spurious variance reduction.
+fn ols_qr_rss(cols: &[Vec<f64>], y: &[f64]) -> Option<(f64, usize)> {
+    let n = y.len();
+    let p = cols.len();
+    if n <= p || cols.iter().any(|c| c.len() != n) {
+        return None;
+    }
+    let mut mat: Vec<Vec<f64>> = cols.to_vec();
+    let mut rhs = y.to_vec();
+    let mut row = 0usize;
+
+    for j in 0..p {
+        if apply_householder_col(&mut mat, &mut rhs, j, row) {
+            row += 1;
+            if row >= n {
+                break;
+            }
+        }
+    }
+    let rss: f64 = rhs[row..].iter().map(|v| v * v).sum();
+    Some((rss, row))
+}
+
+/// Granger causality F-test comparing restricted AR(p) vs unrestricted ADL(p,p)
+/// on the common post-lag sample `t in [max_lag, n)`, evaluated against the exact
+/// `FisherSnedecor(p, T - 2p - 1)` CDF.
+#[allow(dead_code, clippy::cast_precision_loss)]
 pub fn granger_causality_test(x: &[f64], y: &[f64], max_lag: usize) -> StatisticalTestResult {
-    if x.len() != y.len() || max_lag == 0 || x.len() <= 2 * max_lag + 1 {
+    use statrs::distribution::{ContinuousCDF, FisherSnedecor};
+
+    if x.len() != y.len()
+        || max_lag == 0
+        || x.len() <= 3 * max_lag + 1
+        || x.iter().any(|v| !v.is_finite())
+        || y.iter().any(|v| !v.is_finite())
+    {
         return StatisticalTestResult {
             test_name: "Granger Causality".to_string(),
             statistic: 0.0,
             p_value: 1.0,
             significant: false,
-            interpretation: "Insufficient data for test".to_string(),
+            interpretation: "Insufficient or non-finite data for test".to_string(),
         };
     }
 
-    // Simplified F-test implementation
-    // Full implementation would use regression models
-    let n = x.len() as f64;
-    let k = max_lag as f64;
-
-    // Calculate simple correlation at different lags
-    let mut max_correlation: f64 = 0.0;
-    let mut best_lag = 0;
-
-    for lag in 1..=max_lag {
-        if x.len() <= lag {
-            break;
-        }
-        let x_lagged = &x[..x.len() - lag];
-        let y_shifted = &y[lag..];
-
-        let correlation = calculate_correlation(x_lagged, y_shifted);
-        if correlation.abs() > max_correlation.abs() {
-            max_correlation = correlation;
-            best_lag = lag;
-            // TAG: surface=blockchain owner=blockchain-team rule=BC-001
-        }
+    let n = x.len();
+    let t_obs = n - max_lag;
+    let y_target: Vec<f64> = y[max_lag..].to_vec();
+    let mean_y = y_target.iter().sum::<f64>() / t_obs as f64;
+    let tss_y: f64 = y_target.iter().map(|v| (v - mean_y).powi(2)).sum();
+    if !tss_y.is_finite() || tss_y <= f64::MIN_POSITIVE {
+        return StatisticalTestResult {
+            test_name: "Granger Causality".to_string(),
+            statistic: 0.0,
+            p_value: 1.0,
+            significant: false,
+            interpretation: "Target series is constant".to_string(),
+        };
     }
 
-    // Approximate F-statistic with non-negative degrees-of-freedom guarantee
-    let r_squared = (max_correlation * max_correlation).clamp(0.0, 1.0 - 1e-12);
-    let df2 = (n - 2.0 * k - 1.0).max(1.0);
-    let f_statistic = ((r_squared / k) / ((1.0 - r_squared) / df2)).max(0.0);
+    let mut cols_r: Vec<Vec<f64>> = Vec::with_capacity(1 + max_lag);
+    cols_r.push(vec![1.0; t_obs]);
+    for lag in 1..=max_lag {
+        cols_r.push((max_lag..n).map(|t| y[t - lag]).collect());
+    }
+    let mut cols_u = cols_r.clone();
+    for lag in 1..=max_lag {
+        cols_u.push((max_lag..n).map(|t| x[t - lag]).collect());
+    }
 
-    // Approximate p-value (simplified)
-    let p_value = if f_statistic > 3.0 {
-        0.01
-    } else if f_statistic > 2.0 {
-        0.05
-    } else if f_statistic > 1.0 {
-        0.10
+    let (Some((rss_r, _)), Some((rss_u, rank_u))) = (
+        ols_qr_rss(&cols_r, &y_target),
+        ols_qr_rss(&cols_u, &y_target),
+    ) else {
+        return StatisticalTestResult {
+            test_name: "Granger Causality".to_string(),
+            statistic: 0.0,
+            p_value: 1.0,
+            significant: false,
+            interpretation: "Underdetermined regression model".to_string(),
+        };
+    };
+
+    let df1 = max_lag as f64;
+    let df2 = t_obs.saturating_sub(rank_u.max(2 * max_lag + 1)) as f64;
+    let rss_floor = tss_y * f64::EPSILON * 64.0;
+    let (f_statistic, p_value) = if df2 < 1.0 || rss_r <= rss_u + rss_floor * 0.25 {
+        (0.0, 1.0)
+    } else if rss_u <= rss_floor {
+        (f64::INFINITY, 0.0)
     } else {
-        0.50
+        let f = (((rss_r - rss_u) / df1) / (rss_u / df2)).max(0.0);
+        let p =
+            FisherSnedecor::new(df1, df2).map_or(1.0, |dist| (1.0 - dist.cdf(f)).clamp(0.0, 1.0));
+        (f, p)
     };
 
     let significant = p_value < 0.05;
     let interpretation = if significant {
-        format!(
-            "X Granger-causes Y at lag {best_lag} (F={f_statistic:.2}, p={p_value:.4}). X contains predictive information for Y.",
-        )
+        format!("X Granger-causes Y over {max_lag} lag(s) (F={f_statistic:.2}, p={p_value:.4}).")
     } else {
-        format!(
-            "No Granger causality detected (F={f_statistic:.2}, p={p_value:.4}). X does not predict Y.",
-        )
+        format!("No Granger causality detected over {max_lag} lag(s) (F={f_statistic:.2}, p={p_value:.4}).")
     };
 
     StatisticalTestResult {
@@ -260,12 +338,16 @@ fn calculate_correlation(x: &[f64], y: &[f64]) -> f64 {
         denom_y += dy * dy;
     }
 
-    if denom_x <= 1e-12 || denom_y <= 1e-12 {
+    let max_x = pairs.iter().map(|p| p.0.abs()).fold(0.0_f64, f64::max);
+    let max_y = pairs.iter().map(|p| p.1.abs()).fold(0.0_f64, f64::max);
+    let noise_x = (max_x * f64::EPSILON * 16.0).powi(2).max(f64::MIN_POSITIVE);
+    let noise_y = (max_y * f64::EPSILON * 16.0).powi(2).max(f64::MIN_POSITIVE);
+    if denom_x <= noise_x || denom_y <= noise_y {
         return 0.0;
     }
 
     let denom = (denom_x * denom_y).sqrt();
-    if denom <= 1e-12 {
+    if !denom.is_finite() || denom <= f64::MIN_POSITIVE {
         0.0
     } else {
         (numerator / denom).clamp(-1.0, 1.0)
@@ -629,6 +711,61 @@ mod tests {
         assert!(!res.significant);
         assert_eq!(res.p_value, 1.0);
         assert_eq!(res.statistic, 0.0);
+    }
+
+    #[test]
+    fn test_granger_ols_detects_causal_flow_and_rejects_independent_ar1_and_constant() {
+        // Deterministic LCG innovations (no rand dev-dep needed)
+        let mut s = 123456789u64;
+        let mut next_u = || -> f64 {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((s >> 33) as f64) / ((1u64 << 31) as f64)) - 0.5
+        };
+
+        let n = 120usize;
+        let mut x = vec![0.0; n];
+        let mut y_causal = vec![0.0; n];
+        let mut y_indep = vec![0.0; n];
+        for t in 1..n {
+            let ex = next_u();
+            let ey1 = next_u() * 0.05;
+            let ey2 = next_u();
+            x[t] = 0.7 * x[t - 1] + ex;
+            y_causal[t] = 0.5 * y_causal[t - 1] + 0.9 * x[t - 1] + ey1;
+            y_indep[t] = 0.85 * y_indep[t - 1] + ey2;
+        }
+
+        let causal = granger_causality_test(&x, &y_causal, 2);
+        assert!(
+            causal.significant,
+            "Causal flow must be detected: {causal:?}"
+        );
+        assert!(causal.p_value < 1e-4);
+
+        let indep = granger_causality_test(&x, &y_indep, 2);
+        assert!(
+            !indep.significant,
+            "Independent AR(1) must not trigger false Granger causality: {indep:?}"
+        );
+
+        let const_x = vec![2.5; n];
+        let const_res = granger_causality_test(&const_x, &y_causal, 2);
+        assert!(!const_res.significant);
+        assert_eq!(const_res.p_value, 1.0);
+    }
+
+    #[test]
+    fn test_micro_scale_mann_whitney_and_correlation_and_exact_ties() {
+        let a = vec![1e-18, 2e-18, 3e-18, 4e-18, 5e-18];
+        let b = vec![6e-18, 7e-18, 8e-18, 9e-18, 10e-18];
+        let mw = mann_whitney_u_test(&a, &b);
+        assert!(
+            mw.significant,
+            "Micro-scale distinct samples must remain significant"
+        );
+        assert!((calculate_correlation(&a, &b) - 1.0).abs() < 1e-12);
     }
     // TAG: surface=blockchain owner=blockchain-team rule=BC-001
 }

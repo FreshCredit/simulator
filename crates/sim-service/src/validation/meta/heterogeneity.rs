@@ -4,8 +4,34 @@
 use super::dist::chi_square_cdf;
 use super::types::*;
 
-/// Variance floor constant to eliminate division-by-zero singularities in meta-analysis
-pub const MIN_STUDY_VARIANCE: f64 = 1e-12;
+/// Relative variance floor applied after median-variance equilibration to eliminate division-by-zero singularities.
+pub const RELATIVE_VARIANCE_FLOOR: f64 = 1e-12;
+
+fn median_positive_scale(values: impl Iterator<Item = f64>) -> f64 {
+    let mut pos: Vec<f64> = values.filter(|v| v.is_finite() && *v > 0.0).collect();
+    if pos.is_empty() {
+        return 1.0;
+    }
+    pos.sort_by(f64::total_cmp);
+    pos[pos.len() / 2]
+}
+
+fn equilibrate_variances(studies: &[Study], variances: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
+    let count = studies.len().min(variances.len());
+    let var_scale = median_positive_scale(variances.iter().take(count).copied());
+    let se_scale = var_scale.sqrt();
+    let norm_effects: Vec<f64> = studies
+        .iter()
+        .take(count)
+        .map(|s| s.effect_size / se_scale)
+        .collect();
+    let norm_vars: Vec<f64> = variances
+        .iter()
+        .take(count)
+        .map(|&v| (v / var_scale).max(RELATIVE_VARIANCE_FLOOR))
+        .collect();
+    (var_scale, norm_effects, norm_vars)
+}
 
 /// Estimate between-study variance (tau²)
 #[must_use]
@@ -24,134 +50,222 @@ pub fn estimate_tau_squared(
 }
 
 #[inline]
-fn compute_ml_step(studies: &[Study], variances: &[f64], tau_sq: f64) -> Option<f64> {
-    let count = studies.len().min(variances.len());
+fn eval_norm_ml_ll_and_step(
+    norm_effects: &[f64],
+    norm_vars: &[f64],
+    tau_sq: f64,
+) -> Option<(f64, f64)> {
+    let count = norm_effects.len();
     if count == 0 {
         return None;
     }
-    let weights: Vec<f64> = variances
+    let weights: Vec<f64> = norm_vars
         .iter()
-        .take(count)
-        .map(|&v| 1.0 / (v.max(MIN_STUDY_VARIANCE) + tau_sq))
+        .map(|&v| 1.0 / (v + tau_sq).max(RELATIVE_VARIANCE_FLOOR))
         .collect();
     let sum_w: f64 = weights.iter().sum();
-    if sum_w <= 1e-12 {
+    if !sum_w.is_finite() || sum_w <= 0.0 {
         return None;
     }
-    let mu_hat = studies
+    let mu_hat = norm_effects
         .iter()
-        .take(count)
         .zip(weights.iter())
-        .map(|(s, &w)| s.effect_size * w)
+        .map(|(&y, &w)| y * w)
         .sum::<f64>()
         / sum_w;
 
-    let mut score = 0.0;
-    let mut info = 0.0;
-    for (s, &w) in studies.iter().take(count).zip(weights.iter()) {
-        let diff = s.effect_size - mu_hat;
+    let (mut score, mut info, mut sum_log_v, mut rss) = (0.0, 0.0, 0.0, 0.0);
+    for (&y, (&w, &v)) in norm_effects
+        .iter()
+        .zip(weights.iter().zip(norm_vars.iter()))
+    {
+        let diff = y - mu_hat;
         let w_sq = w * w;
+        let total_v = (v + tau_sq).max(RELATIVE_VARIANCE_FLOOR);
+        sum_log_v += total_v.ln();
+        rss += diff * diff * w;
         score += -0.5 * w + 0.5 * w_sq * diff * diff;
         info += 0.5 * w_sq;
     }
-
-    if info <= 1e-12 {
-        None
+    let ll =
+        -0.5 * (count as f64) * (2.0 * std::f64::consts::PI).ln() - 0.5 * sum_log_v - 0.5 * rss;
+    let step = if info.is_finite() && info > f64::MIN_POSITIVE {
+        score / info
     } else {
-        Some(score / info)
-    }
-}
-
-/// Maximum Likelihood estimator for tau² (Viechtbauer 2005)
-#[must_use]
-pub fn maximum_likelihood_estimator(studies: &[Study], variances: &[f64]) -> f64 {
-    let k = studies.len();
-    if k < 2 {
-        return 0.0;
-    }
-
-    let mut tau_sq = der_simonian_laird(studies, variances);
-
-    for _ in 0..25 {
-        let Some(step) = compute_ml_step(studies, variances, tau_sq) else {
-            break;
-        };
-        let new_tau_sq = (tau_sq + step).max(0.0);
-        if (new_tau_sq - tau_sq).abs() < 1e-8 {
-            tau_sq = new_tau_sq;
-            break;
-        }
-        tau_sq = new_tau_sq;
-    }
-
-    tau_sq
+        0.0
+    };
+    Some((ll, step))
 }
 
 #[inline]
-fn compute_reml_step(studies: &[Study], variances: &[f64], tau_sq: f64) -> Option<f64> {
+fn norm_der_simonian_laird(norm_effects: &[f64], norm_vars: &[f64]) -> f64 {
+    let count = norm_effects.len().min(norm_vars.len());
+    if count < 2 {
+        return 0.0;
+    }
+    let k = count as f64;
+    let fixed_weights: Vec<f64> = norm_vars.iter().take(count).map(|&v| 1.0 / v).collect();
+    let sum_w: f64 = fixed_weights.iter().sum();
+    if !sum_w.is_finite() || sum_w <= 0.0 {
+        return 0.0;
+    }
+    let mean_fe = norm_effects
+        .iter()
+        .zip(fixed_weights.iter())
+        .map(|(&y, &w)| y * w)
+        .sum::<f64>()
+        / sum_w;
+    let q: f64 = norm_effects
+        .iter()
+        .zip(fixed_weights.iter())
+        .map(|(&y, &w)| w * (y - mean_fe).powi(2))
+        .sum();
+    let sum_w2: f64 = fixed_weights.iter().map(|&w| w * w).sum();
+    let c = sum_w - sum_w2 / sum_w;
+    let num = q - (k - 1.0);
+    if num > 0.0 && c > 0.0 {
+        num / c
+    } else {
+        0.0
+    }
+}
+
+/// Maximum Likelihood estimator for tau² (Viechtbauer 2005), median-variance equilibrated with step-halving Fisher scoring.
+#[must_use]
+pub fn maximum_likelihood_estimator(studies: &[Study], variances: &[f64]) -> f64 {
     let count = studies.len().min(variances.len());
-    if count == 0 {
+    if count < 2 {
+        return 0.0;
+    }
+    let (var_scale, norm_effects, norm_vars) = equilibrate_variances(studies, variances);
+    let mut tau_sq = norm_der_simonian_laird(&norm_effects, &norm_vars);
+
+    for _ in 0..100 {
+        let Some((cur_ll, mut step)) = eval_norm_ml_ll_and_step(&norm_effects, &norm_vars, tau_sq)
+        else {
+            break;
+        };
+        if step.abs() <= 1e-10 * tau_sq.max(1.0) {
+            break;
+        }
+        let mut accepted = (tau_sq + step).max(0.0);
+        for _ in 0..8 {
+            let candidate = (tau_sq + step).max(0.0);
+            if let Some((cand_ll, _)) =
+                eval_norm_ml_ll_and_step(&norm_effects, &norm_vars, candidate)
+            {
+                if cand_ll >= cur_ll - 1e-12 || step.abs() <= 1e-10 * tau_sq.max(1.0) {
+                    accepted = candidate;
+                    break;
+                }
+            }
+            step *= 0.5;
+        }
+        let delta = (accepted - tau_sq).abs();
+        tau_sq = accepted;
+        if delta <= 1e-10 * tau_sq.max(1.0) {
+            break;
+        }
+    }
+
+    tau_sq * var_scale
+}
+
+#[inline]
+fn eval_norm_reml_ll_and_step(
+    norm_effects: &[f64],
+    norm_vars: &[f64],
+    tau_sq: f64,
+) -> Option<(f64, f64)> {
+    let count = norm_effects.len();
+    if count < 2 {
         return None;
     }
-    let weights: Vec<f64> = variances
+    let weights: Vec<f64> = norm_vars
         .iter()
-        .take(count)
-        .map(|&v| 1.0 / (v.max(MIN_STUDY_VARIANCE) + tau_sq))
+        .map(|&v| 1.0 / (v + tau_sq).max(RELATIVE_VARIANCE_FLOOR))
         .collect();
     let sum_w: f64 = weights.iter().sum();
-    if sum_w <= 1e-12 {
+    if !sum_w.is_finite() || sum_w <= 0.0 {
         return None;
     }
-    let mu_hat = studies
+    let mu_hat = norm_effects
         .iter()
-        .take(count)
         .zip(weights.iter())
-        .map(|(s, &w)| s.effect_size * w)
+        .map(|(&y, &w)| y * w)
         .sum::<f64>()
         / sum_w;
 
     let sum_w2: f64 = weights.iter().map(|&w| w * w).sum();
     let sum_w3: f64 = weights.iter().map(|&w| w * w * w).sum();
 
-    let mut weighted_ss_sq = 0.0;
-    for (s, &w) in studies.iter().take(count).zip(weights.iter()) {
-        let diff = s.effect_size - mu_hat;
+    let (mut weighted_ss_sq, mut sum_log_v, mut rss) = (0.0, 0.0, 0.0);
+    for (&y, (&w, &v)) in norm_effects
+        .iter()
+        .zip(weights.iter().zip(norm_vars.iter()))
+    {
+        let diff = y - mu_hat;
+        let total_v = (v + tau_sq).max(RELATIVE_VARIANCE_FLOOR);
+        sum_log_v += total_v.ln();
+        rss += diff * diff * w;
         weighted_ss_sq += w * w * diff * diff;
     }
 
+    let k = count as f64;
+    let ll = -0.5 * (k - 1.0) * (2.0 * std::f64::consts::PI).ln() + 0.5 * k.ln()
+        - 0.5 * sum_log_v
+        - 0.5 * sum_w.ln()
+        - 0.5 * rss;
     let score = -0.5 * (sum_w - sum_w2 / sum_w) + 0.5 * weighted_ss_sq;
     let info = 0.5 * (sum_w2 - 2.0 * sum_w3 / sum_w + (sum_w2 * sum_w2) / (sum_w * sum_w));
-
-    if info <= 1e-12 {
-        None
+    let step = if info.is_finite() && info > f64::MIN_POSITIVE {
+        score / info
     } else {
-        Some(score / info)
-    }
+        0.0
+    };
+    Some((ll, step))
 }
 
-/// Restricted Maximum Likelihood (REML) estimator for tau² (Viechtbauer 2005)
+/// Restricted Maximum Likelihood (REML) estimator for tau² (Viechtbauer 2005), median-variance equilibrated with step-halving Fisher scoring.
 #[must_use]
 pub fn reml_estimator(studies: &[Study], variances: &[f64]) -> f64 {
-    let k = studies.len().min(variances.len());
-    if k < 2 {
+    let count = studies.len().min(variances.len());
+    if count < 2 {
         return 0.0;
     }
+    let (var_scale, norm_effects, norm_vars) = equilibrate_variances(studies, variances);
+    let mut tau_sq = norm_der_simonian_laird(&norm_effects, &norm_vars);
 
-    let mut tau_sq = der_simonian_laird(studies, variances);
-
-    for _ in 0..25 {
-        let Some(step) = compute_reml_step(studies, variances, tau_sq) else {
+    for _ in 0..100 {
+        let Some((cur_ll, mut step)) =
+            eval_norm_reml_ll_and_step(&norm_effects, &norm_vars, tau_sq)
+        else {
             break;
         };
-        let new_tau_sq = (tau_sq + step).max(0.0);
-        if (new_tau_sq - tau_sq).abs() < 1e-8 {
-            tau_sq = new_tau_sq;
+        if step.abs() <= 1e-10 * tau_sq.max(1.0) {
             break;
         }
-        tau_sq = new_tau_sq;
+        let mut accepted = (tau_sq + step).max(0.0);
+        for _ in 0..8 {
+            let candidate = (tau_sq + step).max(0.0);
+            if let Some((cand_ll, _)) =
+                eval_norm_reml_ll_and_step(&norm_effects, &norm_vars, candidate)
+            {
+                if cand_ll >= cur_ll - 1e-12 || step.abs() <= 1e-10 * tau_sq.max(1.0) {
+                    accepted = candidate;
+                    break;
+                }
+            }
+            step *= 0.5;
+        }
+        let delta = (accepted - tau_sq).abs();
+        tau_sq = accepted;
+        if delta <= 1e-10 * tau_sq.max(1.0) {
+            break;
+        }
     }
 
-    tau_sq
+    tau_sq * var_scale
 }
 
 /// DerSimonian-Laird estimator
@@ -161,42 +275,8 @@ pub fn der_simonian_laird(studies: &[Study], variances: &[f64]) -> f64 {
     if count < 2 {
         return 0.0;
     }
-    let k = count as f64;
-
-    let fixed_weights: Vec<f64> = variances
-        .iter()
-        .take(count)
-        .map(|v| 1.0 / v.max(MIN_STUDY_VARIANCE))
-        .collect();
-    let sum_w: f64 = fixed_weights.iter().sum();
-    if sum_w <= 1e-12 {
-        return 0.0;
-    }
-
-    let weighted_sum: f64 = studies
-        .iter()
-        .take(count)
-        .zip(fixed_weights.iter())
-        .map(|(s, w)| s.effect_size * w)
-        .sum();
-    let mean_fe = weighted_sum / sum_w;
-
-    let q: f64 = studies
-        .iter()
-        .take(count)
-        .zip(fixed_weights.iter())
-        .map(|(s, w)| w * (s.effect_size - mean_fe).powi(2))
-        .sum();
-
-    let sum_w2: f64 = fixed_weights.iter().map(|w| w * w).sum();
-    let c = sum_w - sum_w2 / sum_w;
-
-    let num = q - (k - 1.0);
-    if num > 0.0 && c > 0.0 {
-        num / c
-    } else {
-        0.0
-    }
+    let (var_scale, norm_effects, norm_vars) = equilibrate_variances(studies, variances);
+    norm_der_simonian_laird(&norm_effects, &norm_vars) * var_scale
 }
 
 /// Hedges estimator
@@ -264,7 +344,7 @@ pub fn hunter_schmidt(studies: &[Study], variances: &[f64]) -> f64 {
         .iter()
         .take(count)
         .zip(variances.iter())
-        .map(|(s, v)| (s.sample_size.max(1) as f64) * v.max(MIN_STUDY_VARIANCE))
+        .map(|(s, v)| (s.sample_size.max(1) as f64) * v.max(0.0))
         .sum::<f64>()
         / total_n;
 
@@ -285,30 +365,25 @@ pub fn calculate_heterogeneity(
 ) -> HeterogeneityStats {
     let k = studies.len().min(variances.len());
     let df = k.saturating_sub(1);
+    let (_var_scale, norm_effects, norm_vars) = equilibrate_variances(studies, variances);
 
-    let fixed_weights: Vec<f64> = variances
-        .iter()
-        .take(k)
-        .map(|v| 1.0 / v.max(MIN_STUDY_VARIANCE))
-        .collect();
+    let fixed_weights: Vec<f64> = norm_vars.iter().map(|&v| 1.0 / v).collect();
     let sum_w: f64 = fixed_weights.iter().sum();
-    let weighted_sum: f64 = studies
+    let weighted_sum: f64 = norm_effects
         .iter()
-        .take(k)
         .zip(fixed_weights.iter())
-        .map(|(s, w)| s.effect_size * w)
+        .map(|(&y, &w)| y * w)
         .sum();
-    let mean_fe = if sum_w > 1e-12 {
+    let mean_fe = if sum_w.is_finite() && sum_w > 0.0 {
         weighted_sum / sum_w
     } else {
         0.0
     };
 
-    let q: f64 = studies
+    let q: f64 = norm_effects
         .iter()
-        .take(k)
         .zip(fixed_weights.iter())
-        .map(|(s, w)| w * (s.effect_size - mean_fe).powi(2))
+        .map(|(&y, &w)| w * (y - mean_fe).powi(2))
         .sum();
 
     let q_pvalue = if df > 0 && q.is_finite() && q > 0.0 {
@@ -346,16 +421,57 @@ pub fn calculate_heterogeneity(
     }
 }
 
-/// Calculate model fit statistics
+fn compute_model_ll_and_keff(
+    config: &MetaAnalysisConfig,
+    valid_studies: &[&Study],
+    pooled_effect: f64,
+    tau_squared: f64,
+) -> (f64, f64) {
+    let k = valid_studies.len() as f64;
+    let se_scale = median_positive_scale(valid_studies.iter().map(|s| s.standard_error));
+    let tau_norm = tau_squared / (se_scale * se_scale);
+    let mu_norm = pooled_effect / se_scale;
+    let (mut sum_log_v, mut rss, mut sum_w) = (0.0, 0.0, 0.0);
+    for s in valid_studies {
+        let se_norm = s.standard_error / se_scale;
+        let total_var = (se_norm * se_norm + tau_norm).max(RELATIVE_VARIANCE_FLOOR);
+        let diff = (s.effect_size / se_scale) - mu_norm;
+        sum_log_v += total_var.ln();
+        rss += diff * diff / total_var;
+        sum_w += 1.0 / total_var;
+    }
+    let is_reml = matches!(config.heterogeneity_method, HeterogeneityMethod::REML)
+        && !matches!(config.model, MetaAnalysisModel::FixedEffect);
+    if is_reml && sum_w.is_finite() && sum_w > 0.0 {
+        let ll_reml_norm = -0.5 * (k - 1.0) * (2.0 * std::f64::consts::PI).ln() + 0.5 * k.ln()
+            - 0.5 * sum_log_v
+            - 0.5 * sum_w.ln()
+            - 0.5 * rss;
+        (ll_reml_norm - (k - 1.0) * se_scale.ln(), (k - 1.0).max(1.0))
+    } else {
+        let ll_ml_norm = -0.5 * k * (2.0 * std::f64::consts::PI).ln() - 0.5 * sum_log_v - 0.5 * rss;
+        (ll_ml_norm - k * se_scale.ln(), k)
+    }
+}
+
+/// Calculate model fit statistics honoring model dimensionality (`p = 1` for FixedEffect,
+/// `p = 2` for RandomEffects/Mixed even when `tau_squared == 0`) and exact `metafor` REML
+/// restricted log-likelihood when `HeterogeneityMethod::REML` is configured.
 #[must_use]
-pub fn calculate_model_fit(
+pub fn calculate_model_fit_with_config(
+    config: &MetaAnalysisConfig,
     studies: &[Study],
     _study_results: &[StudyResult],
     pooled_effect: f64,
     tau_squared: f64,
 ) -> ModelFitStats {
-    let k = studies.len() as f64;
-    if k < 2.0 {
+    let valid_studies: Vec<&Study> = studies
+        .iter()
+        .filter(|s| {
+            s.effect_size.is_finite() && s.standard_error.is_finite() && s.standard_error > 0.0
+        })
+        .collect();
+    if valid_studies.len() < 2 {
         return ModelFitStats {
             log_likelihood: None,
             aic: None,
@@ -364,54 +480,50 @@ pub fn calculate_model_fit(
         };
     }
 
-    let tau_squared = if tau_squared.is_finite() && tau_squared > 0.0 {
+    let tau_sq = if tau_squared.is_finite() && tau_squared > 0.0 {
         tau_squared
     } else {
         0.0
     };
-    let pooled_effect = if pooled_effect.is_finite() {
+    let mu = if pooled_effect.is_finite() {
         pooled_effect
     } else {
         0.0
     };
-
-    let mut log_lik = 0.0;
-    let mean_unweighted = studies.iter().map(|s| s.effect_size).sum::<f64>() / k;
-
-    for s in studies {
-        let total_var = s.standard_error.max(1e-6).powi(2) + tau_squared;
-        if total_var > 1e-12 {
-            let diff = s.effect_size - pooled_effect;
-            log_lik +=
-                -0.5 * ((2.0 * std::f64::consts::PI * total_var).ln() + diff.powi(2) / total_var);
-        }
-    }
-
-    let p = if tau_squared > 0.0 { 2.0 } else { 1.0 };
-    let aic = -2.0 * log_lik + 2.0 * p;
-    let bic = -2.0 * log_lik + p * k.ln();
-
-    let r_squared = if tau_squared > 0.0 {
-        let tau_total = studies
-            .iter()
-            .map(|s| (s.effect_size - mean_unweighted).powi(2))
-            .sum::<f64>()
-            / (k - 1.0).max(1.0);
-        if tau_total > 1e-10 {
-            Some(((tau_total - tau_squared) / tau_total).clamp(0.0, 1.0))
-        } else {
-            Some(0.0)
-        }
+    let (log_lik, k_eff) = compute_model_ll_and_keff(config, &valid_studies, mu, tau_sq);
+    let parms = if matches!(config.model, MetaAnalysisModel::FixedEffect) {
+        1.0
     } else {
-        Some(1.0)
+        2.0
     };
+    let aic = -2.0 * log_lik + 2.0 * parms;
+    let bic = -2.0 * log_lik + parms * k_eff.ln();
 
+    // Intercept-only fixed/random-effects meta-analysis has no moderator covariates;
+    // reporting pseudo-R^2 = 1.0 when tau^2 == 0 conflates zero excess heterogeneity with 100% variance explained.
     ModelFitStats {
         log_likelihood: Some(log_lik),
         aic: Some(aic),
         bic: Some(bic),
-        r_squared,
+        r_squared: None,
     }
+}
+
+/// Calculate model fit statistics (default random-effects configuration).
+#[must_use]
+pub fn calculate_model_fit(
+    studies: &[Study],
+    study_results: &[StudyResult],
+    pooled_effect: f64,
+    tau_squared: f64,
+) -> ModelFitStats {
+    calculate_model_fit_with_config(
+        &MetaAnalysisConfig::default(),
+        studies,
+        study_results,
+        pooled_effect,
+        tau_squared,
+    )
 }
 
 #[cfg(test)]
@@ -540,5 +652,26 @@ mod tests {
         let stats = calculate_heterogeneity(&studies, &weights, &variances, 5.0);
         assert!(stats.i_squared >= 0.0 && stats.i_squared <= 100.0);
         assert!(stats.tau >= 0.0 && stats.tau.is_finite());
+
+        let fit = calculate_model_fit(&studies, &[], 0.0, 0.0);
+        assert!(
+            fit.r_squared.is_none(),
+            "Intercept-only meta-analysis must report r_squared = None rather than spurious 1.0"
+        );
+
+        // Continuity across tau^2 = 0 vs tau^2 = 1e-14 (no discontinuous AIC jump)
+        let fit_eps = calculate_model_fit(&studies, &[], 0.0, 1e-14);
+        assert!((fit.aic.unwrap() - fit_eps.aic.unwrap()).abs() < 1e-3);
+
+        // REML fit uses restricted log-likelihood (distinct from ML log-likelihood)
+        let reml_cfg = MetaAnalysisConfig {
+            heterogeneity_method: HeterogeneityMethod::REML,
+            ..Default::default()
+        };
+        let fit_reml = calculate_model_fit_with_config(&reml_cfg, &studies, &[], 0.0, 0.0);
+        assert!(
+            (fit_reml.log_likelihood.unwrap() - fit.log_likelihood.unwrap()).abs() > 0.1,
+            "REML log-likelihood must include restricted contrast determinant"
+        );
     }
 }

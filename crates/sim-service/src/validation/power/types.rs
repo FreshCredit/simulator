@@ -480,3 +480,30 @@ pub mod conventions {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_conventions_small_medium_large_ordering() {
+        let all = [
+            EffectSizeType::CohensD,
+            EffectSizeType::HedgesG,
+            EffectSizeType::GlassDelta,
+            EffectSizeType::PearsonsR,
+            EffectSizeType::RSquared,
+            EffectSizeType::EtaSquared,
+            EffectSizeType::PartialEtaSquared,
+            EffectSizeType::OmegaSquared,
+            EffectSizeType::OddsRatio,
+            EffectSizeType::CohensH,
+            EffectSizeType::CohensF,
+            EffectSizeType::CramersV,
+        ];
+        for t in all {
+            assert!(conventions::small(t) < conventions::medium(t));
+            assert!(conventions::medium(t) < conventions::large(t));
+        }
+    }
+}

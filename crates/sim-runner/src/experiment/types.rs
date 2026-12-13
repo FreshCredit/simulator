@@ -430,15 +430,41 @@ impl ExperimentConfig {
             | ExperimentType::SimO3KuramotoFragmentation
             | ExperimentType::SimD16VisualCloaking
             | ExperimentType::SimD17WeatherGating
-            | ExperimentType::SimD18BaylorUnconsciousGating => {
+            | ExperimentType::SimD18BaylorUnconsciousGating
+            | ExperimentType::TwinHeritability { .. } => {
                 toggles.docas_enabled = true;
                 toggles.genome_enabled = true;
             }
-            _ => {
-                if exp_type.paper() == "DOCAS" || exp_type.paper() == "Emotion" {
+            _ => match exp_type.paper() {
+                "DOCAS" => {
+                    toggles.docas_enabled = true;
+                    toggles.criticality_enabled = true;
+                }
+                "PDE4B" => {
+                    toggles.docas_enabled = true;
+                    toggles.genome_enabled = true;
+                }
+                "Emotion" => {
                     toggles.docas_enabled = true;
                 }
-            }
+                "Linguistics" => {
+                    toggles.docas_enabled = true;
+                    toggles.language_enabled = true;
+                }
+                "Philosophy" => {
+                    toggles.docas_enabled = true;
+                    toggles.philosophy_enabled = true;
+                }
+                "Economics" => {
+                    toggles.docas_enabled = true;
+                    toggles.economics_enabled = true;
+                }
+                "Music" => {
+                    toggles.docas_enabled = true;
+                    toggles.music_enabled = true;
+                }
+                _ => {}
+            },
         }
         sim_config.toggles = toggles;
 
@@ -863,16 +889,21 @@ impl ExperimentResult {
         }
         let mut lines = Vec::new();
 
-        // Collect all metric keys from first replication
-        let metric_keys: Vec<String> = if let Some(first) = self.replications.first() {
+        // Collect and deterministically sort metric keys (SIM-004 determinism)
+        let mut metric_keys: Vec<String> = if let Some(first) = self.replications.first() {
             first.metrics.keys().cloned().collect()
         } else {
             Vec::new()
         };
+        metric_keys.sort();
 
         // Header
         let mut header = vec!["rep_id".to_string(), "seed".to_string()];
-        header.extend(metric_keys.clone());
+        header.extend(
+            metric_keys
+                .iter()
+                .map(|k| super::export::escape_csv_cell_sim(k)),
+        );
         header.push("duration_ms".to_string());
         lines.push(header.join(","));
 

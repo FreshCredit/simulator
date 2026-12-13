@@ -480,23 +480,29 @@ impl Calibrator {
                 total_points += 1;
             }
 
-            let mean_obs = features.decay_rates.iter().map(|d| d[nm]).sum::<f32>()
-                / features.decay_rates.len().max(1) as f32;
+            let n_dec = features.decay_rates.len().max(1) as f32;
+            let mean_obs = features.decay_rates.iter().map(|d| d[nm]).sum::<f32>() / n_dec;
 
             let ss_tot: f32 = features
                 .decay_rates
                 .iter()
                 .map(|d| (d[nm] - mean_obs).powi(2))
                 .sum();
+            let max_sq = features
+                .decay_rates
+                .iter()
+                .map(|d| (d[nm] * d[nm]).max(predicted * predicted))
+                .fold(0.0f32, f32::max);
+            let tol = (n_dec * f32::EPSILON * max_sq).max(f32::MIN_POSITIVE);
 
-            if ss_tot > 1e-12 {
-                r_squared[nm] = (1.0 - (ss_res / ss_tot)).clamp(0.0, 1.0);
-            } else if ss_res < 1e-4 {
+            if ss_tot > tol && ss_tot.is_finite() && ss_res.is_finite() {
+                r_squared[nm] = (1.0 - (ss_res / ss_tot)).min(1.0);
+            } else if ss_res <= tol && ss_res.is_finite() {
                 // In the homogeneous or single-agent limit where all observed values are identical,
-                // if the fitted parameter matches the observed value (ss_res ≈ 0), fit is perfect (R^2 = 1.0)
+                // if the fitted parameter matches the observed value within scale-relative epsilon, fit is perfect (R^2 = 1.0)
                 r_squared[nm] = 1.0;
             } else {
-                r_squared[nm] = (1.0 - ss_res.min(1.0)).clamp(0.0, 1.0);
+                r_squared[nm] = 0.0;
             }
         }
 
@@ -510,7 +516,7 @@ impl Calibrator {
             r_squared,
             mse,
             cv_score: (1.0 - mse.sqrt()).clamp(0.0, 1.0),
-            f_statistic: r_squared.iter().sum::<f32>() * 100.0, // Simplified F-stat
+            f_statistic: (r_squared.iter().sum::<f32>() * 100.0).max(0.0), // Simplified F-stat
         })
     }
 }

@@ -125,11 +125,13 @@ impl MorrisAnalyzer {
             *total_runs += 1;
 
             let actual_delta = new_value - curr_val;
+            let param_span = (upper - lower).abs();
 
-            if actual_delta.abs() > 1e-12 {
+            if actual_delta.abs() > param_span * f64::EPSILON * 8.0 {
                 for output in outputs {
-                    let y1 = *output1.get(output).unwrap_or(&0.0);
-                    let y2 = *output2.get(output).unwrap_or(&0.0);
+                    let (Some(&y1), Some(&y2)) = (output1.get(output), output2.get(output)) else {
+                        continue;
+                    };
                     let ee = (y2 - y1) / actual_delta * (upper - lower);
 
                     if ee.is_finite() {
@@ -206,10 +208,12 @@ impl MorrisAnalyzer {
         let num_levels = self.config.num_levels.max(2);
         let low = lower.min(upper);
         let high = lower.max(upper);
-        if high <= low || (high - low).abs() < 1e-12 {
+        let span = high - low;
+        let bound_scale = high.abs().max(low.abs());
+        if high <= low || span <= bound_scale * f64::EPSILON * 8.0 || span <= f64::MIN_POSITIVE {
             return 0;
         }
-        let normalized = ((value - low) / (high - low)).clamp(0.0, 1.0);
+        let normalized = ((value - low) / span).clamp(0.0, 1.0);
         let level = (normalized * (num_levels - 1) as f64).round() as usize;
         level.min(num_levels - 1)
     }
@@ -528,5 +532,15 @@ mod tests {
 
         let recs = analyzer.generate_recommendations(&result);
         assert!(!recs.is_empty());
+    }
+
+    #[test]
+    fn test_morris_value_to_level_micro_scale_grid() {
+        let analyzer = MorrisAnalyzer::new(MorrisConfig {
+            num_levels: 5,
+            ..Default::default()
+        });
+        assert_eq!(analyzer.value_to_level(5e-14, 0.0, 1e-13), 2);
+        assert_eq!(analyzer.value_to_level(1e-13, 0.0, 1e-13), 4);
     }
 }

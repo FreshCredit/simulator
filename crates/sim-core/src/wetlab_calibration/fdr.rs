@@ -88,7 +88,7 @@ fn sorted_clamped_p_values(p_values: &[f64]) -> Vec<(usize, f64)> {
             )
         })
         .collect();
-    indexed.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    indexed.sort_by(|a, b| a.1.total_cmp(&b.1));
     indexed
 }
 
@@ -190,7 +190,7 @@ pub fn romano_wolf_stepdown_fwer(
             max_boot_dist.push(max_val);
         }
 
-        max_boot_dist.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        max_boot_dist.sort_by(f64::total_cmp);
         // Phipson & Smyth (2010) / Davison & Hinkley finite-sample (B + 1) adjustment prevents
         // anti-conservative FWER inflation for small/moderate bootstrap replicate counts B.
         let crit_idx = (((1.0 - alpha) * ((b + 1) as f64)).ceil() as usize).clamp(1, b) - 1;

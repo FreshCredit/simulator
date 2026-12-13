@@ -802,6 +802,30 @@ mod tests {
         assert_eq!(gdp.total_consumption, 3.0);
         assert_eq!(gdp.total_investment, 5.0);
         assert_eq!(gdp.default_rate, 0.5);
+        assert!(gdp.model_r_squared > 0.99);
+
+        let zero_agents = vec![
+            (
+                EconomicState {
+                    gdp_contribution: 0.0,
+                    bond_density: 0.8,
+                    ..Default::default()
+                },
+                0.9,
+            ),
+            (
+                EconomicState {
+                    gdp_contribution: 0.0,
+                    bond_density: 0.4,
+                    ..Default::default()
+                },
+                0.3,
+            ),
+        ];
+        assert_eq!(
+            PopulationGdp::from_agents(&zero_agents).model_r_squared,
+            0.0
+        );
     }
 
     #[test]

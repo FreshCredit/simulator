@@ -165,7 +165,7 @@ pub fn gini_coefficient(values: &[f64]) -> f64 {
         return 0.0;
     }
 
-    clean.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    clean.sort_by(f64::total_cmp);
 
     // Exact O(n log n) Lorenz rank-sum identity: G = Σ (2i - n + 1) * x_{(i)} / (n * Σ x_{(i)})
     let n_f = n as f64;
@@ -180,7 +180,7 @@ pub fn gini_coefficient(values: &[f64]) -> f64 {
 
 /// Exact two-sided 95% Student-t critical value t_{0.975, df} with smooth Cornish-Fisher tail.
 #[must_use]
-fn student_t_975_crit(df: usize) -> f64 {
+pub(crate) fn student_t_975_crit(df: usize) -> f64 {
     match df {
         0 => 1.959_963_984_540_054,
         1 => 12.706_204_736_432_095,
@@ -243,7 +243,13 @@ pub fn cohens_d_with_ci(group1: &[f64], group2: &[f64]) -> (f64, f64, f64) {
     // Pooled standard deviation
     let s_pooled = ((((n1 - 1.0) * var1) + ((n2 - 1.0) * var2)) / (n1 + n2 - 2.0)).sqrt();
 
-    if s_pooled < 1e-15 {
+    let max_abs = clean1
+        .iter()
+        .chain(clean2.iter())
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    let std_floor = (max_abs * f64::EPSILON * 16.0).max(f64::MIN_POSITIVE);
+    if !s_pooled.is_finite() || s_pooled <= std_floor {
         return (0.0, 0.0, 0.0);
     }
 
@@ -337,7 +343,7 @@ pub fn pearson_r(x: &[f64], y: &[f64]) -> f64 {
     let mut var_x = 0.0;
     let mut var_y = 0.0;
 
-    for (xi, yi) in clean {
+    for &(xi, yi) in &clean {
         let dx = xi - mean_x;
         let dy = yi - mean_y;
         cov += dx * dy;
@@ -345,8 +351,16 @@ pub fn pearson_r(x: &[f64], y: &[f64]) -> f64 {
         var_y += dy * dy;
     }
 
+    let max_x = clean.iter().map(|p| p.0.abs()).fold(0.0_f64, f64::max);
+    let max_y = clean.iter().map(|p| p.1.abs()).fold(0.0_f64, f64::max);
+    let noise_x = (max_x * f64::EPSILON * 16.0).powi(2).max(f64::MIN_POSITIVE);
+    let noise_y = (max_y * f64::EPSILON * 16.0).powi(2).max(f64::MIN_POSITIVE);
+    if var_x <= noise_x || var_y <= noise_y {
+        return 0.0;
+    }
+
     let denom = (var_x * var_y).sqrt();
-    if denom < 1e-15 {
+    if !denom.is_finite() || denom <= f64::MIN_POSITIVE {
         return 0.0;
     }
     // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -374,8 +388,9 @@ pub fn fisher_z_ci(r: f64, n: usize) -> (f64, f64, f64) {
         return (r, r, r);
     }
 
-    // Clamp r to avoid infinity
-    let r_clamped = r.clamp(-0.9999, 0.9999);
+    // Clamp r strictly inside (-1, 1) to avoid infinite Fisher Z
+    let max_r = 1.0 - f64::EPSILON * 16.0;
+    let r_clamped = r.clamp(-max_r, max_r);
 
     // Fisher Z transformation
     let z = 0.5 * ((1.0 + r_clamped) / (1.0 - r_clamped)).ln();
@@ -383,8 +398,8 @@ pub fn fisher_z_ci(r: f64, n: usize) -> (f64, f64, f64) {
     // Standard error in z-space
     let se_z = 1.0 / ((n - 3) as f64).sqrt();
 
-    // 95% CI in z-space
-    let z_crit = 1.96;
+    // Exact two-sided 95% normal quantile z_{0.975}
+    let z_crit = normal_cdf_inv(0.975);
     let z_lower = z - z_crit * se_z;
     let z_upper = z + z_crit * se_z;
 
@@ -463,19 +478,27 @@ where
 
     let theta_hat = stat_fn(&clean);
 
-    let mut boots = Vec::with_capacity(n_resamples);
+    let mut boots: Vec<f64> = Vec::with_capacity(n_resamples);
     let mut sample = vec![0.0f64; n];
     for _ in 0..n_resamples {
         for item in &mut sample {
             let idx = rng.gen_range(0..n);
             *item = clean[idx];
         }
-        boots.push(stat_fn(&sample));
+        let val = stat_fn(&sample);
+        if val.is_finite() {
+            boots.push(val);
+        }
     }
-    boots.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    if boots.is_empty() || !theta_hat.is_finite() {
+        return (theta_hat, theta_hat);
+    }
+    boots.sort_by(f64::total_cmp);
 
+    let b_len = boots.len();
     let less_count = boots.iter().filter(|&&t| t < theta_hat).count() as f64;
-    let prop_less = (less_count / n_resamples as f64).clamp(1e-5, 1.0 - 1e-5);
+    let equal_count = boots.iter().filter(|&&t| t == theta_hat).count() as f64;
+    let prop_less = ((less_count + 0.5 * equal_count) / b_len as f64).clamp(1e-5, 1.0 - 1e-5);
     let z0 = normal_cdf_inv(prop_less);
 
     let mut jack_thetas = Vec::with_capacity(n);
@@ -487,18 +510,25 @@ where
                 jack_buf.push(val);
             }
         }
-        jack_thetas.push(stat_fn(&jack_buf));
+        let jt = stat_fn(&jack_buf);
+        if jt.is_finite() {
+            jack_thetas.push(jt);
+        }
     }
-    let jack_mean = jack_thetas.iter().sum::<f64>() / n as f64;
-    let mut num = 0.0f64;
-    let mut den = 0.0f64;
-    for &t_i in &jack_thetas {
-        let diff = jack_mean - t_i;
-        num += diff.powi(3);
-        den += diff.powi(2);
-    }
-    let a = if den > 1e-12 {
-        num / (6.0 * den.max(0.0).powf(1.5))
+    let a = if jack_thetas.len() >= 2 {
+        let jack_mean = jack_thetas.iter().sum::<f64>() / jack_thetas.len() as f64;
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for &t_i in &jack_thetas {
+            let diff = jack_mean - t_i;
+            num += diff.powi(3);
+            den += diff.powi(2);
+        }
+        if den > 1e-12 {
+            num / (6.0 * den.max(0.0).powf(1.5))
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
@@ -509,10 +539,8 @@ where
     let calc_pct = |z_val: f64| -> f64 {
         let num_z = z0 + z_val;
         let denom = 1.0 - a * num_z;
-        if denom <= 0.0 {
-            1.0
-        } else if denom.abs() < 1e-5 {
-            if num_z > 0.0 {
+        if denom <= 0.0 || denom.abs() < 1e-5 {
+            if num_z >= 0.0 {
                 1.0
             } else {
                 0.0
@@ -524,14 +552,12 @@ where
 
     let p1 = calc_pct(z_alpha2).clamp(0.0, 1.0);
     let p2 = calc_pct(z_1_alpha2).clamp(0.0, 1.0);
+    let (p_lo, p_hi) = (p1.min(p2), p1.max(p2));
 
-    let idx1 = ((n_resamples as f64 - 1.0) * p1).round() as usize;
-    let idx2 = ((n_resamples as f64 - 1.0) * p2).round() as usize;
+    let idx1 = ((b_len as f64 - 1.0) * p_lo).round() as usize;
+    let idx2 = ((b_len as f64 - 1.0) * p_hi).round() as usize;
 
-    (
-        boots[idx1.min(n_resamples - 1)],
-        boots[idx2.min(n_resamples - 1)],
-    )
+    (boots[idx1.min(b_len - 1)], boots[idx2.min(b_len - 1)])
 }
 
 /// Exact two-sample permutation test (Criterion C4)
@@ -628,9 +654,8 @@ pub fn welch_t_test(group1: &[f64], group2: &[f64]) -> (f64, f64, f64) {
         return (0.0, df, 1.0);
     }
 
-    // Two-tailed p-value with Wallace (1959) t-distribution normal approximation
-    let z_equiv = (df * (1.0 + (t_abs * t_abs) / df).ln()).sqrt() * (1.0 - 0.25 / df);
-    let p = 2.0 * (1.0 - normal_cdf(z_equiv));
+    // Exact two-tailed Student-t p-value via regularized incomplete beta I_{df/(df+t^2)}(df/2, 1/2)
+    let p = sim_core::wetlab_calibration::f_distribution_p_value(t_abs * t_abs, 1.0, df);
 
     (t, df, p.clamp(0.0, 1.0))
 }
@@ -665,7 +690,7 @@ pub fn mann_whitney_u(group1: &[f64], group2: &[f64]) -> (f64, f64) {
     let mut i = 0;
     while i < n_total {
         let mut j = i + 1;
-        while j < n_total && (combined[j].0 - combined[i].0).abs() <= 1e-12 {
+        while j < n_total && combined[j].0 == combined[i].0 {
             j += 1;
         }
         let tie_count = (j - i) as f64;
@@ -698,7 +723,7 @@ pub fn mann_whitney_u(group1: &[f64], group2: &[f64]) -> (f64, f64) {
     };
     let var_u = ((n1 * n2) / 12.0) * (n + 1.0 - tie_correction);
 
-    if var_u <= 1e-12 {
+    if !var_u.is_finite() || var_u <= f64::MIN_POSITIVE {
         return (u, 1.0);
     }
 
@@ -882,6 +907,19 @@ mod tests {
         let (t_eq, _, p_eq) = welch_t_test(&g1, &g1);
         assert_eq!(t_eq, 0.0);
         assert_eq!(p_eq, 1.0);
+
+        // Exact Student-t p-value on small n (df = 2):
+        // n1 = n2 = 2, var1 = var2 = 2 => SE = sqrt(2), df = 2, t = -4.30265273 => exact two-tailed p = 0.05
+        let shift = 4.30265273 * 2.0_f64.sqrt();
+        let ga = vec![0.0, 2.0];
+        let gb = vec![shift, shift + 2.0];
+        let (t_small, df_small, p_small) = welch_t_test(&ga, &gb);
+        assert!((df_small - 2.0).abs() < 1e-12);
+        assert!((t_small + 4.30265273).abs() < 1e-7);
+        assert!(
+            (p_small - 0.05).abs() < 1e-7,
+            "Small-df Welch t-test must match exact Student-t p=0.05 (got {p_small})"
+        );
     }
 
     #[test]
@@ -899,5 +937,60 @@ mod tests {
         let (u_tied, p_tied) = mann_whitney_u(&tied1, &tied2);
         assert!(u_tied >= 0.0 && u_tied <= 9.0);
         assert!(p_tied <= 1.0);
+
+        // Scale invariance down to 1e-18
+        let s1: Vec<f64> = tied1.iter().map(|v| v * 1e-18).collect();
+        let s2: Vec<f64> = tied2.iter().map(|v| v * 1e-18).collect();
+        let (u_scaled, p_scaled) = mann_whitney_u(&s1, &s2);
+        assert!((u_tied - u_scaled).abs() < 1e-12);
+        assert!((p_tied - p_scaled).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_bca_bootstrap_ci_ordered_and_tie_split() {
+        // Heavily skewed negative-acceleration sample where 1 - a*(z0 + z_alpha) can cross <= 0
+        let skewed = vec![100.0, 99.0, 98.0, 97.0, 96.0, 1.0];
+        let (lo, hi) = bca_bootstrap_ci(
+            &skewed,
+            |s| s.iter().sum::<f64>() / s.len() as f64,
+            500,
+            0.05,
+            7,
+        );
+        assert!(
+            lo <= hi,
+            "BCa lower bound must never invert above upper bound: ({lo}, {hi})"
+        );
+
+        // Symmetric discrete sample for median (many exact ties with theta_hat):
+        // Mid-rank tie splitting must keep CI symmetric around median=2.0.
+        let discrete = vec![1.0, 2.0, 2.0, 2.0, 2.0, 3.0];
+        let (d_lo, d_hi) = bca_bootstrap_ci(
+            &discrete,
+            |s| {
+                let mut v = s.to_vec();
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            },
+            500,
+            0.05,
+            11,
+        );
+        assert!(d_lo <= 2.0 && d_hi >= 2.0);
+    }
+
+    #[test]
+    fn test_micro_scale_invariance_cohens_d_and_pearson_r() {
+        let g1 = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+        let g2 = vec![2.0, 3.0, 4.0, 5.0, 6.0];
+        let (d_base, _, _) = cohens_d_with_ci(&g1, &g2);
+        let s1: Vec<f64> = g1.iter().map(|v| v * 1e-18).collect();
+        let s2: Vec<f64> = g2.iter().map(|v| v * 1e-18).collect();
+        let (d_micro, _, _) = cohens_d_with_ci(&s1, &s2);
+        assert!((d_base - d_micro).abs() < 1e-12);
+
+        let r_base = pearson_r(&g1, &g2);
+        let r_micro = pearson_r(&s1, &s2);
+        assert!((r_base - r_micro).abs() < 1e-12);
     }
 }

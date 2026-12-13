@@ -61,7 +61,12 @@ impl LocalSensitivityAnalyzer {
         for param in parameters {
             let lower = param.lower.min(param.upper);
             let upper = param.lower.max(param.upper);
-            let range = (upper - lower).max(1e-12);
+            let raw_range = upper - lower;
+            let range = if raw_range > 0.0 {
+                raw_range
+            } else {
+                param.baseline.abs().max(f64::MIN_POSITIVE)
+            };
             let delta = range * self.config.perturbation.clamp(1e-4, 0.5);
 
             let low_val = (param.baseline - delta).max(lower);
@@ -81,6 +86,7 @@ impl LocalSensitivityAnalyzer {
             let actual_step = (high_val - low_val).abs();
             let fwd_step = (high_val - param.baseline).abs();
             let bwd_step = (param.baseline - low_val).abs();
+            let step_tol = f64::EPSILON * range;
 
             // TAG: surface=simulation owner=research-team rule=SIM-001
             // Compute sensitivity coefficients
@@ -89,31 +95,31 @@ impl LocalSensitivityAnalyzer {
                 let low = *low_outputs.get(output).unwrap_or(&0.0);
                 let high = *high_outputs.get(output).unwrap_or(&0.0);
 
-                // Central difference approximation with boundary fallbacks
+                // Central difference approximation with boundary fallbacks (scale-relative step tolerance)
                 let sensitivity = if self.config.central_differences {
-                    if actual_step > 1e-12 {
+                    if actual_step > step_tol {
                         (high - low) / actual_step
                     } else {
                         0.0
                     }
-                } else if fwd_step > 1e-12 {
+                } else if fwd_step > step_tol {
                     (high - baseline) / fwd_step
-                } else if bwd_step > 1e-12 {
+                } else if bwd_step > step_tol {
                     (baseline - low) / bwd_step
                 } else {
                     0.0
                 };
 
-                // Normalized sensitivity (elasticity with zero-baseline scale preservation)
-                let param_scale = if param.baseline.abs() > 1e-6 {
+                // Normalized sensitivity (scale-invariant elasticity across picomolar..macro units)
+                let param_scale = if param.baseline != 0.0 {
                     param.baseline.abs()
                 } else {
-                    range.max(1.0)
+                    range
                 };
-                let output_scale = if baseline.abs() > 1e-6 {
+                let output_scale = if baseline != 0.0 {
                     baseline.abs()
                 } else {
-                    1.0
+                    (high - low).abs().max(f64::MIN_POSITIVE)
                 };
                 let normalized_sensitivity =
                     (sensitivity.abs() * param_scale / output_scale).min(100.0);
@@ -186,7 +192,12 @@ impl LocalSensitivityAnalyzer {
         for param in parameters {
             let lower = param.lower.min(param.upper);
             let upper = param.lower.max(param.upper);
-            let range = (upper - lower).max(1e-12);
+            let raw_range = upper - lower;
+            let range = if raw_range > 0.0 {
+                raw_range
+            } else {
+                param.baseline.abs().max(f64::MIN_POSITIVE)
+            };
 
             // Generate evaluation points
             let mut points = Vec::new();
@@ -194,7 +205,7 @@ impl LocalSensitivityAnalyzer {
 
             for i in 0..num_points {
                 let fraction = i as f64 / (num_points - 1) as f64;
-                let value = lower + range * fraction;
+                let value = lower + raw_range * fraction;
 
                 let mut test_values = baseline_values.clone();
                 test_values.insert(param.name.clone(), value);
@@ -219,16 +230,19 @@ impl LocalSensitivityAnalyzer {
                     // TAG: surface=simulation owner=research-team rule=SIM-001
                     let baseline = *baseline_values.get(&param.name).unwrap_or(&0.0);
                     let output_baseline = *baseline_outputs.get(output).unwrap_or(&0.0);
+                    let y_min = y_values.iter().copied().fold(f64::INFINITY, f64::min);
+                    let y_max = y_values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let y_span = (y_max - y_min).abs();
 
-                    let param_scale = if baseline.abs() > 1e-6 {
+                    let param_scale = if baseline != 0.0 {
                         baseline.abs()
                     } else {
-                        range.max(1.0)
+                        range
                     };
-                    let output_scale = if output_baseline.abs() > 1e-6 {
+                    let output_scale = if output_baseline != 0.0 {
                         output_baseline.abs()
                     } else {
-                        1.0
+                        y_span.max(f64::MIN_POSITIVE)
                     };
                     let normalized = (slope.abs() * param_scale / output_scale).min(100.0);
 
@@ -287,7 +301,7 @@ impl LocalSensitivityAnalyzer {
             ss_xy += dx * dy;
         }
 
-        if ss_xx < 1e-12 {
+        if ss_xx <= 0.0 || !ss_xx.is_finite() {
             0.0
         } else {
             ss_xy / ss_xx
@@ -489,5 +503,30 @@ mod tests {
         let y_res = &result.output_results["y"];
         assert!(y_res.parameter_indices["zero_base"].value > 0.0);
         assert!(y_res.parameter_indices["at_upper_bound"].value > 0.0);
+    }
+
+    #[test]
+    fn test_picomolar_scale_invariance_no_step_truncation() {
+        let analyzer = LocalSensitivityAnalyzer::default();
+        let params = vec![SensitivityParameter {
+            name: "k_rate".to_string(),
+            param_type: ParameterType::Continuous,
+            baseline: 1e-13,
+            lower: 5e-14,
+            upper: 2e-13,
+            distribution: DistributionType::Uniform,
+        }];
+        let result = analyzer.analyze(&params, &["y".to_string()], |inputs| {
+            let k = inputs.get("k_rate").copied().unwrap_or(1e-13);
+            let mut out = HashMap::new();
+            out.insert("y".to_string(), 3.0 * k);
+            out
+        });
+        let idx = &result.output_results["y"].parameter_indices["k_rate"];
+        assert!(
+            (idx.value - 1.0).abs() < 1e-6,
+            "Picomolar linear parameter y=3k must retain exact unit elasticity 1.0, got {}",
+            idx.value
+        );
     }
 }

@@ -136,6 +136,9 @@ pub struct BaylorEvaluationResult {
     pub c4_pass: bool,
     /// Compound verdict ("PASS" if all 4 met, "FAIL" as frozen if any fails)
     pub compound_verdict: String,
+    /// Empirical paired uptake deltas aggregated across stratified cohort blocks (for BCa CI)
+    #[serde(default)]
+    pub paired_block_deltas: Vec<f64>,
 }
 
 /// Evaluates syntactic sequence prediction perplexity under D>0 vs D=0
@@ -236,6 +239,27 @@ pub fn run_baylor_simulation(kappas: &[f32], seed: u64) -> BaylorEvaluationResul
     let delta_uptake = uptake_exp - uptake_ctrl;
     let c3_pass = delta_uptake >= 0.25;
 
+    // Partition simulated paired agent outcomes (dec_exp[i] - dec_ctrl[i]) into stratified
+    // cohort blocks so downstream BCa bootstrap measures real sampling variance in O(K^2).
+    let paired_block_deltas = if n_agents == 0 {
+        Vec::new()
+    } else {
+        let n_blocks = if n_agents >= 20 && n_agents.is_multiple_of(20) {
+            20
+        } else {
+            n_agents.min(20)
+        };
+        let chunk_size = (n_agents / n_blocks).max(1);
+        dec_exp
+            .iter()
+            .zip(dec_ctrl.iter())
+            .map(|(&e, &c)| f64::from(i8::from(e) - i8::from(c)))
+            .collect::<Vec<f64>>()
+            .chunks(chunk_size)
+            .map(|chunk| chunk.iter().sum::<f64>() / chunk.len() as f64)
+            .collect()
+    };
+
     // Criterion C4: Exact Paired Permutation Significance Test under H0: Y_exp = Y_ctrl
     let n_perms = 1000usize;
     let mut perm_count = 0usize;
@@ -283,6 +307,7 @@ pub fn run_baylor_simulation(kappas: &[f32], seed: u64) -> BaylorEvaluationResul
         permutation_p_value: p_value,
         c4_pass,
         compound_verdict,
+        paired_block_deltas,
     }
 }
 
@@ -317,6 +342,20 @@ mod tests {
         assert!(
             diff <= 0.05,
             "Syntactic sequence perplexity difference ratio must be <= 5% (got {diff:.4})"
+        );
+    }
+
+    #[test]
+    fn test_baylor_paired_block_deltas_mean_equals_waking_delta() {
+        let kappas: Vec<f32> = (0..100).map(|i| 0.1 + 0.8 * (i as f32 / 99.0)).collect();
+        let res = run_baylor_simulation(&kappas, 42);
+        assert_eq!(res.paired_block_deltas.len(), 20);
+        let mean_blocks =
+            res.paired_block_deltas.iter().sum::<f64>() / res.paired_block_deltas.len() as f64;
+        assert!(
+            (mean_blocks - f64::from(res.waking_delta_uptake)).abs() < 1e-6,
+            "stratified paired block mean {mean_blocks} must match waking_delta_uptake {}",
+            res.waking_delta_uptake
         );
     }
 

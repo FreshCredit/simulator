@@ -139,6 +139,8 @@ fn gamma_moments_to_params(mean: f64, std: f64) -> (f64, f64) {
 }
 
 // POT-005: Parameter MLE resolver helper
+const SCALE_SAFE_POS_FLOOR: f64 = 1.0e-150;
+
 fn resolve_param_mle(
     likelihood: LikelihoodFunction,
     idx: usize,
@@ -149,20 +151,20 @@ fn resolve_param_mle(
 ) -> f64 {
     if let Some(p) = post {
         match (likelihood, idx) {
-            (LikelihoodFunction::Binomial, 0) => p.clamp(1e-5, 1.0 - 1e-5),
-            (LikelihoodFunction::Poisson, 0) => p.max(1e-5),
-            (LikelihoodFunction::Exponential, 0) => p.max(1e-5),
-            (LikelihoodFunction::Gaussian, 1) => p.max(1e-5),
+            (LikelihoodFunction::Binomial, 0) => p.clamp(1e-12, 1.0 - 1e-12),
+            (LikelihoodFunction::Poisson, 0) => p.max(SCALE_SAFE_POS_FLOOR),
+            (LikelihoodFunction::Exponential, 0) => p.max(SCALE_SAFE_POS_FLOOR),
+            (LikelihoodFunction::Gaussian, 1) => p.max(SCALE_SAFE_POS_FLOOR),
             _ => p,
         }
     } else {
         match (likelihood, idx) {
             (LikelihoodFunction::Gaussian, 0) => sample_mean,
-            (LikelihoodFunction::Gaussian, 1) => sample_var.sqrt().max(1e-5),
-            (LikelihoodFunction::Binomial, 0) => sample_mean.clamp(1e-5, 1.0 - 1e-5),
-            (LikelihoodFunction::Poisson, 0) => sample_mean.max(1e-5),
+            (LikelihoodFunction::Gaussian, 1) => sample_var.sqrt().max(SCALE_SAFE_POS_FLOOR),
+            (LikelihoodFunction::Binomial, 0) => sample_mean.clamp(1e-12, 1.0 - 1e-12),
+            (LikelihoodFunction::Poisson, 0) => sample_mean.max(SCALE_SAFE_POS_FLOOR),
             (LikelihoodFunction::Exponential, 0) => {
-                if sample_mean > 1e-5 {
+                if sample_mean > SCALE_SAFE_POS_FLOOR {
                     1.0 / sample_mean
                 } else {
                     1.0
@@ -175,6 +177,24 @@ fn resolve_param_mle(
 
 fn gaussian_log_density_val(x: f64, mean: f64, std: f64) -> f64 {
     -0.5 * ((x - mean) / std).powi(2) - (std * (2.0 * std::f64::consts::PI).sqrt()).ln()
+}
+
+fn standard_normal_cdf_f64(z: f64) -> f64 {
+    if !z.is_finite() {
+        return if z.is_sign_negative() { 0.0 } else { 1.0 };
+    }
+    let ax = z.abs() * std::f64::consts::FRAC_1_SQRT_2;
+    let t = 1.0 / (1.0 + 0.327_591_1 * ax);
+    let poly = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    let tail = 0.5 * poly * (-ax * ax).exp();
+    if z >= 0.0 {
+        1.0 - tail
+    } else {
+        tail
+    }
 }
 
 /// Vehtari et al. (2021) multi-chain split-Rhat and pooled Geyer IPS effective sample size.
@@ -237,8 +257,14 @@ fn raw_split_r_hat_and_ess(halves: &[Vec<f64>], n: usize) -> (f64, f64) {
             .iter()
             .map(|&mu| (mu - grand_mean).powi(2))
             .sum::<f64>();
-    if w <= 1e-14 {
-        return (if b > 1e-14 { 999.0 } else { 1.0 }, 1.0);
+    let scale_sq = vars
+        .iter()
+        .copied()
+        .fold(w, f64::max)
+        .max(grand_mean * grand_mean);
+    let w_floor = f64::EPSILON * scale_sq.max(f64::MIN_POSITIVE);
+    if w <= w_floor {
+        return (if b > w_floor { 999.0 } else { 1.0 }, 1.0);
     }
     let var_plus = ((nf - 1.0) / nf) * w + (1.0 / nf) * b;
     let r_hat = (var_plus / w).sqrt();
@@ -298,7 +324,8 @@ fn split_r_hat_and_ess(chains: &[Vec<f64>]) -> (f64, f64) {
     let (_, raw_ess) = raw_split_r_hat_and_ess(&halves, n);
     if halves.iter().any(|h| {
         let mu = h[..n].iter().sum::<f64>() / (n as f64);
-        h[..n].iter().all(|&x| (x - mu).abs() <= 1e-14)
+        let tol = f64::EPSILON * mu.abs().max(f64::MIN_POSITIVE);
+        h[..n].iter().all(|&x| (x - mu).abs() <= tol)
     }) {
         let (raw_r, _) = raw_split_r_hat_and_ess(&halves, n);
         return (raw_r, raw_ess.min(1.0));
@@ -328,7 +355,8 @@ fn geyer_ips_ess(samples: &[f64], mean: f64, variance: f64) -> f64 {
     if n <= 1 {
         return n as f64;
     }
-    if variance <= 1e-12 {
+    let var_floor = f64::EPSILON * (mean * mean).max(f64::MIN_POSITIVE);
+    if !variance.is_finite() || variance <= var_floor {
         return 1.0;
     }
     let denom = ((n - 1) as f64) * variance;
@@ -704,13 +732,26 @@ impl BayesianValidator {
         let log_prior: f64 = model
             .parameters
             .iter()
+            .enumerate()
             .zip(params.iter())
-            .map(|(p, &v)| match model.prior {
+            .map(|((idx, p), &v)| match model.prior {
                 PriorDistribution::Gaussian => {
-                    self.gaussian_log_density(v, p.prior_mean, p.prior_std.max(0.001))
+                    let prior_sd = p.prior_std.max(SCALE_SAFE_POS_FLOOR);
+                    let raw = self.gaussian_log_density(v, p.prior_mean, prior_sd);
+                    if matches!(ParamSupport::for_model(model, idx), ParamSupport::Positive) {
+                        if v <= 0.0 {
+                            return f64::NEG_INFINITY;
+                        }
+                        let norm = standard_normal_cdf_f64(p.prior_mean / prior_sd)
+                            .max(SCALE_SAFE_POS_FLOOR)
+                            .ln();
+                        raw - norm
+                    } else {
+                        raw
+                    }
                 }
                 PriorDistribution::Uniform => {
-                    let half_width = p.prior_std.max(0.001);
+                    let half_width = p.prior_std.max(SCALE_SAFE_POS_FLOOR);
                     if (v - p.prior_mean).abs() <= half_width {
                         -(2.0 * half_width).ln()
                     } else {
@@ -880,11 +921,11 @@ impl BayesianValidator {
 
     fn clamp_param_to_support(model: &BayesianModel, idx: usize, val: f64) -> f64 {
         let clamped_prior = match model.prior {
-            PriorDistribution::Beta => val.clamp(1e-5, 1.0 - 1e-5),
-            PriorDistribution::Gamma => val.max(1e-5),
+            PriorDistribution::Beta => val.clamp(1e-12, 1.0 - 1e-12),
+            PriorDistribution::Gamma => val.max(SCALE_SAFE_POS_FLOOR),
             PriorDistribution::Uniform => {
                 if let Some(p) = model.parameters.get(idx) {
-                    let hw = (p.prior_std.max(0.001)) * (1.0 - 1e-6);
+                    let hw = p.prior_std.max(SCALE_SAFE_POS_FLOOR) * (1.0 - 1e-6);
                     val.clamp(p.prior_mean - hw, p.prior_mean + hw)
                 } else {
                     val
@@ -893,10 +934,10 @@ impl BayesianValidator {
             PriorDistribution::Gaussian => val,
         };
         match (model.likelihood, idx) {
-            (LikelihoodFunction::Binomial, 0) => clamped_prior.clamp(1e-5, 1.0 - 1e-5),
+            (LikelihoodFunction::Binomial, 0) => clamped_prior.clamp(1e-12, 1.0 - 1e-12),
             (LikelihoodFunction::Poisson, 0)
             | (LikelihoodFunction::Exponential, 0)
-            | (LikelihoodFunction::Gaussian, 1) => clamped_prior.max(1e-5),
+            | (LikelihoodFunction::Gaussian, 1) => clamped_prior.max(SCALE_SAFE_POS_FLOOR),
             _ => clamped_prior,
         }
     }
@@ -904,8 +945,8 @@ impl BayesianValidator {
     fn map_initial_theta(&self, model: &BayesianModel, data: &[f64]) -> Option<Vec<f64>> {
         let n = data.len() as f64;
         let sample_mean = data.iter().sum::<f64>() / n;
-        let sample_var =
-            (data.iter().map(|&x| (x - sample_mean).powi(2)).sum::<f64>() / n).max(1e-6);
+        let sample_var = (data.iter().map(|&x| (x - sample_mean).powi(2)).sum::<f64>() / n)
+            .max(SCALE_SAFE_POS_FLOOR);
         let mut theta: Vec<f64> = model
             .parameters
             .iter()
@@ -920,7 +961,9 @@ impl BayesianValidator {
                             data.iter().filter(|&&x| x >= 0.5).count() as f64 / n
                         }
                         (LikelihoodFunction::Poisson, 0) => sample_mean,
-                        (LikelihoodFunction::Exponential, 0) => 1.0 / sample_mean.max(1e-4),
+                        (LikelihoodFunction::Exponential, 0) => {
+                            1.0 / sample_mean.max(SCALE_SAFE_POS_FLOOR)
+                        }
                         _ => p.prior_mean,
                     });
                 Self::clamp_param_to_support(model, idx, init)

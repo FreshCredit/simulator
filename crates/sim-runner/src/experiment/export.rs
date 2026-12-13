@@ -64,20 +64,32 @@ impl ExperimentRunner {
     ) -> Option<(f64, f64, f64, f64, f64)> {
         let values: Vec<f64> = replications
             .iter()
+            .filter(|r| r.success)
             .filter_map(|r| r.metrics.get(name).copied())
+            .filter(|v| v.is_finite())
             .collect();
 
         if values.is_empty() {
             return None;
         }
 
-        let mean = values.iter().sum::<f64>() / values.len() as f64;
-        let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / values.len() as f64;
+        let n = values.len();
+        let mean = values.iter().sum::<f64>() / n as f64;
+        // Bessel-corrected (n - 1) unbiased sample variance for Monte Carlo replication dispersion.
+        let variance = if n >= 2 {
+            values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64
+        } else {
+            0.0
+        };
         let std = variance.sqrt();
 
         let mut sorted = values;
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let median = sorted[sorted.len() / 2];
+        sorted.sort_by(f64::total_cmp);
+        let median = if n.is_multiple_of(2) {
+            0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
+        } else {
+            sorted[n / 2]
+        };
         let min = *sorted.first()?;
         let max = *sorted.last()?;
 
@@ -124,10 +136,15 @@ impl ExperimentRunner {
             .get(&criterion.metric_name)
             .copied()
             .unwrap_or(0.0);
-        let n = summary.successful_replications as f64;
+        let n = summary.successful_replications;
 
-        let ci_width = 1.96 * std / n.sqrt();
-        let ci = (observed - ci_width, observed + ci_width);
+        let ci = if n >= 2 && observed.is_finite() && std.is_finite() {
+            let t_crit = crate::stats::student_t_975_crit(n - 1);
+            let ci_width = t_crit * std / (n as f64).sqrt();
+            (observed - ci_width, observed + ci_width)
+        } else {
+            (observed, observed)
+        };
 
         let passed = match criterion.comparison {
             Comparison::InRange | Comparison::CorrelationIn => {
@@ -166,7 +183,7 @@ impl ExperimentRunner {
             "rep_id,seed,{},duration_ms,success",
             metric_names
                 .iter()
-                .map(|s| s.as_str())
+                .map(|s| escape_csv_cell_sim(s))
                 .collect::<Vec<_>>()
                 .join(",")
         )?;
@@ -356,5 +373,41 @@ impl ExperimentRunner {
         }
 
         Ok(png_paths)
+    }
+}
+
+pub(crate) fn escape_csv_cell_sim(cell: &str) -> String {
+    let raw_first = cell.chars().next();
+    let trimmed_first = cell.trim_start().chars().next();
+    let is_numeric_negative =
+        trimmed_first == Some('-') && cell.trim().parse::<f64>().is_ok_and(f64::is_finite);
+    let is_formula_glyph = |ch: Option<char>| {
+        matches!(
+            ch,
+            Some(
+                '=' | '+'
+                    | '@'
+                    | '\t'
+                    | '\r'
+                    | '\n'
+                    | '\u{FF1D}'
+                    | '\u{FF0B}'
+                    | '\u{FF0D}'
+                    | '\u{FF20}'
+            )
+        )
+    };
+    let formula_trigger = is_formula_glyph(raw_first)
+        || is_formula_glyph(trimmed_first)
+        || (trimmed_first == Some('-') && !is_numeric_negative);
+    let safe = if formula_trigger {
+        format!("'{cell}")
+    } else {
+        cell.to_string()
+    };
+    if formula_trigger || safe.contains([',', ';', '"', '\n', '\r', '\t']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }

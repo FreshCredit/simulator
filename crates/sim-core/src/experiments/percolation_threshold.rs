@@ -471,12 +471,12 @@ impl Experiment for PercolationThresholdExperiment {
         }
 
         // Summary
+        // TAG: surface=simulation owner=research-team rule=SIM-001
         let summary = format!(
             "Percolation Threshold Experiment (MEAN-P0-3)\n\
              =============================================\n\
              Network size: {} nodes, {} edges\n\
              Measured τ_critical: {:.4}\n\
-             // TAG: surface=simulation owner=research-team rule=SIM-001
              Target τ_critical: 0.32\n\
              \n\
              Critical Exponents:\n\

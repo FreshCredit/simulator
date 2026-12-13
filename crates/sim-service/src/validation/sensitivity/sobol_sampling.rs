@@ -18,7 +18,9 @@ fn sample_distribution<R: Rng>(
     } else {
         safe_lower + 1.0
     };
-    if (safe_upper - safe_lower).abs() < 1e-12 {
+    let span = (safe_upper - safe_lower).abs();
+    let bound_scale = safe_upper.abs().max(safe_lower.abs());
+    if span <= bound_scale * f64::EPSILON * 8.0 || span <= f64::MIN_POSITIVE {
         return safe_lower;
     }
 
@@ -26,7 +28,7 @@ fn sample_distribution<R: Rng>(
         DistributionType::Uniform => rng.gen_range(safe_lower..=safe_upper),
         DistributionType::Normal => {
             let mean = (safe_lower + safe_upper) / 2.0;
-            let std = ((safe_upper - safe_lower) / 6.0).max(0.001);
+            let std = (span / 6.0).max(f64::MIN_POSITIVE);
             let normal = rand_distr::Normal::new(mean, std);
             let v: f64 = match normal {
                 Ok(dist) => rng.sample(dist),
@@ -35,10 +37,17 @@ fn sample_distribution<R: Rng>(
             v.clamp(safe_lower, safe_upper)
         }
         DistributionType::LogNormal => {
-            let pos_lower = safe_lower.max(1e-6);
-            let pos_upper = safe_upper.max(pos_lower + 1e-6);
+            let pos_lower = if safe_lower > 0.0 {
+                safe_lower
+            } else {
+                (safe_upper * 1e-6).max(f64::MIN_POSITIVE)
+            };
+            let pos_upper = safe_upper.max(pos_lower);
+            if (pos_upper - pos_lower).abs() <= pos_upper.abs() * f64::EPSILON * 8.0 {
+                return pos_lower;
+            }
             let log_mean = (pos_lower.ln() + pos_upper.ln()) / 2.0;
-            let log_std = ((pos_upper.ln() - pos_lower.ln()) / 6.0).max(0.001);
+            let log_std = ((pos_upper.ln() - pos_lower.ln()) / 6.0).max(f64::MIN_POSITIVE);
             match rand_distr::LogNormal::new(log_mean, log_std) {
                 Ok(dist) => rng.sample(dist).clamp(pos_lower, pos_upper),
                 Err(_) => (pos_lower + pos_upper) / 2.0,
@@ -58,7 +67,7 @@ fn sample_distribution<R: Rng>(
         DistributionType::Beta => match rand_distr::Beta::new(2.0, 2.0) {
             Ok(dist) => {
                 let v: f64 = rng.sample(dist);
-                safe_lower + (safe_upper - safe_lower) * v
+                safe_lower + span * v
             }
             Err(_) => (safe_lower + safe_upper) / 2.0,
         },
@@ -139,7 +148,13 @@ pub fn compute_s1(b: &[f64], a: &[f64], c: &[f64], n: usize) -> f64 {
         .sum::<f64>()
         / denom;
     let var_y = (var_a + var_b) / 2.0;
-    if var_y <= 1e-12 || !var_y.is_finite() {
+    let max_abs_y = valid_triples
+        .iter()
+        .flat_map(|&(a, b, _)| [a.abs(), b.abs()])
+        .fold(0.0_f64, f64::max);
+    let u_noise = max_abs_y * f64::EPSILON * 16.0;
+    let var_floor = (u_noise * u_noise).max(f64::MIN_POSITIVE);
+    if var_y <= var_floor || !var_y.is_finite() {
         return 0.0;
     }
 
@@ -196,7 +211,13 @@ pub fn compute_st(a: &[f64], b: &[f64], c: &[f64], n: usize) -> f64 {
         .sum::<f64>()
         / denom;
     let var_y = (var_a + var_b) / 2.0;
-    if var_y <= 1e-12 || !var_y.is_finite() {
+    let max_abs_y = valid_triples
+        .iter()
+        .flat_map(|&(a, b, _)| [a.abs(), b.abs()])
+        .fold(0.0_f64, f64::max);
+    let u_noise = max_abs_y * f64::EPSILON * 16.0;
+    let var_floor = (u_noise * u_noise).max(f64::MIN_POSITIVE);
+    if var_y <= var_floor || !var_y.is_finite() {
         return 0.0;
     }
 

@@ -461,14 +461,15 @@ impl ResultStore {
 
         let mut csv = String::new();
         csv.push_str("result_id,experiment_id,run_id,version,status,created_at,duration_secs\n");
+        let status_raw = serde_json::to_string(&result.status).unwrap_or_default();
         csv.push_str(&format!(
             "{},{},{},{},{},{},{}\n",
-            result.id,
-            result.experiment_id,
-            result.run_id,
+            crate::api::export::csv_escape(&result.id),
+            crate::api::export::csv_escape(&result.experiment_id),
+            crate::api::export::csv_escape(&result.run_id),
             result.version,
-            serde_json::to_string(&result.status).unwrap_or_default(),
-            result.created_at,
+            crate::api::export::csv_escape(&status_raw),
+            crate::api::export::csv_escape(&result.created_at),
             result.duration_secs
         ));
 
@@ -482,7 +483,11 @@ impl ResultStore {
                     serde_json::Value::String(s) => s.clone(),
                     _ => value.to_string(),
                 };
-                csv.push_str(&format!("{key},{value_str}\n"));
+                csv.push_str(&format!(
+                    "{},{}\n",
+                    crate::api::export::csv_escape(key),
+                    crate::api::export::csv_escape(&value_str)
+                ));
             }
         }
 

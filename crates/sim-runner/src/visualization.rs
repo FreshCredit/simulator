@@ -185,23 +185,21 @@ impl ScatterData {
             return None;
         }
 
-        let sum_x: f64 = clean.iter().map(|p| p.0).sum();
-        let sum_y: f64 = clean.iter().map(|p| p.1).sum();
-        let sum_xy: f64 = clean.iter().map(|p| p.0 * p.1).sum();
-        let sum_x2: f64 = clean.iter().map(|p| p.0 * p.0).sum();
-
-        let sum_x_squared = sum_x * sum_x;
-        let denominator = n * sum_x2 - sum_x_squared;
-        if denominator.abs() < 1e-10 {
+        let mean_x = clean.iter().map(|p| p.0).sum::<f64>() / n;
+        let mean_y = clean.iter().map(|p| p.1).sum::<f64>() / n;
+        let dx_sq: f64 = clean.iter().map(|p| (p.0 - mean_x).powi(2)).sum();
+        let dx_dy: f64 = clean.iter().map(|p| (p.0 - mean_x) * (p.1 - mean_y)).sum();
+        let max_x_sq = clean.iter().map(|p| p.0 * p.0).fold(0.0_f64, f64::max);
+        let tol_x = (n * f64::EPSILON * max_x_sq).max(f64::MIN_POSITIVE);
+        if !dx_sq.is_finite() || dx_sq <= tol_x {
             return None;
         }
 
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
-        let slope = (n * sum_xy - sum_x * sum_y) / denominator;
-        let intercept = (sum_y - slope * sum_x) / n;
+        let slope = dx_dy / dx_sq;
+        let intercept = mean_y - slope * mean_x;
 
         // Calculate R-squared
-        let mean_y = sum_y / n;
         let ss_tot: f64 = clean.iter().map(|p| (p.1 - mean_y).powi(2)).sum();
         let ss_res: f64 = clean
             .iter()
@@ -210,11 +208,21 @@ impl ScatterData {
                 (p.1 - y_pred).powi(2)
             })
             .sum();
+        let max_y_sq = clean
+            .iter()
+            .map(|p| {
+                let y_pred = slope * p.0 + intercept;
+                (p.1 * p.1).max(y_pred * y_pred)
+            })
+            .fold(0.0_f64, f64::max);
+        let tol_y = (n * f64::EPSILON * max_y_sq).max(f64::MIN_POSITIVE);
 
-        let r_squared = if ss_tot.abs() < 1e-10 {
-            0.0
+        let r_squared = if ss_tot > tol_y && ss_tot.is_finite() && ss_res.is_finite() {
+            (1.0 - (ss_res / ss_tot)).min(1.0)
+        } else if ss_res <= tol_y && ss_res.is_finite() {
+            1.0
         } else {
-            (1.0 - (ss_res / ss_tot)).clamp(0.0, 1.0)
+            0.0
         };
 
         Some((slope, intercept, r_squared))

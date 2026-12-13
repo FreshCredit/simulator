@@ -168,12 +168,10 @@ impl SampleGenerator {
         }
     }
 
-    /// Generate Latin Hypercube permutation matrix
-    /// Returns a matrix where each row is a parameter and each column is a sample
-    /// with shuffled interval indices
-    #[allow(dead_code)]
-    const fn generate_lhs_permutation(_n_samples: usize) -> Vec<Vec<usize>> {
-        Vec::new()
+    /// Returns `true` if `min..max` has distinct representable `f32` values for sampling.
+    fn is_degenerate_bound(min: f32, max: f32) -> bool {
+        let span = max - min;
+        !span.is_finite() || span <= f32::EPSILON * max.abs().max(min.abs()).max(f32::MIN_POSITIVE)
     }
 
     /// Generate a single sample from the given parameter bounds
@@ -196,7 +194,7 @@ impl SampleGenerator {
             } else {
                 (*max_val, *min_val)
             };
-            if (max - min).abs() < 1e-6 {
+            if Self::is_degenerate_bound(min, max) {
                 sample.insert(name.clone(), min);
                 continue;
             }
@@ -209,13 +207,20 @@ impl SampleGenerator {
                     normal_sample.clamp(min, max)
                 }
                 DistributionType::LogUniform => {
-                    // Sample uniformly in log space
-                    let safe_min = min.max(1e-6);
-                    let safe_max = max.max(safe_min + 1e-6);
-                    let log_min = safe_min.ln();
-                    let log_max = safe_max.ln();
-                    let log_sample: f32 = self.rng.gen_range(log_min..log_max);
-                    log_sample.exp()
+                    // Sample uniformly in log space using scale-preserving positive bounds
+                    let safe_min = min.max(f32::MIN_POSITIVE);
+                    let safe_max = max.max(safe_min);
+                    if safe_max > safe_min {
+                        let log_min = safe_min.ln();
+                        let log_max = safe_max.ln();
+                        if log_max > log_min {
+                            self.rng.gen_range(log_min..log_max).exp().clamp(min, max)
+                        } else {
+                            safe_min
+                        }
+                    } else {
+                        safe_min
+                    }
                 }
                 DistributionType::LatinHypercube => unreachable!(),
             };
@@ -275,16 +280,20 @@ impl SampleGenerator {
                 } else {
                     (*max_val, *min_val)
                 };
-                if (max - min).abs() < 1e-6 {
+                if Self::is_degenerate_bound(min, max) {
                     sample.insert(name.clone(), min);
                     continue;
                 }
                 let interval_idx = intervals[param_idx][sample_idx % n];
                 let interval_width = (max - min) / n as f32;
                 let interval_start = min + interval_idx as f32 * interval_width;
-                let interval_end = (interval_start + interval_width).max(interval_start + 1e-6);
+                let interval_end = (interval_start + interval_width).min(max);
 
-                let value: f32 = self.rng.gen_range(interval_start..interval_end);
+                let value: f32 = if interval_end > interval_start {
+                    self.rng.gen_range(interval_start..interval_end)
+                } else {
+                    interval_start
+                };
                 sample.insert(name.clone(), value.clamp(min, max));
             }
         }
@@ -319,7 +328,7 @@ pub fn sample_parameters(
         } else {
             (*max_val, *min_val)
         };
-        if (max - min).abs() < 1e-6 {
+        if SampleGenerator::is_degenerate_bound(min, max) {
             sample.insert(name.clone(), min);
             continue;
         }
@@ -334,12 +343,19 @@ pub fn sample_parameters(
                 normal_sample.clamp(min, max)
             }
             DistributionType::LogUniform => {
-                let safe_min = min.max(1e-6);
-                let safe_max = max.max(safe_min + 1e-6);
-                let log_min = safe_min.ln();
-                let log_max = safe_max.ln();
-                let log_sample: f32 = rng.gen_range(log_min..log_max);
-                log_sample.exp()
+                let safe_min = min.max(f32::MIN_POSITIVE);
+                let safe_max = max.max(safe_min);
+                if safe_max > safe_min {
+                    let log_min = safe_min.ln();
+                    let log_max = safe_max.ln();
+                    if log_max > log_min {
+                        rng.gen_range(log_min..log_max).exp().clamp(min, max)
+                    } else {
+                        safe_min
+                    }
+                } else {
+                    safe_min
+                }
             }
             DistributionType::LatinHypercube => rng.gen_range(min..max),
         };
@@ -501,7 +517,7 @@ pub(crate) fn sample_lhs_parameters(
         } else {
             (*max_val, *min_val)
         };
-        if (max - min).abs() < 1e-6 {
+        if SampleGenerator::is_degenerate_bound(min, max) {
             sample.insert(name.clone(), min);
             continue;
         }
@@ -523,10 +539,14 @@ pub(crate) fn sample_lhs_parameters(
         let interval_idx = permutation[sample_idx % n];
         let interval_width = (max - min) / n as f32;
         let interval_start = min + interval_idx as f32 * interval_width;
-        let interval_end = (interval_start + interval_width).max(interval_start + 1e-6);
+        let interval_end = (interval_start + interval_width).min(max);
 
         // Sample uniformly within the uniquely assigned interval
-        let value: f32 = rng.gen_range(interval_start..interval_end);
+        let value: f32 = if interval_end > interval_start {
+            rng.gen_range(interval_start..interval_end)
+        } else {
+            interval_start
+        };
         sample.insert(name.clone(), value.clamp(min, max));
     }
 
@@ -682,8 +702,7 @@ impl MonteCarloResult {
             sensitivities.sort_by(|a, b| {
                 b.gini_correlation
                     .abs()
-                    .partial_cmp(&a.gini_correlation.abs())
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .total_cmp(&a.gini_correlation.abs())
             });
 
             for sens in sensitivities {
@@ -704,12 +723,7 @@ impl MonteCarloResult {
     pub fn samples_sorted_by_gini(&self) -> Vec<&MonteCarloSample> {
         let mut sorted: Vec<_> = Vec::with_capacity(self.n_samples);
         sorted.extend(self.samples.iter());
-        sorted.sort_by(|a, b| {
-            a.result
-                .gini_mean
-                .partial_cmp(&b.result.gini_mean)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        sorted.sort_by(|a, b| a.result.gini_mean.total_cmp(&b.result.gini_mean));
         sorted
     }
 
@@ -717,23 +731,17 @@ impl MonteCarloResult {
     #[must_use]
     // TAG: surface=simulation owner=research-team rule=SIM-001
     pub fn max_gini_sample(&self) -> Option<&MonteCarloSample> {
-        self.samples.iter().max_by(|a, b| {
-            a.result
-                .gini_mean
-                .partial_cmp(&b.result.gini_mean)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+        self.samples
+            .iter()
+            .max_by(|a, b| a.result.gini_mean.total_cmp(&b.result.gini_mean))
     }
 
     /// Get the sample with minimum Gini coefficient
     #[must_use]
     pub fn min_gini_sample(&self) -> Option<&MonteCarloSample> {
-        self.samples.iter().min_by(|a, b| {
-            a.result
-                .gini_mean
-                .partial_cmp(&b.result.gini_mean)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+        self.samples
+            .iter()
+            .min_by(|a, b| a.result.gini_mean.total_cmp(&b.result.gini_mean))
     }
 
     /// Get confidence intervals for metrics
@@ -774,4 +782,43 @@ pub struct MetricConfidenceIntervals {
     pub branching_ratio: (f64, f64),
     /// 95% confidence interval for final agent count
     pub final_agents: (f64, f64),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_micro_scale_uniform_loguniform_and_lhs_preserve_variance_within_bounds() {
+        let bounds = vec![("micro_alpha".to_string(), 1e-9_f32, 5e-9_f32)];
+        let mut gen_uni = SampleGenerator::new(7, DistributionType::Uniform, 8);
+        let uni_vals: Vec<f32> = (0..8)
+            .map(|_| gen_uni.sample(&bounds)["micro_alpha"])
+            .collect();
+        assert!(uni_vals.iter().all(|&v| (1e-9..=5e-9).contains(&v)));
+        assert!(
+            uni_vals.iter().any(|&v| v > 1.1e-9),
+            "uniform micro-range must not freeze at min: {uni_vals:?}"
+        );
+
+        let mut gen_log = SampleGenerator::new(7, DistributionType::LogUniform, 8);
+        let log_vals: Vec<f32> = (0..8)
+            .map(|_| gen_log.sample(&bounds)["micro_alpha"])
+            .collect();
+        assert!(log_vals.iter().all(|&v| (1e-9..=5e-9).contains(&v)));
+        assert!(
+            log_vals.iter().any(|&v| v > 1.1e-9),
+            "log-uniform micro-range must not freeze/clamp at 1e-6: {log_vals:?}"
+        );
+
+        let mut rng = StdRng::seed_from_u64(99);
+        let lhs_vals: Vec<f32> = (0..8)
+            .map(|idx| sample_lhs_parameters(&bounds, 8, idx, 123, &mut rng)["micro_alpha"])
+            .collect();
+        assert!(lhs_vals.iter().all(|&v| (1e-9..=5e-9).contains(&v)));
+        assert!(
+            lhs_vals.iter().any(|&v| v > 1.1e-9),
+            "LHS micro-range must remain stratified: {lhs_vals:?}"
+        );
+    }
 }

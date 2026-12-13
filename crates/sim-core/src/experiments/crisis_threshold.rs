@@ -227,6 +227,7 @@ impl Experiment for CrisisThresholdExperiment {
         }
 
         // Summary
+        // TAG: surface=simulation owner=research-team rule=SIM-001
         let summary = format!(
             "Crisis Threshold Experiment (ECON-P0-2)\n\
              ========================================\n\
@@ -238,7 +239,6 @@ impl Experiment for CrisisThresholdExperiment {
              Precision: {:.2}%\n\
              Recall: {:.2}%\n\
              \n\
-             // TAG: surface=simulation owner=research-team rule=SIM-001
              Success Criterion: Accuracy ≥ 85%\n\
              Result: {}\n",
             Self::CRISIS_THRESHOLD,

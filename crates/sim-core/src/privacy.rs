@@ -40,55 +40,179 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static CLONE_NONCE: AtomicU64 = AtomicU64::new(1);
 
+/// Cody (1969, Math. Comp. 23:631-637) double-precision scaled complementary error function
+/// `erfcx(x) = exp(x^2) * erfc(x)` for `x >= 0` (< 1e-15 relative error, overflow-free).
+#[allow(clippy::excessive_precision)]
+fn erfcx_nonneg_f64(x: f64) -> f64 {
+    if !x.is_finite() {
+        return if x.is_sign_negative() {
+            f64::INFINITY
+        } else {
+            0.0
+        };
+    }
+    if x < 0.0 {
+        return 2.0 * (x * x).exp() - erfcx_nonneg_f64(-x);
+    }
+    if x <= 0.46875 {
+        const A: [f64; 5] = [
+            3.161_123_743_870_565_6e0,
+            1.138_641_541_510_501_6e2,
+            3.774_852_376_853_020_2e2,
+            3.209_377_589_138_469_4e3,
+            1.857_777_061_846_031_5e-1,
+        ];
+        const B: [f64; 4] = [
+            2.360_129_095_234_412_1e1,
+            2.440_246_379_344_441_7e2,
+            1.282_616_526_077_372_3e3,
+            2.844_236_833_439_170_6e3,
+        ];
+        let xsq = x * x;
+        let num = ((((A[4] * xsq + A[0]) * xsq + A[1]) * xsq + A[2]) * xsq + A[3]) * x;
+        let den = (((xsq + B[0]) * xsq + B[1]) * xsq + B[2]) * xsq + B[3];
+        return xsq.exp() * (1.0 - num / den);
+    }
+    if x <= 4.0 {
+        const C: [f64; 9] = [
+            5.641_884_969_886_700_9e-1,
+            8.883_149_794_388_375_9e0,
+            6.611_919_063_714_162_9e1,
+            2.986_351_381_974_001_3e2,
+            8.819_522_212_417_690_9e2,
+            1.712_047_612_634_070_6e3,
+            2.051_078_377_826_071_5e3,
+            1.230_339_354_797_997_2e3,
+            2.153_115_354_744_038_5e-8,
+        ];
+        const D: [f64; 8] = [
+            1.574_492_611_070_983_5e1,
+            1.176_939_508_913_125_0e2,
+            5.371_811_018_620_098_6e2,
+            1.621_389_574_566_690_2e3,
+            3.290_799_235_733_459_6e3,
+            4.362_619_090_143_247_2e3,
+            3.439_367_674_143_721_6e3,
+            1.230_339_354_803_749_4e3,
+        ];
+        let num = (((((((C[8] * x + C[0]) * x + C[1]) * x + C[2]) * x + C[3]) * x + C[4]) * x
+            + C[5])
+            * x
+            + C[6])
+            * x
+            + C[7];
+        let den = (((((((x + D[0]) * x + D[1]) * x + D[2]) * x + D[3]) * x + D[4]) * x + D[5]) * x
+            + D[6])
+            * x
+            + D[7];
+        return num / den;
+    }
+    const P: [f64; 6] = [
+        3.053_266_349_612_323_4e-1,
+        3.603_448_999_498_044_4e-1,
+        1.257_817_261_112_292_5e-1,
+        1.608_378_514_874_227_7e-2,
+        6.587_491_615_298_378_0e-4,
+        1.631_538_713_730_209_8e-2,
+    ];
+    const Q: [f64; 5] = [
+        2.568_520_192_289_822_2e0,
+        1.872_952_849_923_460_5e0,
+        5.279_051_029_514_284_1e-1,
+        6.051_834_131_244_131_9e-2,
+        2.335_204_976_268_691_9e-3,
+    ];
+    let inv_xsq = 1.0 / (x * x);
+    let num = ((((P[5] * inv_xsq + P[0]) * inv_xsq + P[1]) * inv_xsq + P[2]) * inv_xsq + P[3])
+        * inv_xsq
+        + P[4];
+    let den =
+        ((((inv_xsq + Q[0]) * inv_xsq + Q[1]) * inv_xsq + Q[2]) * inv_xsq + Q[3]) * inv_xsq + Q[4];
+    let r = inv_xsq * num / den;
+    (0.5 * std::f64::consts::FRAC_2_SQRT_PI - r) / x
+}
+
+#[cfg(test)]
 fn erfc_f64(x: f64) -> f64 {
-    // Abramowitz & Stegun 7.1.26 rational approximation (max error < 1.5e-7)
-    let z = x.abs();
-    let t = 1.0 / (1.0 + 0.327_591_1 * z);
-    let poly = t
-        * (0.254_829_592
-            + t * (-0.284_496_736
-                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    let r = poly * (-z * z).exp();
+    if !x.is_finite() {
+        return if x.is_sign_negative() { 2.0 } else { 0.0 };
+    }
+    let ax = x.abs();
+    let tail = ((-ax * ax).exp() * erfcx_nonneg_f64(ax)).clamp(0.0, 1.0);
     if x >= 0.0 {
-        r
+        tail
     } else {
-        2.0 - r
+        2.0 - tail
     }
 }
 
+#[cfg(test)]
 fn norm_cdf_f64(x: f64) -> f64 {
-    0.5 * erfc_f64(-x / std::f64::consts::SQRT_2)
+    0.5 * erfc_f64(-x * std::f64::consts::FRAC_1_SQRT_2)
 }
 
-/// Balle & Wang (2018) Analytic Gaussian Mechanism: solves
-/// `Phi(Delta/(2*sigma) - eps*sigma/Delta) - exp(eps)*Phi(-Delta/(2*sigma) - eps*sigma/Delta) <= delta`
-/// accurately for ALL `epsilon > 0` (unlike the classical `epsilon < 1` bound).
+/// Balle & Wang (ICML 2018, Algorithm 1) Analytic Gaussian Mechanism calibrated via
+/// scaled `erfcx` (`exp(eps) * Phi(-sqrt(eps*(s+2))) == 0.5 * exp(-0.5*eps*s) * erfcx(...)`)
+/// so `epsilon` up to `1000+` never overflows `exp(epsilon)` and small `delta` never suffers
+/// polynomial tail error.
 fn analytic_gaussian_sigma(sensitivity: f64, epsilon: f64, delta: f64) -> f64 {
-    if sensitivity <= 0.0 {
+    if !sensitivity.is_finite() || sensitivity <= 0.0 || !epsilon.is_finite() || epsilon <= 0.0 {
         return 0.0;
     }
-    let delta_target = delta.clamp(1e-12, 0.49);
-    let b0 = norm_cdf_f64(0.0) - epsilon.exp() * norm_cdf_f64(0.0);
-    let _ = b0;
-    let phi_diff = |s: f64| -> f64 {
-        let a = sensitivity / (2.0 * s);
-        let b = (epsilon * s) / sensitivity;
-        norm_cdf_f64(a - b) - epsilon.exp() * norm_cdf_f64(-a - b)
+    let delta_target = delta.clamp(1e-15, 0.49);
+    let case_a = |eps: f64, s: f64| -> f64 {
+        let z1 = (0.5 * eps * s).sqrt();
+        let z2 = (0.5 * eps * (s + 2.0)).sqrt();
+        let phi_pos = 1.0 - 0.5 * (-0.5 * eps * s).exp() * erfcx_nonneg_f64(z1);
+        let shifted = 0.5 * (-0.5 * eps * s).exp() * erfcx_nonneg_f64(z2);
+        phi_pos - shifted
     };
-    let mut lo = 1e-6_f64;
-    let mut hi = (sensitivity * (2.0 * (1.25 / delta_target).ln()).sqrt() / epsilon).max(1.0);
-    while phi_diff(hi) > delta_target && hi < 1e12 {
-        hi *= 2.0;
-    }
-    for _ in 0..80 {
-        let mid = 0.5 * (lo + hi);
-        if phi_diff(mid) <= delta_target {
-            hi = mid;
-        } else {
-            lo = mid;
+    let case_b = |eps: f64, s: f64| -> f64 {
+        let z1 = (0.5 * eps * s).sqrt();
+        let z2 = (0.5 * eps * (s + 2.0)).sqrt();
+        0.5 * (-0.5 * eps * s).exp() * (erfcx_nonneg_f64(z1) - erfcx_nonneg_f64(z2))
+    };
+
+    let delta_thr = case_a(epsilon, 0.0);
+    let alpha = if (delta_target - delta_thr).abs() <= 1e-15 {
+        1.0
+    } else if delta_target > delta_thr {
+        let mut s_inf = 0.0_f64;
+        let mut s_sup = 1.0_f64;
+        while case_a(epsilon, s_sup) < delta_target && s_sup < 1e12 {
+            s_inf = s_sup;
+            s_sup *= 2.0;
         }
-    }
-    hi
+        for _ in 0..90 {
+            let s_mid = 0.5 * (s_inf + s_sup);
+            if case_a(epsilon, s_mid) > delta_target {
+                s_sup = s_mid;
+            } else {
+                s_inf = s_mid;
+            }
+        }
+        let s_final = 0.5 * (s_inf + s_sup);
+        (1.0 + 0.5 * s_final).sqrt() - (0.5 * s_final).sqrt()
+    } else {
+        let mut s_inf = 0.0_f64;
+        let mut s_sup = 1.0_f64;
+        while case_b(epsilon, s_sup) > delta_target && s_sup < 1e12 {
+            s_inf = s_sup;
+            s_sup *= 2.0;
+        }
+        for _ in 0..90 {
+            let s_mid = 0.5 * (s_inf + s_sup);
+            if case_b(epsilon, s_mid) < delta_target {
+                s_sup = s_mid;
+            } else {
+                s_inf = s_mid;
+            }
+        }
+        let s_final = 0.5 * (s_inf + s_sup);
+        (1.0 + 0.5 * s_final).sqrt() + (0.5 * s_final).sqrt()
+    };
+
+    alpha * sensitivity / (2.0 * epsilon).sqrt()
 }
 
 /// Differential privacy system for population statistics
@@ -248,10 +372,16 @@ impl DifferentialPrivacy {
             None
         };
 
+        let eff_eps = if epsilon.is_finite() && epsilon > 0.0 {
+            epsilon
+        } else {
+            0.001
+        };
+
         Self {
-            epsilon: epsilon.max(0.001), // Minimum epsilon to avoid division by zero
+            epsilon: eff_eps,
             budget_consumed: 0.0,
-            max_budget: epsilon.max(0.001) * 10.0, // Can answer ~10 queries at full epsilon
+            max_budget: eff_eps * 10.0, // Can answer ~10 queries at full epsilon
             mechanism,
             delta,
             rng: StdRng::seed_from_u64(seed),
@@ -287,10 +417,15 @@ impl DifferentialPrivacy {
     /// * `seed` - Random seed for noise generation
     #[must_use]
     pub fn with_delta_and_seed(epsilon: f32, delta: f32, seed: u64) -> Self {
+        let eff_eps = if epsilon.is_finite() && epsilon > 0.0 {
+            epsilon
+        } else {
+            0.001
+        };
         Self {
-            epsilon: epsilon.max(0.001),
+            epsilon: eff_eps,
             budget_consumed: 0.0,
-            max_budget: epsilon.max(0.001) * 10.0,
+            max_budget: eff_eps * 10.0,
             mechanism: NoiseMechanism::Gaussian,
             // TAG: surface=simulation owner=platform-team rule=GENERAL-001
             delta: Some(delta.clamp(1e-10, 0.1)),
@@ -309,7 +444,11 @@ impl DifferentialPrivacy {
     /// # Returns
     /// Value with Laplace noise added
     pub fn add_laplace_noise(&mut self, value: f32, sensitivity: f32) -> f32 {
-        let eps = self.epsilon.clamp(0.001, 1000.0);
+        let eps = if self.epsilon.is_finite() && self.epsilon > 0.0 {
+            self.epsilon.min(1000.0)
+        } else {
+            0.001
+        };
         let sens = if sensitivity.is_finite() {
             sensitivity.max(0.0)
         } else {
@@ -333,7 +472,11 @@ impl DifferentialPrivacy {
     /// Value with Gaussian noise added
     pub fn add_gaussian_noise(&mut self, value: f32, sensitivity: f32) -> f32 {
         let delta = f64::from(self.delta.unwrap_or(1e-6).clamp(1e-12, 0.1));
-        let eps = f64::from(self.epsilon.clamp(0.001, 1000.0));
+        let eps = if self.epsilon.is_finite() && self.epsilon > 0.0 {
+            f64::from(self.epsilon).clamp(f64::MIN_POSITIVE, 1000.0)
+        } else {
+            0.001
+        };
         let sens = if sensitivity.is_finite() {
             f64::from(sensitivity.max(0.0))
         } else {
@@ -357,6 +500,16 @@ impl DifferentialPrivacy {
         }
     }
 
+    fn can_consume_budget(&self) -> bool {
+        let tol = 1e-6 * f64::from(self.max_budget).max(1.0);
+        f64::from(self.budget_consumed) + f64::from(self.epsilon)
+            <= f64::from(self.max_budget) + tol
+    }
+
+    fn consume_budget(&mut self) {
+        self.budget_consumed = (self.budget_consumed + self.epsilon).min(self.max_budget);
+    }
+
     /// Release private count
     ///
     /// Sensitivity = 1 (adding/removing one person changes count by 1)
@@ -370,14 +523,14 @@ impl DifferentialPrivacy {
     ///
     /// Returns an error if the operation fails.
     pub fn private_count(&mut self, true_count: u32) -> Result<f32, PrivacyError> {
-        if self.budget_consumed + self.epsilon > self.max_budget {
+        if !self.can_consume_budget() {
             return Err(PrivacyError::BudgetExhausted);
         }
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
 
         let sensitivity = 1.0; // Adding/removing one person changes count by 1
         let result = self.add_noise(true_count as f32, sensitivity);
-        self.budget_consumed += self.epsilon;
+        self.consume_budget();
         Ok(result)
     }
 
@@ -396,10 +549,7 @@ impl DifferentialPrivacy {
     ///
     /// Returns an error if the operation fails.
     pub fn private_mean(&mut self, true_mean: f32, count: u32) -> Result<f32, PrivacyError> {
-        if !true_mean.is_finite() {
-            return Ok(0.0);
-        }
-        if self.budget_consumed + self.epsilon > self.max_budget {
+        if !self.can_consume_budget() {
             return Err(PrivacyError::BudgetExhausted);
         }
 
@@ -407,10 +557,15 @@ impl DifferentialPrivacy {
             return Err(PrivacyError::EmptyPopulation);
         }
 
+        let safe_mean = if true_mean.is_finite() {
+            true_mean.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         // Sensitivity = (max - min) / count, assuming data in [0, 1]
         let sensitivity = 1.0 / count as f32;
-        let result = self.add_noise(true_mean.clamp(0.0, 1.0), sensitivity);
-        self.budget_consumed += self.epsilon;
+        let result = self.add_noise(safe_mean, sensitivity);
+        self.consume_budget();
         Ok(result)
     }
 
@@ -433,20 +588,18 @@ impl DifferentialPrivacy {
         true_sum: f32,
         max_contribution: f32,
     ) -> Result<f32, PrivacyError> {
-        if !true_sum.is_finite() {
-            return Ok(0.0);
-        }
-        if self.budget_consumed + self.epsilon > self.max_budget {
+        if !self.can_consume_budget() {
             return Err(PrivacyError::BudgetExhausted);
         }
 
+        let safe_sum = if true_sum.is_finite() { true_sum } else { 0.0 };
         let sensitivity = if max_contribution.is_finite() {
             max_contribution.max(0.0)
         } else {
             1.0
         };
-        let result = self.add_noise(true_sum, sensitivity);
-        self.budget_consumed += self.epsilon;
+        let result = self.add_noise(safe_sum, sensitivity);
+        self.consume_budget();
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
         Ok(result)
     }
@@ -468,7 +621,7 @@ impl DifferentialPrivacy {
             return Ok(Vec::new());
         }
 
-        if self.budget_consumed + self.epsilon > self.max_budget {
+        if !self.can_consume_budget() {
             return Err(PrivacyError::BudgetExhausted);
         }
 
@@ -476,11 +629,16 @@ impl DifferentialPrivacy {
         let sensitivity = 1.0;
         let mut noisy_bins = Vec::with_capacity(bin_counts.len());
         for &count in bin_counts {
-            noisy_bins.push(self.add_noise(count, sensitivity));
+            let safe_count = if count.is_finite() {
+                count.max(0.0)
+            } else {
+                0.0
+            };
+            noisy_bins.push(self.add_noise(safe_count, sensitivity));
             // TAG: surface=simulation owner=platform-team rule=GENERAL-001
         }
 
-        self.budget_consumed += self.epsilon;
+        self.consume_budget();
         Ok(noisy_bins)
     }
 
@@ -668,11 +826,11 @@ impl PrivatePopulationStats {
         let clipped_mean = clipped_sum / agents.len() as f32;
         let sensitivity = cap / agents.len() as f32;
 
-        if self.dp.budget_consumed + self.dp.epsilon > self.dp.max_budget {
+        if !self.dp.can_consume_budget() {
             return Err(PrivacyError::BudgetExhausted);
         }
         let result = self.dp.add_noise(clipped_mean, sensitivity);
-        self.dp.budget_consumed += self.dp.epsilon;
+        self.dp.consume_budget();
         Ok(result)
     }
 
@@ -908,8 +1066,14 @@ impl PrivacyAccountant {
     /// * `epsilon` - Epsilon used for this query
     /// * `delta` - Delta used for this query (None for pure DP)
     pub fn record_query(&mut self, epsilon: f32, delta: Option<f32>) {
-        self.epsilons.push(epsilon);
-        self.deltas.push(delta.unwrap_or(0.0));
+        let safe_eps = if epsilon.is_finite() && epsilon > 0.0 {
+            epsilon
+        } else {
+            0.0
+        };
+        let safe_delta = delta.filter(|d| d.is_finite() && *d >= 0.0).unwrap_or(0.0);
+        self.epsilons.push(safe_eps);
+        self.deltas.push(safe_delta);
     }
 
     /// Compute total privacy cost using basic composition
@@ -920,26 +1084,39 @@ impl PrivacyAccountant {
         self.epsilons.iter().sum()
     }
 
-    /// Compute total privacy cost using advanced composition
+    /// Compute total privacy cost using heterogeneous advanced composition
     ///
-    /// Advanced composition (Dwork & Roth 2014):
-    /// For k queries each with (ε, δ)-DP, the composition is
-    /// (ε', kδ + δ')-DP where ε' = sqrt(2k ln(1/δ')) * ε + k*ε*(e^ε - 1)
+    /// Dwork, Rothblum & Vadhan (2010) / Dwork & Roth (2014) Theorem 3.20:
+    /// For heterogeneous mechanisms with parameters `(ε_i, δ_i)`,
+    /// `ε' = sqrt(2 ln(1/δ') * Σ ε_i^2) + Σ ε_i * (e^{ε_i} - 1)` in `f64`
+    /// (avoiding Jensen's inequality underestimates from averaging `ε_i`).
     #[must_use]
     pub fn advanced_composition_epsilon(&self, delta_prime: f32) -> f32 {
-        let k = self.epsilons.len() as f32;
-        if k == 0.0 {
+        if self.epsilons.is_empty() {
             return 0.0;
         }
-
-        // Use average epsilon for composition calculation
-        let avg_epsilon: f32 = self.epsilons.iter().sum::<f32>() / k;
-
-        let sqrt_term = (2.0 * k * (1.0 / delta_prime).ln()).sqrt();
-        let exp_term = avg_epsilon.exp_m1();
-
-        // TAG: surface=simulation owner=platform-team rule=GENERAL-001
-        sqrt_term * avg_epsilon + k * avg_epsilon * exp_term
+        let dp = f64::from(delta_prime);
+        if !dp.is_finite() || dp <= 0.0 || dp >= 1.0 {
+            return f32::INFINITY;
+        }
+        let sum_sq: f64 = self
+            .epsilons
+            .iter()
+            .map(|&e| {
+                let ef = f64::from(e.max(0.0));
+                ef * ef
+            })
+            .sum();
+        let sum_linear: f64 = self
+            .epsilons
+            .iter()
+            .map(|&e| {
+                let ef = f64::from(e.max(0.0));
+                ef * ef.exp_m1()
+            })
+            .sum();
+        let sqrt_term = (2.0 * (1.0 / dp).ln() * sum_sq).sqrt();
+        (sqrt_term + sum_linear) as f32
     }
 
     /// Get total delta (sum of all deltas)
@@ -1621,5 +1798,69 @@ mod tests {
         let b = 10.0 * sigma_eps10;
         let actual_delta = norm_cdf_f64(a - b) - 10.0_f64.exp() * norm_cdf_f64(-a - b);
         assert!(actual_delta <= 1e-6 + 1e-9, "actual_delta={actual_delta}");
+    }
+
+    #[test]
+    fn test_analytic_gaussian_erfcx_high_epsilon_no_overflow_and_exact_boundary() {
+        // High epsilon (800.0) overflows naive exp(eps) * Phi(...) in IEEE-754 f64;
+        // scaled erfcx formulation must yield finite, exact sigma.
+        let sigma_800 = analytic_gaussian_sigma(1.0, 800.0, 1e-12);
+        assert!(
+            sigma_800.is_finite() && sigma_800 > 0.0 && sigma_800 < 0.2,
+            "sigma_800={sigma_800}"
+        );
+
+        // Exact Balle-Wang boundary delta_0 = Phi(0) - exp(eps)*Phi(-sqrt(2*eps)) -> alpha = 1.0 -> sigma = 1/sqrt(2*eps)
+        let eps = 1.5_f64;
+        let delta_0 = 0.5 - 0.5 * erfcx_nonneg_f64(eps.sqrt());
+        let sigma_b = analytic_gaussian_sigma(1.0, eps, delta_0);
+        let expected_b = 1.0 / (2.0 * eps).sqrt();
+        assert!(
+            (sigma_b - expected_b).abs() < 1e-12,
+            "sigma_b={sigma_b}, expected={expected_b}"
+        );
+
+        // Heterogeneous composition must never underestimate below the largest individual epsilon
+        let mut acc = PrivacyAccountant::new(1e-6);
+        for _ in 0..99 {
+            acc.record_query(0.001, Some(1e-8));
+        }
+        acc.record_query(5.0, Some(1e-8));
+        assert!(acc.advanced_composition_epsilon(1e-6) >= 5.0);
+
+        // 10 queries at eps=0.1 must all succeed cleanly without f32 1.0000001 drift
+        let mut dp = DifferentialPrivacy::new(0.1);
+        for i in 0..10 {
+            assert!(dp.private_count(10).is_ok(), "query {i} should succeed");
+        }
+        assert!(matches!(
+            dp.private_count(10),
+            Err(PrivacyError::BudgetExhausted)
+        ));
+    }
+
+    #[test]
+    fn test_nonfinite_dp_inputs_enforce_budget_and_accountant_rejects_negative_epsilon() {
+        let mut dp = DifferentialPrivacy::new(1e-4);
+        assert!(
+            (dp.epsilon - 1e-4).abs() < 1e-7,
+            "small positive epsilon must not silently relax to 0.001"
+        );
+        dp.budget_consumed = dp.max_budget;
+        assert!(matches!(
+            dp.private_mean(f32::NAN, 10),
+            Err(PrivacyError::BudgetExhausted)
+        ));
+        assert!(matches!(
+            dp.private_sum(f32::INFINITY, 1.0),
+            Err(PrivacyError::BudgetExhausted)
+        ));
+
+        let mut acc = PrivacyAccountant::new(1e-6);
+        acc.record_query(1.0, None);
+        acc.record_query(-0.5, Some(-1.0));
+        acc.record_query(f32::NAN, None);
+        assert_eq!(acc.basic_composition_epsilon(), 1.0);
+        assert_eq!(acc.total_delta(), 0.0);
     }
 }

@@ -524,7 +524,8 @@ impl PomValidator {
 
     /// LAN-002: Communication Success Rate
     /// Fraction of successful message exchanges
-    pub(crate) fn compute_communication_success(&self, sim: &Simulation) -> f32 {
+    #[must_use]
+    pub fn compute_communication_success(&self, sim: &Simulation) -> f32 {
         // Estimate from lexicon overlap between nearby agents
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.len() < 2 {

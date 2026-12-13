@@ -29,4 +29,46 @@ mod tests {
         assert!(crit.expected_range.0 <= crit.expected_range.1);
         assert_eq!(crit.comparison, Comparison::InRange);
     }
+
+    #[test]
+    fn test_to_csv_deterministic_sorted_headers_and_cwe1236() {
+        let mut m1 = std::collections::HashMap::new();
+        m1.insert("z_metric".to_string(), 1.0);
+        m1.insert("=bad_header".to_string(), -0.5);
+        let mut m2 = std::collections::HashMap::new();
+        m2.insert("=bad_header".to_string(), -0.5);
+        m2.insert("z_metric".to_string(), 1.0);
+
+        let mut cfg = ExperimentConfig::for_experiment(ExperimentType::LambdaUniversality);
+        cfg.replications = 1;
+        let make_res = |metrics| ExperimentResult {
+            config: cfg.clone(),
+            replications: vec![ReplicationResult {
+                rep_id: 0,
+                seed: 42,
+                metrics,
+                duration_ms: 1,
+                success: true,
+                error: None,
+            }],
+            summary: ExperimentSummary::default(),
+            validation: ValidationResult {
+                passed: true,
+                criteria_results: vec![],
+                confidence_intervals: std::collections::HashMap::new(),
+            },
+            passed: true,
+            csv_path: None,
+            manifest_path: None,
+            png_paths: vec![],
+        };
+
+        let csv1 = make_res(m1).to_csv().unwrap();
+        let csv2 = make_res(m2).to_csv().unwrap();
+        assert_eq!(
+            csv1, csv2,
+            "to_csv must be deterministic across HashMap order"
+        );
+        assert!(csv1.starts_with("rep_id,seed,\"'=bad_header\",z_metric,duration_ms\n"));
+    }
 }

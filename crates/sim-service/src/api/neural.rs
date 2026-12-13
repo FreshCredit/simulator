@@ -147,63 +147,14 @@ pub async fn get_agent_brain_state(
             let speech_rate: f32 = if is_cloaked { 11.8 } else { 4.5 };
             let suppression_rate: f32 = if is_cloaked { 0.59997 } else { 0.0 };
 
-            let regions = BRAIN_REGIONS
-                .iter()
-                .map(|(name, coords, nm, color)| {
-                    let mut activation = match *name {
-                        "insula" => {
-                            (ains_val * 0.70 + ((c + o) / 2.0) * 0.30).clamp(0.0f32, 1.0f32)
-                        }
-                        "prefrontal_cortex" => {
-                            (dlpfc_val * 4.0 + (d + o + s) / 3.0 * 0.6).clamp(0.0f32, 1.0f32)
-                        }
-                        "superior_temporal_gyrus" => (stg_val * 4.5f32).clamp(0.0f32, 1.0f32),
-                        "default_mode_network" => {
-                            (0.40f32 + (c * 0.3) + (1.0 - agent.tau) * 0.3).clamp(0.0f32, 1.0f32)
-                        }
-                        "visual_cortex" => {
-                            (0.35f32 + (cloaking_ratio / 5.0) * 0.45).clamp(0.0f32, 1.0f32)
-                        }
-                        _ => match *nm {
-                            "dopamine" => (d * 0.8 + s * 0.2).clamp(0.0, 1.0),
-                            "oxytocin" => (o * 0.9 + d * 0.1).clamp(0.0, 1.0),
-                            "cortisol" => (c * 0.9 + a_level * 0.1).clamp(0.0, 1.0),
-                            "adrenaline" => (a_level * 0.85 + c * 0.15).clamp(0.0, 1.0),
-                            "serotonin" => (s * 0.9 + o * 0.1).clamp(0.0, 1.0),
-                            "mixed" => match *name {
-                                "anterior_cingulate" | "acc" => (c + a_level) / 2.0,
-                                _ => 0.5,
-                            }
-                            .clamp(0.0, 1.0),
-                            _ => 0.5,
-                        },
-                    };
-
-                    if live_cfg.baylor.mode
-                        == sim_core::baylor_gating::ConsciousnessMode::Unconscious
-                        && c < live_cfg.baylor.cortisol_crit
-                        && (*name == "prefrontal_cortex"
-                            || *name == "anterior_cingulate"
-                            || *name == "acc")
-                    {
-                        activation *= 0.08;
-                    }
-
-                    let display_color = if *name == "insula" && activation > 0.40 {
-                        "#FF1E1E".to_string()
-                    } else {
-                        (*color).to_string()
-                    };
-
-                    BrainRegionActivation {
-                        region: (*name).to_string(),
-                        coordinates: *coords,
-                        activation,
-                        neuromodulator: (*nm).to_string(),
-                        color: display_color,
-                    }
-                })
-                .collect();
+            let _ = (d, o, a_level, s);
+            let regions = build_agent_regions(
+                &agent.docas,
+                agent.tau,
+                cloaking_ratio,
+                (ains_val, dlpfc_val, stg_val),
+                &live_cfg,
+            );
 
             return Json(NeuralBrainState {
                 agent_id,
@@ -230,6 +181,58 @@ pub async fn get_agent_brain_state(
         ains_suppression_rate: None,
         speech_rate_syl_sec: None,
     })
+}
+
+fn build_agent_regions(
+    docas: &[f32; 5],
+    tau: f32,
+    cloaking_ratio: f32,
+    bold_vals: (f32, f32, f32),
+    live_cfg: &sim_core::simulation::SimulationConfig,
+) -> Vec<BrainRegionActivation> {
+    let [d, o, c, a_level, s] = *docas;
+    let (ains_val, dlpfc_val, stg_val) = bold_vals;
+    BRAIN_REGIONS
+        .iter()
+        .map(|(name, coords, nm, color)| {
+            let mut activation = match *name {
+                "insula" => (ains_val * 0.70 + ((c + o) / 2.0) * 0.30).clamp(0.0, 1.0),
+                "prefrontal_cortex" => (dlpfc_val * 4.0 + (d + o + s) / 3.0 * 0.6).clamp(0.0, 1.0),
+                "superior_temporal_gyrus" => (stg_val * 4.5).clamp(0.0, 1.0),
+                "default_mode_network" => (0.40 + (c * 0.3) + (1.0 - tau) * 0.3).clamp(0.0, 1.0),
+                "visual_cortex" => (0.35 + (cloaking_ratio / 5.0) * 0.45).clamp(0.0, 1.0),
+                _ => match *nm {
+                    "dopamine" => (d * 0.8 + s * 0.2).clamp(0.0, 1.0),
+                    "oxytocin" => (o * 0.9 + d * 0.1).clamp(0.0, 1.0),
+                    "cortisol" => (c * 0.9 + a_level * 0.1).clamp(0.0, 1.0),
+                    "adrenaline" => (a_level * 0.85 + c * 0.15).clamp(0.0, 1.0),
+                    "serotonin" => (s * 0.9 + o * 0.1).clamp(0.0, 1.0),
+                    "mixed" if *name == "anterior_cingulate" || *name == "acc" => {
+                        ((c + a_level) / 2.0).clamp(0.0, 1.0)
+                    }
+                    _ => 0.5,
+                },
+            };
+            if live_cfg.baylor.mode == sim_core::baylor_gating::ConsciousnessMode::Unconscious
+                && c < live_cfg.baylor.cortisol_crit
+                && matches!(*name, "prefrontal_cortex" | "anterior_cingulate" | "acc")
+            {
+                activation *= 0.08;
+            }
+            let display_color = if *name == "insula" && activation > 0.40 {
+                "#FF1E1E".to_string()
+            } else {
+                (*color).to_string()
+            };
+            BrainRegionActivation {
+                region: (*name).to_string(),
+                coordinates: *coords,
+                activation,
+                neuromodulator: (*nm).to_string(),
+                color: display_color,
+            }
+        })
+        .collect()
 }
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -313,55 +316,12 @@ pub async fn get_population_neural_stats(
         let dominant_idx = mean_docas
             .iter()
             .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .max_by(|a, b| a.1.total_cmp(b.1))
             .map_or(0, |(i, _)| i);
         let dominant_nm = nm_names[dominant_idx].to_string();
 
-        // Compute population-averaged region activations
-        let dopamine = mean_docas[0];
-        let oxytocin = mean_docas[1];
-        let cortisol = mean_docas[2];
-        let adrenaline = mean_docas[3];
-        let serotonin = mean_docas[4];
-        let region_activations = BRAIN_REGIONS
-            .iter()
-            .map(|(name, coords, nm, color)| {
-                let mut activation = match *nm {
-                    "dopamine" => (dopamine * 0.8 + serotonin * 0.2).clamp(0.0, 1.0),
-                    "oxytocin" => (oxytocin * 0.9 + dopamine * 0.1).clamp(0.0, 1.0),
-                    "cortisol" => (cortisol * 0.9 + adrenaline * 0.1).clamp(0.0, 1.0),
-                    "adrenaline" => (adrenaline * 0.85 + cortisol * 0.15).clamp(0.0, 1.0),
-                    "serotonin" => (serotonin * 0.9 + oxytocin * 0.1).clamp(0.0, 1.0),
-                    "mixed" => match *name {
-                        "prefrontal_cortex" => (dopamine + oxytocin + serotonin) / 3.0,
-                        "anterior_cingulate" | "acc" => (cortisol + adrenaline) / 2.0,
-                        "insula" => (oxytocin + cortisol) / 2.0,
-                        _ => 0.5,
-                    }
-                    .clamp(0.0, 1.0),
-                    _ => 0.5,
-                };
-
-                let live_cfg = crate::live::get_live_simulation_config();
-                if live_cfg.baylor.mode == sim_core::baylor_gating::ConsciousnessMode::Unconscious
-                    && cortisol < live_cfg.baylor.cortisol_crit
-                    && (*name == "prefrontal_cortex"
-                        || *name == "anterior_cingulate"
-                        || *name == "acc")
-                {
-                    activation *= 0.08;
-                }
-
-                // TAG: surface=simulation owner=research-team rule=SIM-001
-                BrainRegionActivation {
-                    region: (*name).to_string(),
-                    coordinates: *coords,
-                    activation,
-                    neuromodulator: (*nm).to_string(),
-                    color: (*color).to_string(),
-                }
-            })
-            .collect();
+        let region_activations =
+            build_population_regions(&mean_docas, &crate::live::get_live_simulation_config());
 
         return Json(PopulationNeuralStats {
             mean_docas,
@@ -379,4 +339,67 @@ pub async fn get_population_neural_stats(
         region_activations: vec![],
         tick: 0,
     })
+}
+
+fn build_population_regions(
+    mean_docas: &[f32; 5],
+    live_cfg: &sim_core::simulation::SimulationConfig,
+) -> Vec<BrainRegionActivation> {
+    let [dopamine, oxytocin, cortisol, adrenaline, serotonin] = *mean_docas;
+    BRAIN_REGIONS
+        .iter()
+        .map(|(name, coords, nm, color)| {
+            let mut activation = match *nm {
+                "dopamine" => (dopamine * 0.8 + serotonin * 0.2).clamp(0.0, 1.0),
+                "oxytocin" => (oxytocin * 0.9 + dopamine * 0.1).clamp(0.0, 1.0),
+                "cortisol" => (cortisol * 0.9 + adrenaline * 0.1).clamp(0.0, 1.0),
+                "adrenaline" => (adrenaline * 0.85 + cortisol * 0.15).clamp(0.0, 1.0),
+                "serotonin" => (serotonin * 0.9 + oxytocin * 0.1).clamp(0.0, 1.0),
+                "mixed" => match *name {
+                    "prefrontal_cortex" => (dopamine + oxytocin + serotonin) / 3.0,
+                    "anterior_cingulate" | "acc" => (cortisol + adrenaline) / 2.0,
+                    "insula" => (oxytocin + cortisol) / 2.0,
+                    _ => 0.5,
+                }
+                .clamp(0.0, 1.0),
+                _ => 0.5,
+            };
+            if live_cfg.baylor.mode == sim_core::baylor_gating::ConsciousnessMode::Unconscious
+                && cortisol < live_cfg.baylor.cortisol_crit
+                && matches!(*name, "prefrontal_cortex" | "anterior_cingulate" | "acc")
+            {
+                activation *= 0.08;
+            }
+            BrainRegionActivation {
+                region: (*name).to_string(),
+                coordinates: *coords,
+                activation,
+                neuromodulator: (*nm).to_string(),
+                color: (*color).to_string(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_neural_brain_and_population_endpoints_and_helpers() {
+        let state = LiveSimulationState::with_default_channel();
+        let brain = get_agent_brain_state(State(state.clone()), Path(999)).await;
+        assert_eq!(brain.0.agent_id, 999);
+        assert!(brain.0.regions.is_empty());
+
+        let pop = get_population_neural_stats(State(state)).await;
+        assert_eq!(pop.0.dominant_nm, "none");
+
+        let cfg = sim_core::simulation::SimulationConfig::default();
+        let agent_regions =
+            build_agent_regions(&[0.5, 0.4, 0.7, 0.3, 0.6], 0.8, 1.0, (0.6, 0.1, 0.15), &cfg);
+        assert_eq!(agent_regions.len(), BRAIN_REGIONS.len());
+        let pop_regions = build_population_regions(&[0.5, 0.4, 0.7, 0.3, 0.6], &cfg);
+        assert_eq!(pop_regions.len(), BRAIN_REGIONS.len());
+    }
 }

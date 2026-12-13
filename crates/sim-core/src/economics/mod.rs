@@ -538,24 +538,15 @@ where {
         let mean_tau: f32 = kahan_sum(&tau_values) / n;
         let bond_trust_product = mean_bond_density * mean_tau;
 
-        // Predicted GDP from model
-        let predicted_gdp = bond_trust_product * n * 2.0; // Scaling factor
-
-        // Compute R² (simplified - actual would use historical data)
-        let ss_res = (total_gdp - predicted_gdp).powi(2);
-        let ss_tot = total_gdp.powi(2); // Simplified
-        let r_squared = if ss_tot > 0.0 {
-            1.0 - (ss_res / ss_tot)
-        } else {
-            0.85 // Default target
-        };
+        // Compute centered cross-sectional OLS R² of gdp_contribution ~ (bond_density * tau)
+        let r_squared = compute_gdp_ols_r2(agents);
 
         Self {
             total_gdp,
             gdp_per_capita: total_gdp / n,
             growth_rate: 0.0, // Would compute from history
             bond_trust_product,
-            model_r_squared: r_squared.clamp(0.0, 1.0),
+            model_r_squared: r_squared,
             total_investment: total_investment.max(0.0),
             total_consumption,
             // TAG: surface=simulation owner=platform-team rule=GENERAL-001
@@ -567,6 +558,41 @@ where {
     #[must_use]
     pub fn validate_model(&self) -> bool {
         self.model_r_squared > 0.85
+    }
+}
+
+fn compute_gdp_ols_r2(agents: &[(EconomicState, f32)]) -> f32 {
+    let pairs: Vec<(f64, f64)> = agents
+        .iter()
+        .map(|(e, tau)| {
+            (
+                f64::from(e.bond_density * *tau),
+                f64::from(e.gdp_contribution),
+            )
+        })
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .collect();
+    if pairs.len() < 2 {
+        return 0.0;
+    }
+    let pf = pairs.len() as f64;
+    let mx = pairs.iter().map(|(x, _)| *x).sum::<f64>() / pf;
+    let my = pairs.iter().map(|(_, y)| *y).sum::<f64>() / pf;
+    let (mut sxx, mut syy, mut sxy, mut max_x_sq, mut max_y_sq) =
+        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    for &(x, y) in &pairs {
+        sxx += (x - mx) * (x - mx);
+        syy += (y - my) * (y - my);
+        sxy += (x - mx) * (y - my);
+        max_x_sq = max_x_sq.max(x * x);
+        max_y_sq = max_y_sq.max(y * y);
+    }
+    let tol_x = (pf * f64::EPSILON * max_x_sq).max(f64::MIN_POSITIVE);
+    let tol_y = (pf * f64::EPSILON * max_y_sq).max(f64::MIN_POSITIVE);
+    if sxx > tol_x && syy > tol_y && sxx.is_finite() && syy.is_finite() {
+        ((sxy * sxy) / (sxx * syy)).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
     }
 }
 

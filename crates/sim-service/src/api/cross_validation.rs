@@ -279,9 +279,9 @@ pub async fn compare_models(
         // Sort by score (descending if higher is better) with deterministic name tie-breaker
         rankings.sort_by(|a, b| {
             let cmp = if higher_is_better {
-                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                b.1.total_cmp(&a.1)
             } else {
-                a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
+                a.1.total_cmp(&b.1)
             };
             cmp.then_with(|| a.0.cmp(&b.0))
         });

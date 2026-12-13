@@ -16,6 +16,71 @@ pub struct StabilityAnalyzer {
     config: ReproducibilityConfig,
 }
 
+fn student_t_crit_95(df: usize) -> f64 {
+    if df == 0 {
+        return crate::validation::meta::dist::z_critical(0.95);
+    }
+    crate::validation::meta::dist::student_t_quantile(0.975, df as f64)
+}
+
+fn compute_iqr_outlier_indices(indexed_values: &[(usize, f64)]) -> Vec<usize> {
+    if indexed_values.len() < 4 {
+        return Vec::new();
+    }
+    let mut sorted_values: Vec<f64> = indexed_values.iter().map(|&(_, v)| v).collect();
+    sorted_values.sort_by(f64::total_cmp);
+    let compute_quantile = |q: f64| -> f64 {
+        let index = q * (sorted_values.len() - 1) as f64;
+        let lo = index.floor() as usize;
+        let hi = index.ceil() as usize;
+        let frac = index - lo as f64;
+        sorted_values[lo] * (1.0 - frac) + sorted_values[hi] * frac
+    };
+    let q1 = compute_quantile(0.25);
+    let q3 = compute_quantile(0.75);
+    let iqr = q3 - q1;
+    let lower_bound = q1 - 1.5 * iqr;
+    let upper_bound = q3 + 1.5 * iqr;
+    indexed_values
+        .iter()
+        .filter(|&&(_, v)| v < lower_bound || v > upper_bound)
+        .map(|&(orig_idx, _)| orig_idx)
+        .collect()
+}
+
+fn compute_continuous_stability_score(avg_cv: f64, threshold: f64, has_metrics: bool) -> f64 {
+    if !has_metrics || !avg_cv.is_finite() {
+        return 0.0;
+    }
+    let eff_thresh = threshold.max(1e-6);
+    if avg_cv <= eff_thresh {
+        (1.0 - 0.5 * (avg_cv / eff_thresh)).clamp(0.0, 1.0)
+    } else {
+        (0.5 * (eff_thresh / avg_cv)).clamp(0.0, 0.5)
+    }
+}
+
+fn collect_finite_metric_values(results: &[ReplicationResult], metric: &str) -> Vec<f64> {
+    results
+        .iter()
+        .filter(|r| r.success)
+        .filter_map(|r| r.metrics.get(metric).copied())
+        .filter(|v| v.is_finite())
+        .collect()
+}
+
+fn compute_welch_tost_df(var_a: f64, n_a: f64, var_b: f64, n_b: f64, se_sq: f64) -> f64 {
+    let t1 = var_a / n_a;
+    let t2 = var_b / n_b;
+    let df_den = (t1 * t1) / (n_a - 1.0) + (t2 * t2) / (n_b - 1.0);
+    let se_sq_sq = se_sq * se_sq;
+    if df_den > f64::EPSILON * se_sq_sq && df_den > f64::MIN_POSITIVE {
+        se_sq_sq / df_den
+    } else {
+        n_a + n_b - 2.0
+    }
+}
+
 impl StabilityAnalyzer {
     /// Create new stability analyzer
     #[must_use]
@@ -23,22 +88,23 @@ impl StabilityAnalyzer {
         Self { config }
     }
 
-    /// Compute descriptive statistics for a single metric.
+    /// Compute descriptive statistics for a single metric, preserving original replication indices.
     fn compute_metric_statistics(
         &self,
-        values: &[f64],
+        indexed_values: &[(usize, f64)],
     ) -> (f64, f64, f64, f64, f64, Vec<usize>, f64) {
-        if values.is_empty() {
+        if indexed_values.is_empty() {
             return (0.0, 0.0, 0.0, 0.0, 0.0, Vec::new(), 1.0);
         }
+        let values: Vec<f64> = indexed_values.iter().map(|&(_, v)| v).collect();
         let mean = values.iter().sum::<f64>() / values.len() as f64;
         let denom = (values.len().saturating_sub(1)).max(1) as f64;
         let variance = values.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / denom;
         let std = variance.sqrt();
         let cv = if !mean.is_finite() || !std.is_finite() {
             0.0
-        } else if mean.abs() < 1e-12 {
-            if std <= 1e-12 {
+        } else if mean.abs() <= f64::MIN_POSITIVE {
+            if std <= f64::MIN_POSITIVE {
                 0.0
             } else {
                 10.0
@@ -47,59 +113,12 @@ impl StabilityAnalyzer {
             (std / mean.abs()).clamp(0.0, 10.0)
         };
 
-        // 95% confidence interval using Student's t distribution for small samples
         let se = std / (values.len() as f64).sqrt();
-        let df = values.len().saturating_sub(1);
-        let t_crit = match df {
-            0 => 1.96,
-            1 => 12.706,
-            2 => 4.303,
-            3 => 3.182,
-            4 => 2.776,
-            5 => 2.571,
-            6 => 2.447,
-            7 => 2.365,
-            8 => 2.306,
-            9 => 2.262,
-            10..=14 => 2.201,
-            15..=19 => 2.110,
-            20..=29 => 2.064,
-            _ => 1.96,
-        };
-        let margin = t_crit * se;
-        let ci_lower = mean - margin;
-        let ci_upper = mean + margin;
+        let margin = student_t_crit_95(values.len().saturating_sub(1)) * se;
+        let outliers = compute_iqr_outlier_indices(indexed_values);
+        let r_hat = self.calculate_r_hat(&values);
 
-        // Detect outliers using standard continuous quantile interpolation for IQR
-        let mut sorted_values = values.to_vec();
-        sorted_values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let compute_quantile = |q: f64| -> f64 {
-            if sorted_values.len() == 1 {
-                return sorted_values[0];
-            }
-            let index = q * (sorted_values.len() - 1) as f64;
-            let lo = index.floor() as usize;
-            let hi = index.ceil() as usize;
-            let frac = index - lo as f64;
-            sorted_values[lo] * (1.0 - frac) + sorted_values[hi] * frac
-        };
-        let q1 = compute_quantile(0.25);
-        let q3 = compute_quantile(0.75);
-        let iqr = q3 - q1;
-        let lower_bound = q1 - 1.5 * iqr;
-        let upper_bound = q3 + 1.5 * iqr;
-
-        // TAG: surface=simulation owner=research-team rule=SIM-001
-        let outliers: Vec<usize> = values
-            .iter()
-            .enumerate()
-            .filter(|(_, &v)| v < lower_bound || v > upper_bound)
-            .map(|(i, _)| i)
-            .collect();
-
-        let r_hat = self.calculate_r_hat(values);
-
-        (mean, std, cv, ci_lower, ci_upper, outliers, r_hat)
+        (mean, std, cv, mean - margin, mean + margin, outliers, r_hat)
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -146,18 +165,23 @@ impl StabilityAnalyzer {
         let mut r_hat_map = HashMap::new();
 
         for metric in &metric_names {
-            let values: Vec<f64> = successful
+            let indexed_values: Vec<(usize, f64)> = successful
                 .iter()
-                .filter_map(|r| r.metrics.get(metric).copied())
-                .filter(|v| v.is_finite())
+                .filter_map(|r| {
+                    r.metrics
+                        .get(metric)
+                        .copied()
+                        .filter(|v| v.is_finite())
+                        .map(|v| (r.index, v))
+                })
                 .collect();
 
-            if values.len() < 2 {
+            if indexed_values.len() < 2 {
                 continue;
             }
 
             let (mean, std, cv, ci_lower, ci_upper, outliers, r_hat) =
-                self.compute_metric_statistics(&values);
+                self.compute_metric_statistics(&indexed_values);
 
             cv_map.insert(metric.clone(), cv);
             mean_map.insert(metric.clone(), mean);
@@ -176,13 +200,11 @@ impl StabilityAnalyzer {
         };
 
         let is_stable = !cv_map.is_empty() && avg_cv < self.config.stability_threshold;
-        let stability_score = if is_stable {
-            (1.0 - avg_cv.min(1.0)).clamp(0.0, 1.0)
-        } else if cv_map.is_empty() {
-            0.0
-        } else {
-            (1.0 - avg_cv.min(1.0)).max(0.0).min(0.5)
-        };
+        let stability_score = compute_continuous_stability_score(
+            avg_cv,
+            self.config.stability_threshold,
+            !cv_map.is_empty(),
+        );
 
         // Check convergence
         let has_converged = !r_hat_map.is_empty() && r_hat_map.values().all(|&r| r < 1.05);
@@ -212,17 +234,17 @@ impl StabilityAnalyzer {
         }
     }
 
-    /// Calculate simplified R-hat (Gelman-Rubin diagnostic)
+    /// Calculate split R-hat (Gelman-Rubin / Stan Reference Manual diagnostic)
     fn calculate_r_hat(&self, values: &[f64]) -> f64 {
         if values.len() < 4 {
             return 1.0;
         }
 
         // TAG: surface=simulation owner=research-team rule=SIM-001
-        // Split into two equal-length chains
+        // Split into symmetric first and last halves (including final element on odd N)
         let mid = values.len() / 2;
         let chain1 = &values[..mid];
-        let chain2 = &values[mid..2 * mid];
+        let chain2 = &values[values.len() - mid..];
         let n = mid as f64;
 
         let mean1 = chain1.iter().sum::<f64>() / n;
@@ -239,10 +261,11 @@ impl StabilityAnalyzer {
         // Gelman & Rubin (1992): var^+ = ((n - 1) / n) * W + (1 / n) * B
         let var_plus = ((n - 1.0) / n) * var_within + (1.0 / n) * b;
 
-        if var_within > 1e-12 {
+        let var_floor = f64::EPSILON * (mean_overall * mean_overall).max(f64::MIN_POSITIVE);
+        if var_within > var_floor {
             (var_plus / var_within).sqrt()
-        } else if b > 1e-12 {
-            f64::INFINITY
+        } else if b > var_floor {
+            1e6_f64
         } else {
             1.0
         }
@@ -408,19 +431,8 @@ impl StabilityAnalyzer {
         } else {
             self.config.stability_threshold
         };
-        let values_a: Vec<f64> = results_a
-            .iter()
-            .filter(|r| r.success)
-            .filter_map(|r| r.metrics.get(metric).copied())
-            .filter(|v| v.is_finite())
-            .collect();
-
-        let values_b: Vec<f64> = results_b
-            .iter()
-            .filter(|r| r.success)
-            .filter_map(|r| r.metrics.get(metric).copied())
-            .filter(|v| v.is_finite())
-            .collect();
+        let values_a = collect_finite_metric_values(results_a, metric);
+        let values_b = collect_finite_metric_values(results_b, metric);
 
         if values_a.len() < 2 || values_b.len() < 2 {
             return false;
@@ -434,53 +446,21 @@ impl StabilityAnalyzer {
         let var_a = values_a.iter().map(|&v| (v - mean_a).powi(2)).sum::<f64>() / (n_a - 1.0);
         let var_b = values_b.iter().map(|&v| (v - mean_b).powi(2)).sum::<f64>() / (n_b - 1.0);
 
-        let scale = mean_a.abs().max(mean_b.abs()).max(1e-12);
+        let scale = mean_a.abs().max(mean_b.abs()).max(f64::MIN_POSITIVE);
         let delta_abs = eff_threshold * scale;
         let diff = (mean_a - mean_b).abs();
 
         let se_sq = (var_a / n_a) + (var_b / n_b);
-        if se_sq <= 1e-18 {
+        if se_sq <= f64::EPSILON * scale * scale || se_sq <= f64::MIN_POSITIVE {
             return diff < delta_abs;
         }
 
         let se = se_sq.sqrt();
-        // Welch-Satterthwaite effective degrees of freedom
-        let t1 = var_a / n_a;
-        let t2 = var_b / n_b;
-        let df_den = (t1 * t1) / (n_a - 1.0) + (t2 * t2) / (n_b - 1.0);
-        let df = if df_den > 1e-18 {
-            (se_sq * se_sq) / df_den
-        } else {
-            n_a + n_b - 2.0
-        };
+        let df = compute_welch_tost_df(var_a, n_a, var_b, n_b, se_sq);
 
         // Two-sided 90% Student-t critical value (alpha = 0.05 per one-sided TOST bound)
-        let t_crit_90 = Self::student_t_90_crit(df);
+        let t_crit_90 = crate::validation::meta::dist::student_t_quantile(0.95, df.max(1.0));
         (diff + t_crit_90 * se) < delta_abs
-    }
-
-    fn student_t_90_crit(df: f64) -> f64 {
-        let nu = df.max(1.0);
-        let d_int = nu.round() as usize;
-        if (nu - d_int as f64).abs() < 0.25 && d_int <= 10 {
-            match d_int {
-                1 => 6.313_751_514_800_932,
-                2 => 2.919_985_580_355_516,
-                3 => 2.353_363_434_801_826_4,
-                4 => 2.131_846_781_336_29,
-                5 => 2.015_048_372_669_157,
-                6 => 1.943_180_280_392_781_6,
-                7 => 1.894_578_605_061_305,
-                8 => 1.859_548_037_522_842_1,
-                9 => 1.833_112_932_653_633_5,
-                _ => 1.812_461_122_810_733_5,
-            }
-        } else {
-            let z = 1.644_853_626_951_472_2_f64;
-            let z3 = z.powi(3);
-            let z5 = z.powi(5);
-            z + (z3 + z) / (4.0 * nu) + (5.0 * z5 + 16.0 * z3 + 3.0 * z) / (96.0 * nu * nu)
-        }
     }
 }
 
@@ -617,5 +597,137 @@ mod tests {
             .recommendations
             .iter()
             .any(|r| r.contains("good reproducibility")));
+    }
+
+    #[test]
+    fn test_stability_preserves_outlier_indices_finite_rhat_and_continuous_score() {
+        let config = ReproducibilityConfig::default();
+        let analyzer = StabilityAnalyzer::new(config);
+
+        // Failed replication index=1 + NaN at index=2 must preserve original ReplicationResult.index=7 for outlier
+        let vals = [
+            (0, true, Some(1.0)),
+            (1, false, Some(1.0)),
+            (2, true, Some(f64::NAN)),
+            (3, true, Some(1.1)),
+            (4, true, Some(1.2)),
+            (5, true, Some(0.9)),
+            (6, true, Some(1.05)),
+            (7, true, Some(100.0)),
+        ];
+        let results: Vec<ReplicationResult> = vals
+            .iter()
+            .map(|&(idx, success, mv)| {
+                let mut metrics = HashMap::new();
+                if let Some(v) = mv {
+                    metrics.insert("score".to_string(), v);
+                }
+                ReplicationResult {
+                    index: idx,
+                    seed: idx as u64,
+                    metrics,
+                    execution_time_secs: 1.0,
+                    success,
+                    error: None,
+                }
+            })
+            .collect();
+        let res = analyzer.analyze(&results);
+        assert_eq!(res.outliers.get("score"), Some(&vec![7]));
+
+        // Bimodal zero-within-variance halves: odd N=5 includes final element, finite R-hat, JSON serializable
+        let bimodal: Vec<ReplicationResult> = [0.0, 0.0, 10.0, 10.0, 10.0]
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let mut metrics = HashMap::new();
+                metrics.insert("score".to_string(), v);
+                ReplicationResult {
+                    index: i,
+                    seed: i as u64,
+                    metrics,
+                    execution_time_secs: 1.0,
+                    success: true,
+                    error: None,
+                }
+            })
+            .collect();
+        let bi_res = analyzer.analyze(&bimodal);
+        let rhat = bi_res.convergence.r_hat["score"];
+        assert!(rhat.is_finite() && rhat > 1.05);
+        assert!(!bi_res.convergence.has_converged);
+        assert!(serde_json::to_string(&bi_res).is_ok());
+
+        // Continuous stability_score across threshold
+        let s_left = compute_continuous_stability_score(0.0999, 0.1, true);
+        let s_right = compute_continuous_stability_score(0.1001, 0.1, true);
+        assert!((s_left - s_right).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_student_t_ci_no_cliff_at_30_replications() {
+        let analyzer = StabilityAnalyzer::new(ReproducibilityConfig::default());
+        let results = create_test_results(31, 1); // df = 30
+        let res = analyzer.analyze(&results);
+        let mean = res.mean_values["fitness"];
+        let std = res.std_dev_values["fitness"];
+        let (lo, hi) = res.confidence_intervals_95["fitness"];
+        let se = std / (31.0_f64).sqrt();
+        let half_width = 0.5 * (hi - lo);
+        let implied_t = (half_width / se).abs();
+        let expected_t30 = 2.042_272;
+        assert!(
+            (implied_t - expected_t30).abs() < 1e-4 && (mean - 0.5 * (lo + hi)).abs() < 1e-12,
+            "Expected continuous Student-t(df=30)={expected_t30}, got {implied_t}"
+        );
+    }
+
+    #[test]
+    fn test_stability_metrics_are_scale_equivariant_at_micro_scale() {
+        let analyzer = StabilityAnalyzer::new(ReproducibilityConfig::default());
+        let make = |scale: f64| -> (Vec<ReplicationResult>, Vec<ReplicationResult>) {
+            let a = (0..10)
+                .map(|i| {
+                    let mut m = HashMap::new();
+                    m.insert("x".to_string(), scale * (10.0 + (i as f64) * 0.1));
+                    ReplicationResult {
+                        index: i,
+                        seed: i as u64,
+                        metrics: m,
+                        execution_time_secs: 1.0,
+                        success: true,
+                        error: None,
+                    }
+                })
+                .collect();
+            let b = (0..10)
+                .map(|i| {
+                    let mut m = HashMap::new();
+                    m.insert("x".to_string(), scale * (10.05 + (i as f64) * 0.1));
+                    ReplicationResult {
+                        index: i,
+                        seed: 100 + i as u64,
+                        metrics: m,
+                        execution_time_secs: 1.0,
+                        success: true,
+                        error: None,
+                    }
+                })
+                .collect();
+            (a, b)
+        };
+        let (a1, b1) = make(1.0);
+        let (a_micro, b_micro) = make(1e-15);
+        let res1 = analyzer.analyze(&a1);
+        let res_micro = analyzer.analyze(&a_micro);
+        assert!(
+            (res1.coefficient_of_variation["x"] - res_micro.coefficient_of_variation["x"]).abs()
+                < 1e-9
+        );
+        assert!((res1.convergence.r_hat["x"] - res_micro.convergence.r_hat["x"]).abs() < 1e-9);
+        assert_eq!(
+            analyzer.compare_for_equivalence(&a1, &b1, "x", 0.05),
+            analyzer.compare_for_equivalence(&a_micro, &b_micro, "x", 0.05)
+        );
     }
 }

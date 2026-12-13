@@ -553,4 +553,25 @@ fn test_toda_yamamoto_granger_controls_random_walk_null_and_recovers_lag3() {
         res.is_significant,
         "Delayed lag-3 driver must remain significant"
     );
+
+    // Outlier-spike invariance on I(1) random walks: a 1e4 spike shrinks spread-normalized
+    // innovations without disabling Toda-Yamamoto I(1) lag augmentation.
+    let mut spike_fp = 0usize;
+    for _ in 0..trials {
+        let mut x = vec![0.0; 100];
+        let mut y = vec![0.0; 100];
+        for t in 1..100 {
+            x[t] = x[t - 1] + next_norm();
+            y[t] = y[t - 1] + next_norm();
+        }
+        y[50] += 1e4;
+        if test_granger_causality(&x, &y, 5).is_some_and(|r| r.is_significant) {
+            spike_fp += 1;
+        }
+    }
+    let spike_fpr = (spike_fp as f64) / (trials as f64);
+    assert!(
+        spike_fpr <= 0.11,
+        "Toda-Yamamoto random-walk FPR with 1e4 spike inflated: {spike_fpr:.3}"
+    );
 }

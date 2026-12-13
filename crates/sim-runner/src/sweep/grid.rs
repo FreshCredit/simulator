@@ -257,7 +257,7 @@ impl GridSweepResult {
             .iter()
             .enumerate()
             .map(|(i, r)| (i, extractor(r)))
-            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, value)| (i, &self.points[i], value))
     }
 
@@ -273,7 +273,7 @@ impl GridSweepResult {
             .iter()
             .enumerate()
             .map(|(i, r)| (i, extractor(r)))
-            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, value)| (i, &self.points[i], value))
     }
 
@@ -296,14 +296,18 @@ impl GridSweepResult {
             return Err(GridSweepError::UnknownParameter(param_y.to_string()));
         }
 
-        // Collect unique values for each parameter
+        // Collect unique values for each parameter using scale-relative f32 equality
+        let approx_eq = |a: f32, b: f32| {
+            let scale = a.abs().max(b.abs());
+            (a - b).abs() <= (scale * f32::EPSILON * 16.0).max(f32::MIN_POSITIVE)
+        };
         let mut x_values: Vec<f32> = self.points.iter().filter_map(|p| p.get(param_x)).collect();
-        x_values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        x_values.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+        x_values.sort_by(f32::total_cmp);
+        x_values.dedup_by(|a, b| approx_eq(*a, *b));
 
         let mut y_values: Vec<f32> = self.points.iter().filter_map(|p| p.get(param_y)).collect();
-        y_values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        y_values.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+        y_values.sort_by(f32::total_cmp);
+        y_values.dedup_by(|a, b| approx_eq(*a, *b));
 
         // Build 2D grid
         let mut grid: Vec<Vec<Option<f64>>> = vec![vec![None; x_values.len()]; y_values.len()];
@@ -312,11 +316,11 @@ impl GridSweepResult {
             if let (Some(x), Some(y)) = (point.get(param_x), point.get(param_y)) {
                 let x_idx = x_values
                     .iter()
-                    .position(|v| (v - x).abs() < 1e-6)
+                    .position(|v| approx_eq(*v, x))
                     .ok_or_else(|| GridSweepError::InvalidData(format!("X value {x} not found")))?;
                 let y_idx = y_values
                     .iter()
-                    .position(|v| (v - y).abs() < 1e-6)
+                    .position(|v| approx_eq(*v, y))
                     .ok_or_else(|| GridSweepError::InvalidData(format!("Y value {y} not found")))?;
                 grid[y_idx][x_idx] = Some(extractor(result));
             }

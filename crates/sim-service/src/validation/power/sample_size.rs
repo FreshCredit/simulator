@@ -76,13 +76,34 @@ impl SampleSizeCalculator {
 
         match config.test {
             StatisticalTest::TTestIndependent => {
-                self.t_test_independent_n(d, alpha, power, config.one_tailed)
+                let n_approx = self.t_test_independent_n(d, alpha, power, config.one_tailed);
+                self.find_sample_size_binary_search(
+                    config,
+                    power,
+                    (n_approx / 2).max(2),
+                    (n_approx * 2).max(20).min(10000),
+                )
+                .unwrap_or(n_approx)
             }
             StatisticalTest::TTestOneSample => {
-                self.t_test_one_sample_n(d, alpha, power, config.one_tailed)
+                let n_approx = self.t_test_one_sample_n(d, alpha, power, config.one_tailed);
+                self.find_sample_size_binary_search(
+                    config,
+                    power,
+                    (n_approx / 2).max(2),
+                    (n_approx * 2).max(20).min(10000),
+                )
+                .unwrap_or(n_approx)
             }
             StatisticalTest::TTestPaired => {
-                self.t_test_paired_n(d, alpha, power, config.one_tailed)
+                let n_approx = self.t_test_paired_n(d, alpha, power, config.one_tailed);
+                self.find_sample_size_binary_search(
+                    config,
+                    power,
+                    (n_approx / 2).max(2),
+                    (n_approx * 2).max(20).min(10000),
+                )
+                .unwrap_or(n_approx)
             }
             StatisticalTest::AnovaOneWay => {
                 let n_approx = self.anova_one_way_n(d, config.num_groups, alpha, power);
@@ -90,7 +111,7 @@ impl SampleSizeCalculator {
                     config,
                     power,
                     (n_approx / 2).max(2),
-                    (n_approx * 2).min(10000),
+                    (n_approx * 2).max(20).min(10000),
                 )
                 .unwrap_or(n_approx)
             }
@@ -109,11 +130,16 @@ impl SampleSizeCalculator {
     /// Sample size for independent samples t-test
     /// Formula: n = 2 * ((z_{1-α/2} + z_{1-β}) / d)^2
     fn t_test_independent_n(&self, d: f64, alpha: f64, power: f64, one_tailed: bool) -> usize {
-        if !d.is_finite() || !alpha.is_finite() || !power.is_finite() {
+        if !d.is_finite()
+            || !alpha.is_finite()
+            || !power.is_finite()
+            || alpha <= 0.0
+            || alpha >= 1.0
+        {
             return 10000;
         }
         let d_abs = d.abs();
-        if d_abs < 1e-4 {
+        if d_abs <= f64::EPSILON {
             return 10000;
         }
         let z_alpha = if one_tailed {
@@ -124,18 +150,24 @@ impl SampleSizeCalculator {
         let z_beta = z_critical(1.0 - power);
 
         let z_sum = (z_alpha + z_beta).max(0.0);
-        let n: f64 = 2.0 * (z_sum / d_abs).powi(2);
+        // Guenther (1981) finite-df correction (+ z_alpha^2 / 4 per group)
+        let n: f64 = 2.0 * (z_sum / d_abs).powi(2) + 0.25 * z_alpha * z_alpha;
         n.ceil().clamp(2.0, 10000.0) as usize
     }
 
     /// Sample size for one-sample t-test
-    /// Formula: n = ((z_{1-α/2} + z_{1-β}) / d)^2
+    /// Formula: n = ((z_{1-α/2} + z_{1-β}) / d)^2 + z_{1-α/2}^2 / 2 (Guenther 1981)
     fn t_test_one_sample_n(&self, d: f64, alpha: f64, power: f64, one_tailed: bool) -> usize {
-        if !d.is_finite() || !alpha.is_finite() || !power.is_finite() {
+        if !d.is_finite()
+            || !alpha.is_finite()
+            || !power.is_finite()
+            || alpha <= 0.0
+            || alpha >= 1.0
+        {
             return 10000;
         }
         let d_abs = d.abs();
-        if d_abs < 1e-4 {
+        if d_abs <= f64::EPSILON {
             return 10000;
         }
         let z_alpha = if one_tailed {
@@ -147,7 +179,7 @@ impl SampleSizeCalculator {
 
         // TAG: surface=simulation owner=research-team rule=SIM-001
         let z_sum = (z_alpha + z_beta).max(0.0);
-        let n = (z_sum / d_abs).powi(2);
+        let n = (z_sum / d_abs).powi(2) + 0.5 * z_alpha * z_alpha;
         n.ceil().clamp(2.0, 10000.0) as usize
     }
 
@@ -160,11 +192,16 @@ impl SampleSizeCalculator {
     /// Sample size for one-way ANOVA
     /// Using Cohen's f effect size
     fn anova_one_way_n(&self, f: f64, k: usize, alpha: f64, power: f64) -> usize {
-        if !f.is_finite() || !alpha.is_finite() || !power.is_finite() {
+        if !f.is_finite()
+            || !alpha.is_finite()
+            || !power.is_finite()
+            || alpha <= 0.0
+            || alpha >= 1.0
+        {
             return 10000;
         }
         let f_abs = f.abs();
-        if f_abs < 1e-4 {
+        if f_abs <= f64::EPSILON {
             return 10000;
         }
         let z_alpha = z_critical(alpha / 2.0);
@@ -181,11 +218,16 @@ impl SampleSizeCalculator {
 
     /// Sample size for Pearson correlation
     fn correlation_n(&self, r: f64, alpha: f64, power: f64, one_tailed: bool) -> usize {
-        if !r.is_finite() || !alpha.is_finite() || !power.is_finite() {
+        if !r.is_finite()
+            || !alpha.is_finite()
+            || !power.is_finite()
+            || alpha <= 0.0
+            || alpha >= 1.0
+        {
             return 10000;
         }
-        let r_clamped = r.clamp(-0.9999, 0.9999);
-        if r_clamped.abs() < 1e-4 {
+        let r_clamped = r.clamp(-(1.0 - 1e-12), 1.0 - 1e-12);
+        if r_clamped.abs() <= f64::EPSILON {
             return 10000;
         }
 
@@ -304,28 +346,39 @@ impl SampleSizeCalculator {
             return vec![base_n; config.num_groups];
         }
 
-        // Fleiss / Cohen harmonic-mean non-centrality preservation:
-        // Harmonic mean H(r) = k / sum(1 / r_i).
-        // Each group size n_i = ceil(base_n * (r_i / H(r))) guarantees
-        // the effective harmonic sample size >= base_n, preserving target statistical power.
-        let k = allocation_ratios.len() as f64;
-        let sum_inv: f64 = allocation_ratios
+        // Normalize positive finite allocation ratios by their mean so `calculate_unequal_groups`
+        // is strictly scale-invariant (e.g. [1e-9, 2e-9] == [1.0, 2.0] == [1e9, 2e9]).
+        let max_r = allocation_ratios
+            .iter()
+            .copied()
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .fold(0.0_f64, f64::max);
+        if max_r <= 0.0 {
+            return vec![base_n; allocation_ratios.len()];
+        }
+        let norm_ratios: Vec<f64> = allocation_ratios
             .iter()
             .map(|&r| {
-                if r.is_finite() && r > 1e-6 {
-                    1.0 / r
+                if r.is_finite() && r > 0.0 {
+                    (r / max_r).max(1e-12)
                 } else {
                     1.0
                 }
             })
-            .sum();
+            .collect();
+
+        // Fleiss / Cohen harmonic-mean non-centrality preservation:
+        // Harmonic mean H(r) = k / sum(1 / r_i).
+        // Each group size n_i = ceil(base_n * (r_i / H(r))) guarantees
+        // the effective harmonic sample size >= base_n, preserving target statistical power.
+        let k = norm_ratios.len() as f64;
+        let sum_inv: f64 = norm_ratios.iter().map(|&r| 1.0 / r).sum();
         let harmonic_mean = if sum_inv > 0.0 { k / sum_inv } else { 1.0 };
 
-        allocation_ratios
+        norm_ratios
             .iter()
             .map(|&ratio| {
-                let r_safe = ratio.max(1e-4);
-                let scaled = (base_n as f64) * (r_safe / harmonic_mean);
+                let scaled = (base_n as f64) * (ratio / harmonic_mean);
                 scaled.ceil().max(2.0) as usize
             })
             .collect()
@@ -428,7 +481,7 @@ impl Default for SampleSizeCalculator {
 
 /// Critical z-value for given alpha (normal distribution)
 fn z_critical(alpha: f64) -> f64 {
-    let alpha = alpha.clamp(1e-12, 1.0 - 1e-12);
+    let alpha = alpha.clamp(1e-15, 1.0 - 1e-15);
     // Approximation of inverse normal CDF using the rational approximation
     let p = if alpha < 0.5 { alpha } else { 1.0 - alpha };
 
@@ -621,5 +674,30 @@ mod tests {
         let analytical_nan = calc.calculate_analytical(&config);
         assert_eq!(analytical_nan, 10000);
         assert!(analytical_nan > 0);
+    }
+
+    #[test]
+    fn test_power_sample_size_gwas_alpha_and_scale_invariant_ratios() {
+        let calc = SampleSizeCalculator::new();
+        let mut gwas = PowerAnalysisConfig::default();
+        gwas.alpha = 5.0e-8;
+        gwas.effect_size.magnitude = 0.5;
+        let n_gwas = calc.calculate_analytical(&gwas);
+        gwas.alpha = 0.05;
+        let n_05 = calc.calculate_analytical(&gwas);
+        assert!(
+            n_gwas > n_05 * 2,
+            "GWAS alpha=5e-8 ({n_gwas}) must exceed nominal alpha=0.05 ({n_05})"
+        );
+
+        let base_ratios = calc.calculate_unequal_groups(&gwas, &[1.0, 2.0]);
+        let micro_ratios = calc.calculate_unequal_groups(&gwas, &[1.0e-9, 2.0e-9]);
+        let macro_ratios = calc.calculate_unequal_groups(&gwas, &[1.0e9, 2.0e9]);
+        assert_eq!(base_ratios, micro_ratios);
+        assert_eq!(base_ratios, macro_ratios);
+
+        // Near-1 correlation r=0.99999 vs r=0.9999 must not collapse to identical Fisher-z
+        let n_high_r = calc.correlation_n(0.99999, 0.05, 0.80, false);
+        assert!(n_high_r >= 4 && n_high_r <= 6);
     }
 }

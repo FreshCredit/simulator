@@ -79,11 +79,11 @@ impl SobolAnalyzer {
         for output in outputs {
             let values_a: Vec<f64> = outputs_a
                 .iter()
-                .map(|r| *r.get(output).unwrap_or(&0.0))
+                .map(|r| r.get(output).copied().unwrap_or(f64::NAN))
                 .collect();
             let values_b: Vec<f64> = outputs_b
                 .iter()
-                .map(|r| *r.get(output).unwrap_or(&0.0))
+                .map(|r| r.get(output).copied().unwrap_or(f64::NAN))
                 .collect();
 
             let mut s1_indices = HashMap::new();
@@ -96,7 +96,7 @@ impl SobolAnalyzer {
                 };
                 let values_c: Vec<f64> = outputs_c
                     .iter()
-                    .map(|r| *r.get(output).unwrap_or(&0.0))
+                    .map(|r| r.get(output).copied().unwrap_or(f64::NAN))
                     .collect();
 
                 // Compute first-order index S1 (Saltelli 2010: Y(B) × (Y(C_i) - Y(A)))
@@ -645,5 +645,100 @@ mod tests {
         let st = output.parameter_indices.get("x1").unwrap().value;
         assert!(s1.is_finite() && (0.0..=1.0).contains(&s1));
         assert!(st.is_finite() && (0.0..=1.0).contains(&st));
+    }
+
+    #[test]
+    fn test_sobol_micro_scale_invariance_1e_minus_15() {
+        let config = SobolConfig {
+            n: 1024,
+            calc_second_order: false,
+            num_bootstrap: 0,
+        };
+        let analyzer = SobolAnalyzer::new(config);
+        let base_params = vec![
+            SensitivityParameter {
+                name: "x1".to_string(),
+                param_type: ParameterType::Continuous,
+                baseline: 0.5,
+                lower: 0.0,
+                upper: 1.0,
+                distribution: DistributionType::Uniform,
+            },
+            SensitivityParameter {
+                name: "x2".to_string(),
+                param_type: ParameterType::Continuous,
+                baseline: 0.5,
+                lower: 0.0,
+                upper: 1.0,
+                distribution: DistributionType::Uniform,
+            },
+        ];
+        let micro_params = vec![
+            SensitivityParameter {
+                name: "x1".to_string(),
+                param_type: ParameterType::Continuous,
+                baseline: 0.5e-15,
+                lower: 0.0,
+                upper: 1e-15,
+                distribution: DistributionType::Normal,
+            },
+            SensitivityParameter {
+                name: "x2".to_string(),
+                param_type: ParameterType::Continuous,
+                baseline: 0.5e-15,
+                lower: 0.0,
+                upper: 1e-15,
+                distribution: DistributionType::LogNormal,
+            },
+        ];
+
+        let base_res = analyzer.analyze(
+            &base_params,
+            &["y".to_string()],
+            |inputs| {
+                let x1 = inputs.get("x1").copied().unwrap_or(0.0);
+                let x2 = inputs.get("x2").copied().unwrap_or(0.0);
+                let mut out = HashMap::new();
+                out.insert("y".to_string(), x1 + 2.0 * x2);
+                out
+            },
+            Some(9),
+        );
+        let scaled_out_res = analyzer.analyze(
+            &base_params,
+            &["y".to_string()],
+            |inputs| {
+                let x1 = inputs.get("x1").copied().unwrap_or(0.0);
+                let x2 = inputs.get("x2").copied().unwrap_or(0.0);
+                let mut out = HashMap::new();
+                out.insert("y".to_string(), 1e-15 * (x1 + 2.0 * x2));
+                out
+            },
+            Some(9),
+        );
+        let s1_base = base_res.output_results["y"].parameter_indices["x2_S1"].value;
+        let s1_scaled = scaled_out_res.output_results["y"].parameter_indices["x2_S1"].value;
+        assert!(
+            (s1_base - s1_scaled).abs() < 1e-10,
+            "Sobol S1 must be scale-invariant at 1e-15: base={s1_base}, scaled={s1_scaled}"
+        );
+
+        let micro_res = analyzer.analyze(
+            &micro_params,
+            &["y".to_string()],
+            |inputs| {
+                let x1 = inputs.get("x1").copied().unwrap_or(0.0);
+                let x2 = inputs.get("x2").copied().unwrap_or(0.0);
+                let mut out = HashMap::new();
+                out.insert("y".to_string(), x1 + 2.0 * x2);
+                out
+            },
+            Some(9),
+        );
+        let micro_st_x1 = micro_res.output_results["y"].parameter_indices["x1"].value;
+        assert!(
+            micro_st_x1 > 0.05,
+            "Micro-scale Normal/LogNormal [0, 1e-15] parameter must retain positive ST, got {micro_st_x1}"
+        );
     }
 }

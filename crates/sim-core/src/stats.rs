@@ -198,12 +198,12 @@ fn quantile_type7_f32(sorted: &[f32], q: f64) -> f32 {
 /// Indices of outlier values
 #[must_use]
 pub fn detect_outliers(values: &[f32]) -> Vec<usize> {
-    if values.len() < 4 {
+    let mut sorted: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.len() < 4 {
         return vec![];
     }
 
-    let mut sorted: Vec<f32> = values.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    sorted.sort_by(f32::total_cmp);
 
     let q1 = quantile_type7_f32(&sorted, 0.25);
     let q3 = quantile_type7_f32(&sorted, 0.75);
@@ -215,7 +215,7 @@ pub fn detect_outliers(values: &[f32]) -> Vec<usize> {
     values
         .iter()
         .enumerate()
-        .filter(|(_, &v)| v < lower_bound || v > upper_bound)
+        .filter(|(_, &v)| v.is_finite() && (v < lower_bound || v > upper_bound))
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
         .map(|(i, _)| i)
         .collect()
@@ -226,83 +226,104 @@ pub fn detect_outliers(values: &[f32]) -> Vec<usize> {
 /// Values with |Z| > threshold are outliers
 #[must_use]
 pub fn detect_outliers_zscore(values: &[f32], threshold: f32) -> Vec<usize> {
-    if values.len() < 2 {
+    let clean: Vec<f64> = values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(f64::from)
+        .collect();
+    if clean.len() < 2 || !threshold.is_finite() {
         return vec![];
     }
 
-    let n = values.len() as f32;
-    let mean = values.iter().sum::<f32>() / n;
-    let variance = values.iter().map(|&v| (v - mean).powi(2)).sum::<f32>() / n;
+    let n = clean.len() as f64;
+    let mean = clean.iter().sum::<f64>() / n;
+    let variance = clean.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / n;
     let std = variance.sqrt();
 
-    let tol = 1e-5_f32 * mean.abs().max(1.0);
-    if std <= tol {
+    let tol = 1e-12_f64 * mean.abs();
+    if !std.is_finite() || std <= f64::MIN_POSITIVE || std <= tol {
         return vec![];
     }
 
+    let thresh = f64::from(threshold);
     values
         .iter()
         .enumerate()
-        .filter(|(_, &v)| ((v - mean) / std).abs() >= threshold)
+        .filter(|(_, &v)| v.is_finite() && ((f64::from(v) - mean) / std).abs() >= thresh)
         .map(|(i, _)| i)
         .collect()
 }
 
-/// Calculate Fisher-Pearson sample skewness G1 of a distribution (NIST e-Handbook §1.3.5.11)
+/// Calculate Fisher-Pearson sample skewness G1 of a distribution (NIST e-Handbook §1.3.5.11).
 fn calculate_skewness(values: &[f32]) -> f32 {
-    if values.len() < 3 {
+    let clean: Vec<f64> = values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(f64::from)
+        .collect();
+    if clean.len() < 3 {
         return 0.0;
     }
 
-    let n = values.len() as f32;
-    let mean = values.iter().sum::<f32>() / n;
-    let variance = values.iter().map(|&v| (v - mean).powi(2)).sum::<f32>() / (n - 1.0);
-    let std = variance.sqrt();
+    let n = clean.len() as f64;
+    let mean = clean.iter().sum::<f64>() / n;
+    // NIST §1.3.5.11 defines g1 = m3 / m2^(3/2) where m2 = sum((x - mean)^2) / N.
+    let m2 = clean.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / n;
+    let sigma = m2.sqrt();
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    let tol = 1e-5_f32 * mean.abs().max(1.0);
-    if std <= tol {
+    let tol = 1e-12_f64 * mean.abs();
+    if !sigma.is_finite() || sigma <= f64::MIN_POSITIVE || sigma <= tol {
         return 0.0;
     }
 
-    let raw_skewness = values
+    let raw_skewness = clean
         .iter()
-        .map(|&v| ((v - mean) / std).powi(3))
-        .sum::<f32>()
+        .map(|&v| ((v - mean) / sigma).powi(3))
+        .sum::<f64>()
         / n;
 
     // NIST sample size adjustment: G1 = sqrt(N*(N-1))/(N-2) * g1
     let adj = (n * (n - 1.0)).sqrt() / (n - 2.0);
-    raw_skewness * adj
+    (raw_skewness * adj) as f32
 }
 
-/// Calculate unbiased sample excess kurtosis G2 of a distribution (NIST e-Handbook §1.3.5.11)
+/// Calculate unbiased sample excess kurtosis G2 of a distribution (NIST e-Handbook §1.3.5.11).
 fn calculate_kurtosis(values: &[f32]) -> f32 {
-    if values.len() < 4 {
-        return 0.0;
-    }
-
-    let n = values.len() as f32;
-    let mean = values.iter().sum::<f32>() / n;
-    let variance = values.iter().map(|&v| (v - mean).powi(2)).sum::<f32>() / (n - 1.0);
-    let std = variance.sqrt();
-
-    let tol = 1e-5_f32 * mean.abs().max(1.0);
-    if std <= tol {
-        return 0.0;
-    }
-
-    let m4 = values
+    let clean: Vec<f64> = values
         .iter()
-        .map(|&v| ((v - mean) / std).powi(4))
-        .sum::<f32>()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(f64::from)
+        .collect();
+    if clean.len() < 4 {
+        return 0.0;
+    }
+
+    let n = clean.len() as f64;
+    let mean = clean.iter().sum::<f64>() / n;
+    // NIST §1.3.5.11 defines g2 = m4 / m2^2 - 3 where m2 = sum((x - mean)^2) / N.
+    let m2 = clean.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / n;
+    let sigma = m2.sqrt();
+
+    let tol = 1e-12_f64 * mean.abs();
+    if !sigma.is_finite() || sigma <= f64::MIN_POSITIVE || sigma <= tol {
+        return 0.0;
+    }
+
+    let m4_norm = clean
+        .iter()
+        .map(|&v| ((v - mean) / sigma).powi(4))
+        .sum::<f64>()
         / n;
 
-    let g2 = m4 - 3.0;
+    let g2 = m4_norm - 3.0;
     // NIST finite sample adjustment for excess kurtosis:
     // G2 = ((n - 1) / ((n - 2) * (n - 3))) * ((n + 1) * g2 + 6)
     let adj = (n - 1.0) / ((n - 2.0) * (n - 3.0));
-    adj * ((n + 1.0) * g2 + 6.0)
+    (adj * ((n + 1.0) * g2 + 6.0)) as f32
 }
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -568,34 +589,39 @@ pub fn cohens_d_with_ci(group1: &[f32], group2: &[f32]) -> (f32, f32, f32) {
     let g1_clean = clean_numeric(group1);
     let g2_clean = clean_numeric(group2);
 
-    let n1 = g1_clean.len() as f32;
-    let n2 = g2_clean.len() as f32;
-
-    if n1 < 2.0 || n2 < 2.0 {
+    if g1_clean.len() < 2 || g2_clean.len() < 2 {
         return (0.0, 0.0, 0.0);
     }
+
+    let n1 = g1_clean.len() as f64;
+    let n2 = g2_clean.len() as f64;
 
     // Check sample size adequacy for medium effect size (d=0.5)
     let _underpowered_g1 = !validate_sample_size(g1_clean.len(), 0.5, 0.05, 0.80);
     let _underpowered_g2 = !validate_sample_size(g2_clean.len(), 0.5, 0.05, 0.80);
 
-    // Means
-    let mean1 = g1_clean.iter().sum::<f32>() / n1;
-    let mean2 = g2_clean.iter().sum::<f32>() / n2;
+    // Means and sample variances in f64 to remain scale-equivariant across micro/macro regimes
+    let mean1 = g1_clean.iter().map(|&x| f64::from(x)).sum::<f64>() / n1;
+    let mean2 = g2_clean.iter().map(|&x| f64::from(x)).sum::<f64>() / n2;
 
-    // Standard deviations
-    let var1 = g1_clean.iter().map(|x| (x - mean1).powi(2)).sum::<f32>() / (n1 - 1.0);
-    let var2 = g2_clean.iter().map(|x| (x - mean2).powi(2)).sum::<f32>() / (n2 - 1.0);
-    let _sd1 = var1.sqrt();
-    let _sd2 = var2.sqrt();
+    let var1 = g1_clean
+        .iter()
+        .map(|&x| (f64::from(x) - mean1).powi(2))
+        .sum::<f64>()
+        / (n1 - 1.0);
+    let var2 = g2_clean
+        .iter()
+        .map(|&x| (f64::from(x) - mean2).powi(2))
+        .sum::<f64>()
+        / (n2 - 1.0);
 
     // Pooled standard deviation
     // BANNED-001: "standard deviation" is a technical statistical term
     let pooled_var = (((n1 - 1.0) * var1 + (n2 - 1.0) * var2) / (n1 + n2 - 2.0)).max(0.0);
     let pooled_sd = pooled_var.sqrt();
 
-    let tol = 1e-6_f32 * (mean1.abs().max(mean2.abs()).max(1.0));
-    if pooled_sd <= tol {
+    let scale = mean1.abs().max(mean2.abs());
+    if !pooled_sd.is_finite() || pooled_sd <= f64::MIN_POSITIVE || pooled_sd <= 1e-12_f64 * scale {
         return (0.0, 0.0, 0.0);
     }
 
@@ -608,12 +634,12 @@ pub fn cohens_d_with_ci(group1: &[f32], group2: &[f32]) -> (f32, f32, f32) {
     let se_d = ((n1 + n2) / (n1 * n2) + d.powi(2) / (2.0 * (n1 + n2))).sqrt();
 
     // 95% CI using Student-t critical value at df = n1 + n2 - 2
-    let df = (n1 as f64 + n2 as f64 - 2.0).max(1.0);
-    let z = t_critical_95(df) as f32;
+    let df = (n1 + n2 - 2.0).max(1.0);
+    let z = t_critical_95(df);
     let lower_ci = d - z * se_d;
     let upper_ci = d + z * se_d;
 
-    (d, lower_ci, upper_ci)
+    (d as f32, lower_ci as f32, upper_ci as f32)
 }
 
 fn t_critical_95(df: f64) -> f64 {
@@ -728,13 +754,12 @@ pub fn mean_std(values: &[f32]) -> (f32, f32) {
     (mean, variance.sqrt())
 }
 
-/// Confidence interval for mean (Student-t distribution approximation)
-/// Uses Cornish-Fisher expansion for small samples (n <= 30) and z=1.96 for large samples
+/// Confidence interval for mean (exact Student-t critical value across all df).
 #[must_use]
 pub fn mean_ci(values: &[f32]) -> (f32, f32, f32) {
     let (mean, std) = mean_std(values);
     let clean_values = clean_numeric(values);
-    let n = clean_values.len() as f32;
+    let n = clean_values.len() as f64;
 
     // TAG: surface=simulation owner=platform-team rule=GENERAL-001
     if n < 2.0 {
@@ -742,25 +767,12 @@ pub fn mean_ci(values: &[f32]) -> (f32, f32, f32) {
     }
 
     // Standard error
-    let se = std / n.sqrt();
+    let se = f64::from(std) / n.sqrt();
 
-    // 95% CI Student-t critical value
-    let z = if n > 30.0 {
-        1.96
-    } else {
-        let df = (n - 1.0).max(1.0);
-        match df.round() as usize {
-            1 => 12.7062,
-            2 => 4.3027,
-            3 => 3.1824,
-            4 => 2.7764,
-            _ => {
-                let z_norm = 1.959964_f32;
-                z_norm + (9.4871_f32 / (4.0 * df)) + (270.36_f32 / (96.0 * df * df))
-            }
-        }
-    };
-    let margin = z * se;
+    // Exact 95% CI Student-t critical value via inverse F-distribution
+    let df = (n - 1.0).max(1.0);
+    let t_crit = t_critical_95(df);
+    let margin = (t_crit * se) as f32;
 
     (mean, mean - margin, mean + margin)
 }
@@ -811,9 +823,10 @@ pub fn welch_t_test(group1: &[f32], group2: &[f32]) -> (f32, f32) {
     let v2 = (std2 as f64).powi(2) / n2_f64;
     let se_f64 = (v1 + v2).sqrt();
 
-    if se_f64 <= 1e-15 {
-        let diff = (mean1 - mean2).abs() as f64;
-        if diff <= 1e-6 * (mean1.abs().max(mean2.abs()).max(1.0) as f64) {
+    if se_f64 <= f64::MIN_POSITIVE {
+        let diff = (f64::from(mean1) - f64::from(mean2)).abs();
+        let scale = f64::from(mean1.abs().max(mean2.abs()));
+        if diff <= 1e-12 * scale {
             return (0.0, 1.0);
         }
         let t = if mean1 > mean2 {
@@ -827,7 +840,7 @@ pub fn welch_t_test(group1: &[f32], group2: &[f32]) -> (f32, f32) {
     let t = ((mean1 as f64 - mean2 as f64) / se_f64) as f32;
     let num_df = (v1 + v2).powi(2);
     let den_df = (v1.powi(2) / (n1_f64 - 1.0)) + (v2.powi(2) / (n2_f64 - 1.0));
-    let df = if den_df > 1e-15 {
+    let df = if den_df > f64::MIN_POSITIVE {
         (num_df / den_df).max(1.0)
     } else {
         (n1_f64 + n2_f64 - 2.0).max(1.0)
@@ -865,24 +878,25 @@ pub fn bootstrap_ci(values: &[f32], b: usize) -> (f32, f32, f32) {
     let mut bootstrap_means = Vec::with_capacity(b);
 
     for _ in 0..b {
-        let mut sum = 0.0;
+        let mut sum = 0.0_f64;
         for _ in 0..n {
             let idx = rng.gen_range(0..n);
-            sum += clean_values[idx];
+            sum += f64::from(clean_values[idx]);
         }
-        bootstrap_means.push(sum / n as f32);
+        bootstrap_means.push(sum / n as f64);
     }
 
-    bootstrap_means.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    bootstrap_means.sort_by(f64::total_cmp);
 
-    let mean = clean_values.iter().sum::<f32>() / clean_values.len() as f32;
-    let lower_idx = ((b - 1) as f32 * 0.025).round() as usize;
-    let upper_idx = ((b - 1) as f32 * 0.975).round() as usize;
+    let mean = (clean_values.iter().map(|&v| f64::from(v)).sum::<f64>() / clean_values.len() as f64)
+        as f32;
+    let lower_idx = ((b - 1) as f64 * 0.025).round() as usize;
+    let upper_idx = ((b - 1) as f64 * 0.975).round() as usize;
 
     (
         mean,
-        bootstrap_means[lower_idx.min(b - 1)],
-        bootstrap_means[upper_idx.min(b - 1)],
+        bootstrap_means[lower_idx.min(b - 1)] as f32,
+        bootstrap_means[upper_idx.min(b - 1)] as f32,
     )
 }
 
@@ -1006,6 +1020,11 @@ mod tests {
         let with_outlier = vec![1.0, 2.0, 3.0, 4.0, 100.0];
         let outliers = detect_outliers(&with_outlier);
         assert_eq!(outliers, vec![4]);
+
+        // NaN/Inf contamination must preserve exact original indices without breaking quartile ordering
+        let dirty_outlier = vec![1.0, f32::NAN, 2.0, 3.0, 4.0, 5.0, f32::INFINITY, 100.0];
+        assert_eq!(detect_outliers(&dirty_outlier), vec![7]);
+        assert_eq!(detect_outliers_zscore(&dirty_outlier, 2.0), vec![7]);
 
         // Too small sample
         let small = vec![1.0, 2.0, 3.0];
@@ -1375,5 +1394,53 @@ mod tests {
         assert_eq!(d, 0.0);
         assert_eq!(lower, 0.0);
         assert_eq!(upper, 0.0);
+    }
+
+    #[test]
+    fn test_nist_skewness_kurtosis_and_micro_scale_equivariance() {
+        // Exact NIST §1.3.5.11 G1 and G2 on x = [1, 2, 3, 4, 10]
+        // mean = 4.0, m2 = 10.0, m3 = 36.0, m4 = 278.8 -> g1 = 1.13842, G1 = 1.6970563
+        // g2 = 278.8 / 100.0 - 3 = -0.212, G2 = (4/6)*(6*(-0.212) + 6) = 3.152
+        let base = vec![1.0_f32, 2.0, 3.0, 4.0, 10.0];
+        let g1 = calculate_skewness(&base);
+        let g2 = calculate_kurtosis(&base);
+        assert!((g1 - 1.6970563).abs() < 1e-4, "G1={g1}");
+        assert!((g2 - 3.152).abs() < 1e-4, "G2={g2}");
+
+        // Scale by 1e-8: must remain equivariant without collapsing to zero
+        let micro: Vec<f32> = base.iter().map(|v| v * 1e-8).collect();
+        assert!((calculate_skewness(&micro) - g1).abs() < 1e-3);
+        assert!((calculate_kurtosis(&micro) - g2).abs() < 1e-3);
+
+        let micro_outliers = detect_outliers_zscore(&[1e-8, 2e-8, 3e-8, 4e-8, 1e-6], 1.5);
+        assert_eq!(micro_outliers, vec![4]);
+
+        let g_a: Vec<f32> = vec![1e-8, 2e-8, 3e-8, 4e-8, 5e-8];
+        let g_b: Vec<f32> = vec![3e-8, 4e-8, 5e-8, 6e-8, 7e-8];
+        let (d_micro, _, _) = cohens_d_with_ci(&g_a, &g_b);
+        let (d_unit, _, _) =
+            cohens_d_with_ci(&[1.0, 2.0, 3.0, 4.0, 5.0], &[3.0, 4.0, 5.0, 6.0, 7.0]);
+        assert!(
+            (d_micro - d_unit).abs() < 1e-4,
+            "d_micro={d_micro} vs d_unit={d_unit}"
+        );
+
+        let (t_micro, p_micro) = welch_t_test(&g_a, &g_b);
+        let (t_unit, p_unit) = welch_t_test(&[1.0, 2.0, 3.0, 4.0, 5.0], &[3.0, 4.0, 5.0, 6.0, 7.0]);
+        assert!((t_micro - t_unit).abs() < 1e-4);
+        assert!((p_micro - p_unit).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_mean_ci_smooth_across_n30_boundary() {
+        let data30: Vec<f32> = (1..=30).map(|i| i as f32).collect();
+        let data31: Vec<f32> = (1..=31).map(|i| i as f32).collect();
+        let (_, lo30, hi30) = mean_ci(&data30);
+        let (_, lo31, hi31) = mean_ci(&data31);
+        assert!(lo30 < hi30 && lo31 < hi31);
+        // Student-t width at n=30 should be smoothly close to n=31 (no Cornish-Fisher jump)
+        let w30 = hi30 - lo30;
+        let w31 = hi31 - lo31;
+        assert!((w30 - w31).abs() < 0.25, "w30={w30}, w31={w31}");
     }
 }

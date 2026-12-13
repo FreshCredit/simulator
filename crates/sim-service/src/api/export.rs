@@ -45,7 +45,7 @@ pub struct ExportQuery {
 /// Returns an error if the operation fails.
 pub async fn export_results(
     Query(query): Query<ExportQuery>,
-) -> Result<impl IntoResponse, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
     if !crate::artifacts::ArtifactStore::is_valid_run_id(&query.experiment_id) {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -53,21 +53,44 @@ pub async fn export_results(
     let data = generate_sample_data(&query.experiment_id);
 
     match query.format {
-        ExportFormat::Csv => Ok(export_csv(&data, &query)),
-        ExportFormat::Json => export_json(&data, &query),
-        ExportFormat::Parquet => export_parquet(&data, &query),
+        ExportFormat::Csv => Ok(export_csv(&data, &query).into_response()),
+        ExportFormat::Json => export_json(&data, &query).map(IntoResponse::into_response),
+        ExportFormat::Parquet => export_parquet(&data, &query).map(IntoResponse::into_response),
     }
 }
 
 const MAX_BATCH_EXPORT_IDS: usize = 50;
 
-fn csv_escape(cell: &str) -> String {
-    let formula_prefixed = if cell.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+pub(crate) fn csv_escape(cell: &str) -> String {
+    let raw_first = cell.chars().next();
+    let trimmed_first = cell.trim_start().chars().next();
+    let is_numeric_negative =
+        trimmed_first == Some('-') && cell.trim().parse::<f64>().is_ok_and(f64::is_finite);
+    let is_formula_glyph = |ch: Option<char>| {
+        matches!(
+            ch,
+            Some(
+                '=' | '+'
+                    | '@'
+                    | '\t'
+                    | '\r'
+                    | '\n'
+                    | '\u{FF1D}'
+                    | '\u{FF0B}'
+                    | '\u{FF0D}'
+                    | '\u{FF20}'
+            )
+        )
+    };
+    let formula_trigger = is_formula_glyph(raw_first)
+        || is_formula_glyph(trimmed_first)
+        || (trimmed_first == Some('-') && !is_numeric_negative);
+    let formula_prefixed = if formula_trigger {
         format!("'{cell}")
     } else {
         cell.to_string()
     };
-    if formula_prefixed.contains([',', '"', '\n', '\r']) {
+    if formula_trigger || formula_prefixed.contains([',', ';', '"', '\n', '\r', '\t']) {
         format!("\"{}\"", formula_prefixed.replace('"', "\"\""))
     } else {
         formula_prefixed
@@ -81,7 +104,7 @@ fn csv_escape(cell: &str) -> String {
 /// Returns an error if the operation fails.
 pub async fn export_batch(
     Json(request): Json<BatchExportRequest>,
-) -> Result<impl IntoResponse, StatusCode> {
+) -> Result<axum::response::Response, StatusCode> {
     if request.experiment_ids.is_empty()
         || request.experiment_ids.len() > MAX_BATCH_EXPORT_IDS
         || request
@@ -107,11 +130,21 @@ pub async fn export_batch(
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "application/json")],
                 json,
-            ))
+            )
+                .into_response())
         }
         ExportFormat::Csv => {
             let csv = generate_batch_csv(&combined_data);
-            Ok((StatusCode::OK, [(header::CONTENT_TYPE, "text/csv")], csv))
+            Ok((
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::CONTENT_SECURITY_POLICY, "default-src 'none'"),
+                ],
+                csv,
+            )
+                .into_response())
         }
         ExportFormat::Parquet => Err(StatusCode::NOT_IMPLEMENTED),
     }
@@ -153,7 +186,7 @@ pub async fn list_export_formats() -> Json<serde_json::Value> {
 fn export_csv(
     data: &[MetricRow],
     query: &ExportQuery,
-) -> (StatusCode, [(header::HeaderName, &'static str); 1], String) {
+) -> (StatusCode, [(header::HeaderName, &'static str); 3], String) {
     let mut csv = String::from("timestamp,metric,value,agent_id\n");
 
     for row in data {
@@ -184,7 +217,15 @@ fn export_csv(
         ));
     }
 
-    (StatusCode::OK, [(header::CONTENT_TYPE, "text/csv")], csv)
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'"),
+        ],
+        csv,
+    )
 }
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -378,5 +419,19 @@ mod tests {
         let formats = response.0["formats"].as_array().unwrap();
         assert!(!formats.is_empty());
         assert_eq!(formats[0]["id"], "csv");
+    }
+
+    #[test]
+    fn test_csv_escape_cwe1236_and_numeric_negatives() {
+        assert_eq!(csv_escape("=SUM(A1:A2)"), "\"'=SUM(A1:A2)\"");
+        assert_eq!(csv_escape(" =1+1"), "\"' =1+1\"");
+        assert_eq!(csv_escape("alice;=1+1"), "\"alice;=1+1\"");
+        assert_eq!(csv_escape("+cmd"), "\"'+cmd\"");
+        assert_eq!(csv_escape("@SUM(1,1)"), "\"'@SUM(1,1)\"");
+        assert_eq!(csv_escape("\t=1+1"), "\"'\t=1+1\"");
+        assert_eq!(csv_escape("-1+1"), "\"'-1+1\"");
+        assert_eq!(csv_escape("-0.42"), "-0.42");
+        assert_eq!(csv_escape(" -0.42"), " -0.42");
+        assert_eq!(csv_escape("\u{FF1D}1+1"), "\"'\u{FF1D}1+1\"");
     }
 }

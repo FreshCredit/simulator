@@ -75,6 +75,7 @@ pub(crate) fn compute_correlation_single(x: &[f32], y: &[f32]) -> f32 {
 /// # Errors
 ///
 /// Returns an error if the operation fails.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compute_r2(actual: &[f32], predicted: &[f32]) -> Option<f32> {
     if actual.len() != predicted.len() || actual.is_empty() {
         return None;
@@ -96,10 +97,15 @@ pub(crate) fn compute_r2(actual: &[f32], predicted: &[f32]) -> Option<f32> {
 
     let ss_tot: f32 = clean.iter().map(|(a, _)| (a - mean_actual).powi(2)).sum();
     let ss_res: f32 = clean.iter().map(|(a, p)| (a - p).powi(2)).sum();
+    let max_sq: f32 = clean
+        .iter()
+        .map(|&(a, p)| (a * a).max(p * p))
+        .fold(0.0f32, f32::max);
+    let tol = (n * f32::EPSILON * max_sq).max(f32::MIN_POSITIVE);
 
-    if ss_tot > 1e-12 && ss_tot.is_finite() && ss_res.is_finite() {
-        Some((1.0 - ss_res / ss_tot).clamp(0.0f32, 1.0f32))
-    } else if ss_res <= 1e-12 {
+    if ss_tot > tol && ss_tot.is_finite() && ss_res.is_finite() {
+        Some((1.0 - ss_res / ss_tot).min(1.0))
+    } else if ss_res <= tol && ss_res.is_finite() {
         Some(1.0)
     } else {
         Some(0.0)
@@ -136,10 +142,15 @@ pub(crate) fn compute_r2_f64(actual: &[f64], predicted: &[f64]) -> Option<f64> {
     let mean_actual = clean.iter().map(|(a, _)| a).sum::<f64>() / n;
     let ss_tot: f64 = clean.iter().map(|(a, _)| (a - mean_actual).powi(2)).sum();
     let ss_res: f64 = clean.iter().map(|(a, p)| (a - p).powi(2)).sum();
+    let max_sq: f64 = clean
+        .iter()
+        .map(|&(a, p)| (a * a).max(p * p))
+        .fold(0.0f64, f64::max);
+    let tol = (n * f64::EPSILON * max_sq).max(f64::MIN_POSITIVE);
 
-    if ss_tot > 1e-12 && ss_tot.is_finite() && ss_res.is_finite() {
-        Some((1.0 - ss_res / ss_tot).clamp(0.0, 1.0))
-    } else if ss_res <= 1e-12 {
+    if ss_tot > tol && ss_tot.is_finite() && ss_res.is_finite() {
+        Some((1.0 - ss_res / ss_tot).min(1.0))
+    } else if ss_res <= tol && ss_res.is_finite() {
         Some(1.0)
     } else {
         Some(0.0)
@@ -215,5 +226,24 @@ mod tests {
 
         let m = mean_f32(&[1.0, f32::NAN, 3.0, f32::INFINITY]);
         assert_eq!(m, 2.0);
+    }
+
+    #[test]
+    fn test_compute_r2_micro_scale_and_negative_out_of_sample() {
+        let actual = [1.0e-8_f32, 2.0e-8, 3.0e-8];
+        let zero_pred = [0.0_f32, 0.0, 0.0];
+        let r2 = compute_r2(&actual, &zero_pred).unwrap();
+        assert!(
+            (r2 + 6.0).abs() < 1e-4,
+            "micro-scale zero prediction must return honest R^2=-6.0, not 1.0; got {r2}"
+        );
+
+        let actual64 = [1.0e-9_f64, 2.0e-9, 3.0e-9];
+        let zero_pred64 = [0.0_f64, 0.0, 0.0];
+        let r2_64 = compute_r2_f64(&actual64, &zero_pred64).unwrap();
+        assert!(
+            (r2_64 + 6.0).abs() < 1e-9,
+            "f64 micro-scale zero prediction must return honest R^2=-6.0; got {r2_64}"
+        );
     }
 }

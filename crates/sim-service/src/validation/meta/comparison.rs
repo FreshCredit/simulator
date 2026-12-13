@@ -5,20 +5,24 @@ use super::dist::{normal_cdf, z_critical};
 use super::types::*;
 
 #[inline]
-fn compute_comparison_stats(diff: f64, diff_se: f64) -> ComparisonStats {
+fn compute_comparison_stats(diff: f64, diff_se: f64, confidence_level: f64) -> ComparisonStats {
     let diff = if diff.is_finite() { diff } else { 0.0 };
     let diff_se = if diff_se.is_finite() && diff_se > 0.0 {
         diff_se
     } else {
         0.0
     };
-    let z_score = if diff_se > 1e-12 { diff / diff_se } else { 0.0 };
-    let p_value = if diff_se > 1e-12 {
+    let z_score = if diff_se > f64::MIN_POSITIVE {
+        diff / diff_se
+    } else {
+        0.0
+    };
+    let p_value = if diff_se > f64::MIN_POSITIVE {
         (2.0 * (1.0 - normal_cdf(z_score.abs()))).clamp(0.0, 1.0)
     } else {
         1.0
     };
-    let z_crit = z_critical(0.95);
+    let z_crit = z_critical(confidence_level);
     ComparisonStats {
         effect_difference: diff,
         difference_se: diff_se,
@@ -29,21 +33,27 @@ fn compute_comparison_stats(diff: f64, diff_se: f64) -> ComparisonStats {
 }
 
 #[inline]
-fn check_prediction_interval(emp_effect: f64, sim_meta: &MetaAnalysisResult) -> bool {
+fn check_prediction_interval(
+    emp_effect: f64,
+    sim_meta: &MetaAnalysisResult,
+    confidence_level: f64,
+) -> bool {
     if let Some((pi_lower, pi_upper)) = sim_meta.prediction_interval {
         emp_effect >= pi_lower && emp_effect <= pi_upper
     } else {
-        let pi_lower = sim_meta.pooled_effect - 1.96 * sim_meta.pooled_se;
-        let pi_upper = sim_meta.pooled_effect + 1.96 * sim_meta.pooled_se;
+        let z_crit = z_critical(confidence_level);
+        let pi_se = sim_meta.pooled_se.hypot(sim_meta.heterogeneity.tau);
+        let pi_lower = sim_meta.pooled_effect - z_crit * pi_se;
+        let pi_upper = sim_meta.pooled_effect + z_crit * pi_se;
         emp_effect >= pi_lower && emp_effect <= pi_upper
     }
 }
 
 #[inline]
 fn evaluate_agreement_level(diff: f64, diff_se: f64) -> AgreementLevel {
-    let sd_diff = if diff_se > 0.0 {
+    let sd_diff = if diff_se > f64::MIN_POSITIVE {
         diff.abs() / diff_se
-    } else if diff.abs() < 1e-12 {
+    } else if diff.abs() <= f64::MIN_POSITIVE {
         0.0
     } else {
         f64::INFINITY
@@ -74,8 +84,13 @@ fn compute_ci_overlap(emp_ci: (f64, f64), sim_ci: (f64, f64)) -> f64 {
     } else {
         0.0
     };
+    let max_abs = emp_min
+        .abs()
+        .max(emp_max.abs())
+        .max(sim_min.abs())
+        .max(sim_max.abs());
     let max_range = emp_max.max(sim_max) - emp_min.min(sim_min);
-    if max_range > 1e-12 {
+    if max_range > (max_abs * f64::EPSILON * 16.0).max(f64::MIN_POSITIVE) {
         (100.0 * overlap / max_range).clamp(0.0, 100.0)
     } else {
         0.0
@@ -94,8 +109,14 @@ pub fn compare_simulation_empirical(
 
     let diff = empirical_meta.pooled_effect - simulation_meta.pooled_effect;
     let diff_se = empirical_meta.pooled_se.hypot(simulation_meta.pooled_se);
-    let comparison = compute_comparison_stats(diff, diff_se);
-    let in_pi = check_prediction_interval(empirical_meta.pooled_effect, &simulation_meta);
+    let conf_level = if analyzer.config().confidence_level.is_finite() {
+        analyzer.config().confidence_level
+    } else {
+        0.95
+    };
+    let comparison = compute_comparison_stats(diff, diff_se, conf_level);
+    let in_pi =
+        check_prediction_interval(empirical_meta.pooled_effect, &simulation_meta, conf_level);
     let agreement = evaluate_agreement_level(diff, diff_se);
     let ci_overlap_percent = compute_ci_overlap(
         empirical_meta.confidence_interval,

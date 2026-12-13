@@ -30,6 +30,18 @@ pub(super) struct OlsFit {
 #[allow(clippy::needless_range_loop)]
 fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
     let n = b.len();
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    let max_entry = a
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    if !max_entry.is_finite() || max_entry <= 0.0 {
+        return None;
+    }
+    let piv_tol = max_entry * (n as f64) * f64::EPSILON * 1024.0;
     for i in 0..n {
         let mut max_row = i;
         for k in (i + 1)..n {
@@ -37,14 +49,14 @@ fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>
                 max_row = k;
             }
         }
-        if a[max_row][i].abs() < 1e-12 {
+        if !a[max_row][i].is_finite() || a[max_row][i].abs() <= piv_tol {
             return None;
         }
         a.swap(i, max_row);
         b.swap(i, max_row);
 
         let pivot = a[i][i];
-        if !pivot.is_finite() || pivot.abs() < 1e-12 {
+        if !pivot.is_finite() || pivot.abs() <= piv_tol {
             return None;
         }
         for k in i..n {
@@ -72,6 +84,7 @@ fn apply_householder_column(
     col: usize,
     t: usize,
     k: usize,
+    rank_tol: f64,
 ) -> Option<()> {
     debug_assert!(col < k && col < t, "column within matrix dimensions");
     let mut norm_sq = 0.0;
@@ -79,7 +92,7 @@ fn apply_householder_column(
         norm_sq += r_mat[row][col] * r_mat[row][col];
     }
     let norm = norm_sq.sqrt();
-    if !norm.is_finite() || norm < 1e-12 {
+    if !norm.is_finite() || norm <= rank_tol {
         return None;
     }
     let sign = if r_mat[col][col] >= 0.0 { 1.0 } else { -1.0 };
@@ -111,6 +124,23 @@ fn apply_householder_column(
 }
 
 #[allow(clippy::needless_range_loop)]
+fn column_l2_norms(x_mat: &[Vec<f64>], t: usize, k: usize) -> Option<Vec<f64>> {
+    let mut col_norms = vec![0.0_f64; k];
+    for j in 0..k {
+        let mut ss = 0.0_f64;
+        for i in 0..t {
+            ss += x_mat[i][j] * x_mat[i][j];
+        }
+        let norm = ss.sqrt();
+        if !norm.is_finite() || norm <= 0.0 {
+            return None;
+        }
+        col_norms[j] = norm;
+    }
+    Some(col_norms)
+}
+
+#[allow(clippy::needless_range_loop)]
 fn fit_ols_qr(y: &[f64], x_mat: &[Vec<f64>]) -> Option<Vec<f64>> {
     let t = y.len();
     let k = x_mat[0].len();
@@ -118,17 +148,23 @@ fn fit_ols_qr(y: &[f64], x_mat: &[Vec<f64>]) -> Option<Vec<f64>> {
     if t < k || k == 0 {
         return None;
     }
-    let mut r_mat: Vec<Vec<f64>> = x_mat.to_vec();
+    // Column equilibration: scale every column to unit L2 norm so rank detection
+    // and back-substitution are strictly scale-equivariant across arbitrary units.
+    let col_norms = column_l2_norms(x_mat, t, k)?;
+    let mut r_mat: Vec<Vec<f64>> = (0..t)
+        .map(|i| (0..k).map(|j| x_mat[i][j] / col_norms[j]).collect())
+        .collect();
     let mut qty: Vec<f64> = y.to_vec();
+    let rank_tol = (t.max(k) as f64) * f64::EPSILON * 1024.0;
 
     for col in 0..k {
-        apply_householder_column(&mut r_mat, &mut qty, col, t, k)?;
+        apply_householder_column(&mut r_mat, &mut qty, col, t, k, rank_tol)?;
     }
 
     let mut params = vec![0.0; k];
     for i in (0..k).rev() {
         let diag = r_mat[i][i];
-        if !diag.is_finite() || diag.abs() < 1e-12 {
+        if !diag.is_finite() || diag.abs() <= rank_tol {
             return None;
         }
         let mut sum = qty[i];
@@ -137,27 +173,39 @@ fn fit_ols_qr(y: &[f64], x_mat: &[Vec<f64>]) -> Option<Vec<f64>> {
         }
         params[i] = sum / diag;
     }
+    for j in 0..k {
+        params[j] /= col_norms[j];
+    }
     params.iter().all(|p| p.is_finite()).then_some(params)
 }
 
 #[allow(clippy::needless_range_loop)]
 fn fit_ols_ridge(y: &[f64], x_mat: &[Vec<f64>], t: usize, k: usize) -> Option<Vec<f64>> {
+    if t == 0 || k == 0 {
+        return None;
+    }
+    let col_scales = column_l2_norms(x_mat, t, k)?;
     let mut xtx = vec![vec![0.0f64; k]; k];
     let mut xty = vec![0.0f64; k];
     for i in 0..t {
         for r in 0..k {
-            xty[r] += x_mat[i][r] * y[i];
+            let sr = x_mat[i][r] / col_scales[r];
+            xty[r] += sr * y[i];
             for c in 0..k {
-                xtx[r][c] += x_mat[i][r] * x_mat[i][c];
+                xtx[r][c] += sr * (x_mat[i][c] / col_scales[c]);
             }
         }
     }
-    let avg_diag = (0..k).map(|i| xtx[i][i]).sum::<f64>() / (k.max(1) as f64);
-    let ridge_lambda = 1e-10 * avg_diag.max(1e-30);
-    for (i, row) in xtx.iter_mut().enumerate().take(k) {
-        row[i] += ridge_lambda;
+    // Diagonal equilibration ensures intercept (col 0) is unpenalized and
+    // micro-scale covariates receive strictly proportional 1e-10 relative ridge.
+    for j in 1..k {
+        xtx[j][j] += 1e-10 * xtx[j][j].max(f64::MIN_POSITIVE);
     }
-    solve_linear_system(xtx, xty)
+    let mut params = solve_linear_system(xtx, xty)?;
+    for j in 0..k {
+        params[j] /= col_scales[j];
+    }
+    params.iter().all(|p| p.is_finite()).then_some(params)
 }
 
 fn eval_ols_rss(y: &[f64], x_mat: &[Vec<f64>], params: Vec<f64>) -> Option<OlsFit> {
@@ -312,8 +360,10 @@ fn eval_granger_f_test(
     // preserving power on delayed-lag drivers.
     let (rss_r_norm, rss_u_norm, df2) =
         if let Some((ty_y, ty_r, ty_u)) = build_toda_yamamoto_design(x_norm, y_norm, p) {
-            if let Some((ty_fit_r, ty_fit_u)) =
-                fit_ols_pair(&ty_y, &ty_r, &ty_u).filter(|(r, _)| r.rss > 1e-8)
+            let ty_mean = ty_y.iter().sum::<f64>() / (ty_y.len() as f64);
+            let ty_y_tss: f64 = ty_y.iter().map(|&v| (v - ty_mean).powi(2)).sum();
+            if let Some((ty_fit_r, ty_fit_u)) = fit_ols_pair(&ty_y, &ty_r, &ty_u)
+                .filter(|(r, _)| r.rss > 1e-8 * ty_y_tss.max(f64::MIN_POSITIVE))
             {
                 let d2 = (ty_y.len() - (2 * p + 3)) as f64;
                 (ty_fit_r.rss, ty_fit_u.rss.min(ty_fit_r.rss), d2)
@@ -337,8 +387,9 @@ fn eval_granger_f_test(
     let df1 = p as f64;
     let rss_u = rss_u_norm * y_scale_sq;
     let rss_r = rss_r_norm * y_scale_sq;
-    if rss_u_norm <= 1e-12 {
-        return Some(if rss_r_norm > 1e-10 {
+    let rss_tol = f64::EPSILON * 1024.0 * rss_r_norm.max(1.0);
+    if rss_u_norm <= rss_tol {
+        return Some(if rss_r_norm > rss_tol {
             GrangerCausalityResult {
                 lag_order: p,
                 f_statistic: 999.0,
@@ -443,7 +494,7 @@ pub fn test_granger_causality(
             continue;
         };
         let num_params = (2 * p + 1) as f64;
-        let bic = (t_eff as f64) * (fit_u.rss.max(1e-12) / t_eff as f64).ln()
+        let bic = (t_eff as f64) * (fit_u.rss / t_eff as f64).max(f64::MIN_POSITIVE).ln()
             + num_params * (t_eff as f64).ln();
 
         if best.as_ref().is_none_or(|b| bic < b.1) {
@@ -461,4 +512,64 @@ pub fn test_granger_causality(
         best_t_eff,
         spread_y * spread_y,
     )
+}
+
+#[cfg(test)]
+mod scale_equivariance_tests {
+    use super::*;
+
+    #[test]
+    fn test_wetlab_ols_qr_and_ridge_micro_scale_equivariance() {
+        // y = 2.0 + 3.0 * x1 - 5.0 * x2 evaluated at unit scale vs 1e-12 micro-scale
+        let n = 40;
+        let x_unit: Vec<Vec<f64>> = (0..n)
+            .map(|i| {
+                let t = i as f64;
+                vec![1.0, (t * 0.3).sin(), (t * 0.7).cos()]
+            })
+            .collect();
+        let y: Vec<f64> = x_unit
+            .iter()
+            .map(|r| 2.0 + 3.0 * r[1] - 5.0 * r[2])
+            .collect();
+
+        let scale = 1.0e-12_f64;
+        let x_micro: Vec<Vec<f64>> = x_unit
+            .iter()
+            .map(|r| vec![r[0], r[1] * scale, r[2] * scale])
+            .collect();
+
+        let fit_u = fit_ols(&y, &x_unit).unwrap();
+        let fit_m = fit_ols(&y, &x_micro).unwrap();
+        assert!((fit_m.params[0] - fit_u.params[0]).abs() < 1e-9);
+        assert!(
+            ((fit_m.params[1] * scale) - fit_u.params[1]).abs() < 1e-8,
+            "QR micro-scale slope mismatch: {} vs {}",
+            fit_m.params[1] * scale,
+            fit_u.params[1]
+        );
+        assert!(((fit_m.params[2] * scale) - fit_u.params[2]).abs() < 1e-8);
+
+        // Collinear Ridge must preserve intercept (unpenalized) and scale slopes cleanly
+        let x_col_micro: Vec<Vec<f64>> = (0..n)
+            .map(|i| {
+                let v = ((i as f64) * 0.3).sin() * scale;
+                vec![1.0, v, v]
+            })
+            .collect();
+        let y_col: Vec<f64> = (0..n)
+            .map(|i| 4.5 + 2.0 * ((i as f64) * 0.3).sin())
+            .collect();
+        let ridge = fit_ols_ridge(&y_col, &x_col_micro, n, 3).unwrap();
+        assert!(
+            (ridge[0] - 4.5).abs() < 1e-4,
+            "Intercept must remain unpenalized under micro-scale Ridge, got {}",
+            ridge[0]
+        );
+        let sum_scaled = (ridge[1] + ridge[2]) * scale;
+        assert!(
+            (sum_scaled - 2.0).abs() < 1e-4,
+            "Micro-scale Ridge slope sum must equal 2.0, got {sum_scaled}"
+        );
+    }
 }

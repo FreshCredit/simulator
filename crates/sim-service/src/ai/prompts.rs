@@ -81,11 +81,11 @@ impl SimulationPromptBuilder {
         let avg_trade: f64 =
             metrics.iter().map(|m| m.trade_volume as f64).sum::<f64>() / count as f64;
 
+        // TAG: surface=simulation owner=research-team rule=SIM-001
         format!(
             "Please analyze this Agent Society Simulation metrics data:\n\n\
             **Metrics Summary**\n\
             - Time span: ticks {} to {} ({} ticks)\n\
-            // TAG: surface=simulation owner=research-team rule=SIM-001
             - Initial agents: {}\n\
             - Final agents: {}\n\n\
             **Averages Over Time**\n\

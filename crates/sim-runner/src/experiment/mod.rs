@@ -6,6 +6,13 @@ use sim_core::Simulation;
 
 mod export;
 mod extractors;
+mod extractors_baylor;
+mod extractors_bio;
+mod extractors_cloaking;
+mod extractors_docas;
+mod extractors_social;
+mod extractors_tfp;
+mod extractors_weather;
 pub(crate) mod stats;
 pub mod types;
 
@@ -155,4 +162,65 @@ impl ExperimentRunner {
 pub fn run_experiment(exp_type: ExperimentType) -> Result<ExperimentResult, ExperimentError> {
     let config = ExperimentConfig::for_experiment(exp_type);
     ExperimentRunner::run(&config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_null_calibration_and_toggles_enabled() {
+        let ling = ExperimentConfig::for_experiment(ExperimentType::SemanticDrift);
+        assert!(ling.toggles.language_enabled && ling.toggles.docas_enabled);
+        let pde = ExperimentConfig::for_experiment(ExperimentType::Pde4bLambdaCorrelation);
+        assert!(pde.toggles.genome_enabled && pde.toggles.docas_enabled);
+
+        // Under an empty/null simulation, extractors must not fabricate passing constants.
+        let sim = Simulation::new_default();
+        let sem_net = ExperimentRunner::extract_metrics(&sim, &ExperimentType::SemanticNetwork);
+        assert_eq!(sem_net.get("trust_centrality").copied(), Some(0.0));
+        let phil =
+            ExperimentRunner::extract_metrics(&sim, &ExperimentType::PhilosophicalOscillation);
+        assert_eq!(phil.get("oscillation_period").copied(), Some(0.0));
+        let drift = ExperimentRunner::extract_metrics(&sim, &ExperimentType::SemanticDrift);
+        assert_eq!(drift.get("drift_r2").copied(), Some(0.0));
+        let weather = ExperimentRunner::extract_metrics(&sim, &ExperimentType::SimD17WeatherGating);
+        assert_eq!(weather.get("winter_erosion_pct").copied(), Some(0.0));
+    }
+
+    #[test]
+    fn test_compute_summary_bessel_std_midpoint_median_and_student_t_ci() {
+        let reps: Vec<ReplicationResult> = [1.0_f64, 2.0, 3.0, 4.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let mut m = HashMap::new();
+                m.insert("x".to_string(), v);
+                ReplicationResult {
+                    rep_id: i,
+                    seed: 42 + i as u64,
+                    metrics: m,
+                    duration_ms: 1,
+                    success: true,
+                    error: None,
+                }
+            })
+            .collect();
+
+        let summary = ExperimentRunner::compute_summary(&reps);
+        assert_eq!(summary.means.get("x").copied(), Some(2.5));
+        assert_eq!(summary.medians.get("x").copied(), Some(2.5));
+        // Sample variance = ((1.5^2 + 0.5^2) * 2) / 3 = 5 / 3
+        let expected_std = (5.0_f64 / 3.0).sqrt();
+        assert!((summary.stds["x"] - expected_std).abs() < 1e-12);
+
+        let crit = AcceptanceCriterion::in_range("x", 0.0, 5.0, "bounded");
+        let val = ExperimentRunner::validate(&summary, &[crit]);
+        let (lo, hi) = val.confidence_intervals["x"];
+        let t_3 = crate::stats::student_t_975_crit(3);
+        let expected_half = t_3 * expected_std / 2.0;
+        assert!((lo - (2.5 - expected_half)).abs() < 1e-12);
+        assert!((hi - (2.5 + expected_half)).abs() < 1e-12);
+    }
 }

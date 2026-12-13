@@ -26,6 +26,18 @@ mod tests {
         assert!((values[2] - 100.0).abs() < 1e-10);
         // Middle value should be ~10 (geometric mean)
         assert!((values[1] - 10.0).abs() < 0.1);
+
+        // Micro-scale logarithmic sweep must not clamp to 1e-12
+        let micro = SweepRunner::log_values(1e-18, 1e-15, 4);
+        assert_eq!(micro.len(), 4);
+        assert!((micro[0] - 1e-18).abs() < 1e-30);
+        assert!((micro[1] - 1e-17).abs() < 1e-26);
+        assert!((micro[2] - 1e-16).abs() < 1e-25);
+        assert!((micro[3] - 1e-15).abs() < 1e-27);
+
+        // Equal bounds return exact constant values without artificial +1e-12 inflation
+        let constant = SweepRunner::log_values(1e-18, 1e-18, 3);
+        assert_eq!(constant, vec![1e-18, 1e-18, 1e-18]);
     }
 
     #[test]

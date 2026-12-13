@@ -573,3 +573,63 @@ fn test_folded_rank_rhat_catches_equal_mean_scale_mismatch_and_cauchy_ties() {
     let (rhat_ties, ess_ties) = split_r_hat_and_ess(&[tie_c1, tie_c2]);
     assert!(rhat_ties.is_finite() && ess_ties >= 1.0);
 }
+
+#[test]
+fn test_bic_scale_invariance_picomolar_gaussian() {
+    let validator = BayesianValidator::default();
+    let model = BayesianModel {
+        name: "picomolar".to_string(),
+        parameters: vec![
+            Parameter {
+                name: "mu".to_string(),
+                prior_mean: 2e-9,
+                prior_std: 1e-9,
+                posterior_mean: None,
+                posterior_std: None,
+            },
+            Parameter {
+                name: "sigma".to_string(),
+                prior_mean: 1e-9,
+                prior_std: 5e-10,
+                posterior_mean: None,
+                posterior_std: None,
+            },
+        ],
+        likelihood: LikelihoodFunction::Gaussian,
+        prior: PriorDistribution::Gaussian,
+    };
+    let data: Vec<f64> = vec![1e-9, 2e-9, 3e-9, 2e-9];
+    let exact_sd = (data.iter().map(|&x| (x - 2e-9).powi(2)).sum::<f64>() / 4.0).sqrt();
+    let exact_ll = validator.log_likelihood(&[2e-9, exact_sd], &data, &model);
+    let expected_bic = -2.0 * exact_ll + 2.0 * (4.0_f64).ln();
+    assert!(
+        (validator.bic(&model, &data) - expected_bic).abs() < 1e-9,
+        "Picomolar Gaussian BIC must not clamp sigma MLE to 1e-5"
+    );
+}
+
+#[test]
+fn test_split_r_hat_and_geyer_ess_scale_equivariant_at_femtomolar() {
+    let base_c1: Vec<f64> = (0..120)
+        .map(|i| 1.0 + 0.05 * ((i as f64) * 0.7).sin())
+        .collect();
+    let base_c2: Vec<f64> = (0..120)
+        .map(|i| 1.0 + 0.05 * ((i as f64) * 0.9).cos())
+        .collect();
+    let micro_c1: Vec<f64> = base_c1.iter().map(|v| v * 1e-15).collect();
+    let micro_c2: Vec<f64> = base_c2.iter().map(|v| v * 1e-15).collect();
+    let (r_base, e_base) = split_r_hat_and_ess(&[base_c1.clone(), base_c2]);
+    let (r_micro, e_micro) = split_r_hat_and_ess(&[micro_c1.clone(), micro_c2]);
+    assert!((r_base - r_micro).abs() < 1e-9);
+    assert!((e_base - e_micro).abs() < 1e-9);
+
+    let mean_b = base_c1.iter().sum::<f64>() / (base_c1.len() as f64);
+    let var_b =
+        base_c1.iter().map(|&x| (x - mean_b).powi(2)).sum::<f64>() / ((base_c1.len() - 1) as f64);
+    let mean_m = micro_c1.iter().sum::<f64>() / (micro_c1.len() as f64);
+    let var_m =
+        micro_c1.iter().map(|&x| (x - mean_m).powi(2)).sum::<f64>() / ((micro_c1.len() - 1) as f64);
+    let ess_b = geyer_ips_ess(&base_c1, mean_b, var_b);
+    let ess_m = geyer_ips_ess(&micro_c1, mean_m, var_m);
+    assert!(ess_m > 10.0 && (ess_b - ess_m).abs() < 1e-9);
+}

@@ -169,19 +169,25 @@ impl HypothesisGenerator {
         self.generate_from_correlations_with_n(correlations, tick, n)
     }
 
-    /// Exact two-tailed Student-$t$ p-value for Pearson correlation $r$ at sample size $n \ge 4$ via $T^2 \sim F(1, n-2)$.
+    /// Exact two-tailed Student-$t$ p-value in `f64` for Pearson correlation $r$ at sample size $n \ge 4$.
     #[must_use]
-    pub fn correlation_p_value(r: f32, n: usize) -> f32 {
+    pub fn correlation_p_value_f64(r: f64, n: usize) -> f64 {
         if !r.is_finite() || n < 4 {
             return 1.0;
         }
-        let r_abs = f64::from(r.abs()).min(0.999_999_9);
-        if r_abs >= 0.999_999 {
+        let r_abs = r.abs();
+        if r_abs >= 1.0 - 1e-15 {
             return 0.0;
         }
         let df = (n - 2) as f64;
         let t_sq = df * (r_abs * r_abs) / (1.0 - r_abs * r_abs);
-        crate::wetlab_calibration::f_distribution_p_value(t_sq, 1.0, df) as f32
+        crate::wetlab_calibration::f_distribution_p_value(t_sq, 1.0, df)
+    }
+
+    /// Exact two-tailed Student-$t$ p-value for Pearson correlation $r$ at sample size $n \ge 4$ via $T^2 \sim F(1, n-2)$.
+    #[must_use]
+    pub fn correlation_p_value(r: f32, n: usize) -> f32 {
+        Self::correlation_p_value_f64(f64::from(r), n) as f32
     }
 
     /// Generate hypotheses from correlations with sample-size p-values & BH/BY FDR control.
@@ -191,19 +197,26 @@ impl HypothesisGenerator {
         tick: u64,
         sample_size: usize,
     ) -> Vec<Hypothesis> {
-        let valid: Vec<(&String, &String, f32, f32)> = correlations
+        // Selective-inference invariant: compute exact f64 p-values and BH/BY adjusted q-values
+        // across the FULL family of tested finite correlations BEFORE thresholding |r| >= correlation_threshold.
+        let finite_all: Vec<(&String, &String, f32, f64)> = correlations
             .iter()
-            .filter(|(_, _, corr)| {
-                corr.is_finite() && corr.abs() >= self.config.correlation_threshold
+            .filter(|(_, _, corr)| corr.is_finite())
+            .map(|(a, b, corr)| {
+                (
+                    a,
+                    b,
+                    *corr,
+                    Self::correlation_p_value_f64(f64::from(*corr), sample_size),
+                )
             })
-            .map(|(a, b, corr)| (a, b, *corr, Self::correlation_p_value(*corr, sample_size)))
             .collect();
-        let m = valid.len();
+        let m = finite_all.len();
         if m == 0 {
             return Vec::new();
         }
         let q_fdr = f64::from(self.config.fdr_q.clamp(1e-6, 0.99));
-        let p_f64: Vec<f64> = valid.iter().map(|v| f64::from(v.3)).collect();
+        let p_f64: Vec<f64> = finite_all.iter().map(|v| v.3).collect();
         let q_vals_f64: Vec<f64> = if self.config.fdr_arbitrary_dependence {
             crate::wetlab_calibration::benjamini_yekutieli_q_values(&p_f64)
         } else {
@@ -221,10 +234,10 @@ impl HypothesisGenerator {
         order.sort_by(|&a, &b| p_f64[a].total_cmp(&p_f64[b]));
         let mut new_hypotheses = Vec::new();
         for &cand_idx in &order {
-            if q_vals_f64[cand_idx] > q_fdr {
+            let (var_a, var_b, corr, _p) = finite_all[cand_idx];
+            if corr.abs() < self.config.correlation_threshold || q_vals_f64[cand_idx] > q_fdr {
                 continue;
             }
-            let (var_a, var_b, corr, _p) = valid[cand_idx];
             let relationship = if corr > 0.0 {
                 RelationshipType::PositiveCorrelation
             } else {
@@ -473,6 +486,25 @@ mod tests {
         ];
         let hypotheses = generator.generate_from_correlations(&correlations, 0);
         assert!(hypotheses.is_empty());
+    }
+
+    #[test]
+    fn test_selective_inference_fdr_uses_total_tested_family_size() {
+        let mut generator = HypothesisGenerator::new(HypothesisConfig {
+            correlation_threshold: 0.40,
+            fdr_q: 0.05,
+            ..Default::default()
+        });
+        let mut correlations: Vec<(String, String, f32)> = (0..99)
+            .map(|i| (format!("n{i}"), "target".to_string(), 0.05))
+            .collect();
+        // At n=30, r=0.42 has raw p ~ 0.021 (< 0.05 individually, but q = 1.0 under M=100).
+        correlations.push(("spurious".to_string(), "target".to_string(), 0.42));
+        let hypotheses = generator.generate_from_correlations_with_n(&correlations, 0, 30);
+        assert!(
+            hypotheses.is_empty(),
+            "BH FDR must adjust by total tested family M=100 rather than post-filter m=1: {hypotheses:?}"
+        );
     }
 
     #[test]

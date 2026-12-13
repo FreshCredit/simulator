@@ -359,22 +359,61 @@ impl CausalInference {
         a: &str,
         b: &str,
         cond: &str,
-        min_eff: f32,
     ) -> Option<f32> {
-        let (r_ab, r_ac, r_bc) = (
-            Self::get_pair_corr(correlations, a, b),
-            Self::get_pair_corr(correlations, a, cond),
-            Self::get_pair_corr(correlations, b, cond),
-        );
-        let denom = ((1.0 - r_ac * r_ac).max(0.0) * (1.0 - r_bc * r_bc).max(0.0)).sqrt();
+        let r_ab = f64::from(Self::get_pair_corr(correlations, a, b));
+        let r_ac = f64::from(Self::get_pair_corr(correlations, a, cond));
+        let r_bc = f64::from(Self::get_pair_corr(correlations, b, cond));
+        let var_a_c = ((1.0 - r_ac) * (1.0 + r_ac)).max(0.0);
+        let var_b_c = ((1.0 - r_bc) * (1.0 + r_bc)).max(0.0);
+        let denom = (var_a_c * var_b_c).sqrt();
         let num = r_ab - r_ac * r_bc;
-        if denom > 1e-4 {
-            Some((num / denom).clamp(-1.0, 1.0))
-        } else if num.abs() <= min_eff {
+        if denom > 1e-12 {
+            Some(((num / denom).clamp(-1.0, 1.0)) as f32)
+        } else if num.abs() <= 1e-12 {
             Some(0.0)
         } else {
             None
         }
+    }
+
+    fn test_order2_single_neighborhood(
+        &self,
+        vi: &str,
+        vj: &str,
+        nbrs: &[&str],
+        correlations: &HashMap<(String, String), f32>,
+        sample_size: Option<usize>,
+    ) -> Option<(String, String)> {
+        for (a_idx, &z1) in nbrs.iter().enumerate() {
+            let Some(r_ij_z1) = Self::partial_corr_1(correlations, vi, vj, z1) else {
+                continue;
+            };
+            for &z2 in nbrs.iter().skip(a_idx + 1) {
+                let (Some(r_iz2_z1), Some(r_jz2_z1)) = (
+                    Self::partial_corr_1(correlations, vi, z2, z1),
+                    Self::partial_corr_1(correlations, vj, z2, z1),
+                ) else {
+                    continue;
+                };
+                let (r12, r13, r23) =
+                    (f64::from(r_ij_z1), f64::from(r_iz2_z1), f64::from(r_jz2_z1));
+                let var1 = ((1.0 - r13) * (1.0 + r13)).max(0.0);
+                let var2 = ((1.0 - r23) * (1.0 + r23)).max(0.0);
+                let denom = (var1 * var2).sqrt();
+                let num = r12 - r13 * r23;
+                let pr2 = if denom > 1e-12 {
+                    ((num / denom).clamp(-1.0, 1.0)) as f32
+                } else if num.abs() <= 1e-12 {
+                    0.0
+                } else {
+                    continue;
+                };
+                if self.is_independent_corr(pr2, sample_size, 2) {
+                    return Some((z1.to_owned(), z2.to_owned()));
+                }
+            }
+        }
+        None
     }
 
     fn prune_order1_and_2(
@@ -402,7 +441,7 @@ impl CausalInference {
                 nbrs.sort_unstable();
                 nbrs.dedup();
                 for z in nbrs {
-                    if Self::partial_corr_1(correlations, vi, vj, z, self.config.min_effect_size)
+                    if Self::partial_corr_1(correlations, vi, vj, z)
                         .is_some_and(|pr| self.is_independent_corr(pr, sample_size, 1))
                     {
                         if let Some(s) = adj.get_mut(vi) {
@@ -430,70 +469,46 @@ impl CausalInference {
                 if !snap2.get(vi).is_some_and(|s| s.contains(vj)) {
                     continue;
                 }
-                let mut nbrs: Vec<&str> = snap2
+                let nbrs_i: Vec<&str> = snap2
                     .get(vi)
                     .into_iter()
                     .flat_map(|s| s.iter())
-                    .chain(snap2.get(vj).into_iter().flat_map(|s| s.iter()))
                     .filter(|&z| z != vi && z != vj)
                     .map(String::as_str)
                     .collect();
-                nbrs.sort_unstable();
-                nbrs.dedup();
-                'outer_order2: for (a_idx, &z1) in nbrs.iter().enumerate() {
-                    let Some(r_ij_z1) =
-                        Self::partial_corr_1(correlations, vi, vj, z1, self.config.min_effect_size)
-                    else {
-                        continue;
-                    };
-                    for &z2 in nbrs.iter().skip(a_idx + 1) {
-                        let (Some(r_iz2_z1), Some(r_jz2_z1)) = (
-                            Self::partial_corr_1(
-                                correlations,
-                                vi,
-                                z2,
-                                z1,
-                                self.config.min_effect_size,
-                            ),
-                            Self::partial_corr_1(
-                                correlations,
-                                vj,
-                                z2,
-                                z1,
-                                self.config.min_effect_size,
-                            ),
-                        ) else {
-                            continue;
-                        };
-                        let denom = ((1.0 - r_iz2_z1 * r_iz2_z1).max(0.0)
-                            * (1.0 - r_jz2_z1 * r_jz2_z1).max(0.0))
-                        .sqrt();
-                        let num = r_ij_z1 - r_iz2_z1 * r_jz2_z1;
-                        let pr2 = if denom > 1e-4 {
-                            (num / denom).clamp(-1.0, 1.0)
-                        } else if num.abs() <= self.config.min_effect_size {
-                            0.0
-                        } else {
-                            continue;
-                        };
-                        if self.is_independent_corr(pr2, sample_size, 2) {
-                            if let Some(s) = adj.get_mut(vi) {
-                                s.remove(vj);
-                            }
-                            if let Some(s) = adj.get_mut(vj) {
-                                s.remove(vi);
-                            }
-                            sep_sets
-                                .entry((vi.to_owned(), vj.to_owned()))
-                                .or_default()
-                                .extend([z1.to_owned(), z2.to_owned()]);
-                            sep_sets
-                                .entry((vj.to_owned(), vi.to_owned()))
-                                .or_default()
-                                .extend([z1.to_owned(), z2.to_owned()]);
-                            break 'outer_order2;
-                        }
+                let nbrs_j: Vec<&str> = snap2
+                    .get(vj)
+                    .into_iter()
+                    .flat_map(|s| s.iter())
+                    .filter(|&z| z != vi && z != vj)
+                    .map(String::as_str)
+                    .collect();
+                let found_sep = self
+                    .test_order2_single_neighborhood(vi, vj, &nbrs_i, correlations, sample_size)
+                    .or_else(|| {
+                        self.test_order2_single_neighborhood(
+                            vi,
+                            vj,
+                            &nbrs_j,
+                            correlations,
+                            sample_size,
+                        )
+                    });
+                if let Some((z1, z2)) = found_sep {
+                    if let Some(s) = adj.get_mut(vi) {
+                        s.remove(vj);
                     }
+                    if let Some(s) = adj.get_mut(vj) {
+                        s.remove(vi);
+                    }
+                    sep_sets
+                        .entry((vi.to_owned(), vj.to_owned()))
+                        .or_default()
+                        .extend([z1.clone(), z2.clone()]);
+                    sep_sets
+                        .entry((vj.to_owned(), vi.to_owned()))
+                        .or_default()
+                        .extend([z1, z2]);
                 }
             }
         }
@@ -659,6 +674,125 @@ impl CausalInference {
         relationships
     }
 
+    fn fail_causal(intervention_value: f32, method: &str) -> CausalEffect {
+        CausalEffect {
+            intervention_value,
+            estimated_outcome: 0.0,
+            confidence_interval: (0.0, 0.0),
+            method: method.to_string(),
+        }
+    }
+
+    fn collect_backdoor_rows(
+        cause_data: &[f32],
+        effect_data: &[f32],
+        confounders: &[&[f32]],
+    ) -> (Vec<Vec<f64>>, Vec<f64>) {
+        let n_raw = cause_data
+            .len()
+            .min(effect_data.len())
+            .min(confounders.iter().map(|c| c.len()).min().unwrap_or(0));
+        let p = 2 + confounders.len();
+        let mut rows = Vec::with_capacity(n_raw);
+        let mut y_vals = Vec::with_capacity(n_raw);
+        for i in 0..n_raw {
+            let (x, y) = (cause_data[i], effect_data[i]);
+            if !x.is_finite() || !y.is_finite() || confounders.iter().any(|c| !c[i].is_finite()) {
+                continue;
+            }
+            let mut row = Vec::with_capacity(p);
+            row.push(1.0);
+            row.push(f64::from(x));
+            for c in confounders {
+                row.push(f64::from(c[i]));
+            }
+            rows.push(row);
+            y_vals.push(f64::from(y));
+        }
+        (rows, y_vals)
+    }
+
+    fn standardize_backdoor_predictors(
+        rows: &[Vec<f64>],
+        k_pred: usize,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        let n_f = rows.len() as f64;
+        let mut means = vec![0.0_f64; k_pred];
+        let mut max_abs_col = vec![0.0_f64; k_pred];
+        for row in rows {
+            for j in 0..k_pred {
+                let v = row[1 + j];
+                means[j] += v;
+                max_abs_col[j] = max_abs_col[j].max(v.abs());
+            }
+        }
+        for m in &mut means {
+            *m /= n_f;
+        }
+        let mut rms_devs = vec![0.0_f64; k_pred];
+        for row in rows {
+            for j in 0..k_pred {
+                let d = row[1 + j] - means[j];
+                rms_devs[j] += d * d;
+            }
+        }
+        for (j, s) in rms_devs.iter_mut().enumerate() {
+            let rms = (*s / n_f).sqrt();
+            let scale_floor = f64::EPSILON * 1024.0 * max_abs_col[j].max(f64::MIN_POSITIVE);
+            if !rms.is_finite() || rms <= scale_floor {
+                return None;
+            }
+            *s = rms;
+        }
+        Some((means, rms_devs))
+    }
+
+    fn solve_correlation_system(
+        mut corr: Vec<Vec<f64>>,
+        mut cty: Vec<f64>,
+    ) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
+        let k_pred = cty.len();
+        let mut corr_inv = vec![vec![0.0_f64; k_pred]; k_pred];
+        for (i, r) in corr_inv.iter_mut().enumerate() {
+            r[i] = 1.0;
+        }
+        for col in 0..k_pred {
+            let (mut piv, mut best) = (col, corr[col][col].abs());
+            for (r, row) in corr.iter().enumerate().skip(col + 1) {
+                if row[col].abs() > best {
+                    best = row[col].abs();
+                    piv = r;
+                }
+            }
+            if !best.is_finite() || best < 1e-13 {
+                return None;
+            }
+            corr.swap(col, piv);
+            corr_inv.swap(col, piv);
+            cty.swap(col, piv);
+            let diag = corr[col][col];
+            for c in 0..k_pred {
+                corr[col][c] /= diag;
+                corr_inv[col][c] /= diag;
+            }
+            cty[col] /= diag;
+            for r in 0..k_pred {
+                if r == col {
+                    continue;
+                }
+                let factor = corr[r][col];
+                if factor.abs() > 0.0 {
+                    for c in 0..k_pred {
+                        corr[r][c] -= factor * corr[col][c];
+                        corr_inv[r][c] -= factor * corr_inv[col][c];
+                    }
+                    cty[r] -= factor * cty[col];
+                }
+            }
+        }
+        Some((cty, corr_inv))
+    }
+
     /// Estimate causal effect using Pearl backdoor covariate adjustment over confounders $Z$
     /// (`E[Y | do(X = x)] = E_Z[E[Y | X = x, Z]]`), or unadjusted bivariate OLS when `confounders` is empty.
     #[must_use]
@@ -684,148 +818,70 @@ impl CausalInference {
             }
             return eff;
         }
-        let n_raw = cause_data
-            .len()
-            .min(effect_data.len())
-            .min(confounders.iter().map(|c| c.len()).min().unwrap_or(0));
-        let p = 2 + confounders.len(); // [1, X, Z_1, ..., Z_k]
-        let mut rows: Vec<Vec<f64>> = Vec::with_capacity(n_raw);
-        let mut y_vals: Vec<f64> = Vec::with_capacity(n_raw);
-        for i in 0..n_raw {
-            let x = cause_data[i];
-            let y = effect_data[i];
-            if !x.is_finite() || !y.is_finite() || confounders.iter().any(|c| !c[i].is_finite()) {
-                continue;
-            }
-            let mut row = Vec::with_capacity(p);
-            row.push(1.0);
-            row.push(f64::from(x));
-            for c in confounders {
-                row.push(f64::from(c[i]));
-            }
-            rows.push(row);
-            y_vals.push(f64::from(y));
-        }
+        let p = 2 + confounders.len();
+        let (rows, y_vals) = Self::collect_backdoor_rows(cause_data, effect_data, confounders);
         let n = rows.len();
         if n <= p {
-            return CausalEffect {
-                intervention_value,
-                estimated_outcome: 0.0,
-                confidence_interval: (0.0, 0.0),
-                method: "insufficient_data".to_string(),
-            };
+            return Self::fail_causal(intervention_value, "insufficient_data");
         }
-
-        // Normal equations (X^T X) beta = X^T y via Gauss-Jordan with partial pivoting
-        let mut xtx = vec![vec![0.0_f64; p]; p];
-        let mut xty = vec![0.0_f64; p];
+        let n_f = n as f64;
+        let k_pred = p - 1;
+        let Some((means, rms_devs)) = Self::standardize_backdoor_predictors(&rows, k_pred) else {
+            return Self::fail_causal(intervention_value, "collinear_backdoor_design");
+        };
+        let mean_y = y_vals.iter().sum::<f64>() / n_f;
+        let mut corr = vec![vec![0.0_f64; k_pred]; k_pred];
+        let mut cty = vec![0.0_f64; k_pred];
         for (row, &y) in rows.iter().zip(&y_vals) {
-            for r in 0..p {
-                xty[r] += row[r] * y;
-                for c in 0..p {
-                    xtx[r][c] += row[r] * row[c];
+            let dy = y - mean_y;
+            for r in 0..k_pred {
+                let ur = (row[1 + r] - means[r]) / rms_devs[r];
+                cty[r] += ur * dy / n_f;
+                for c in 0..k_pred {
+                    let uc = (row[1 + c] - means[c]) / rms_devs[c];
+                    corr[r][c] += ur * uc / n_f;
                 }
             }
         }
-        let mut inv = vec![vec![0.0_f64; p]; p];
-        for (i, r) in inv.iter_mut().enumerate() {
-            r[i] = 1.0;
-        }
-        for col in 0..p {
-            let mut piv = col;
-            let mut best = xtx[col][col].abs();
-            for (r, row) in xtx.iter().enumerate().skip(col + 1) {
-                if row[col].abs() > best {
-                    best = row[col].abs();
-                    piv = r;
-                }
-            }
-            if best < 1e-12 {
-                return CausalEffect {
-                    intervention_value,
-                    estimated_outcome: 0.0,
-                    confidence_interval: (0.0, 0.0),
-                    method: "collinear_backdoor_design".to_string(),
-                };
-            }
-            xtx.swap(col, piv);
-            inv.swap(col, piv);
-            xty.swap(col, piv);
-            let diag = xtx[col][col];
-            for c in 0..p {
-                xtx[col][c] /= diag;
-                inv[col][c] /= diag;
-            }
-            xty[col] /= diag;
-            for r in 0..p {
-                if r == col {
-                    continue;
-                }
-                let factor = xtx[r][col];
-                if factor.abs() > 0.0 {
-                    for c in 0..p {
-                        xtx[r][c] -= factor * xtx[col][c];
-                        inv[r][c] -= factor * inv[col][c];
-                    }
-                    xty[r] -= factor * xty[col];
-                }
-            }
-        }
-
-        let beta = xty;
-        // Positivity / overlap diagnostic: 1 - R^2_{X ~ Z} = 1 / (TSS_X * (X^T X)^{-1}_{1,1})
-        let mean_x = rows.iter().map(|r| r[1]).sum::<f64>() / (n as f64);
-        let tss_x: f64 = rows.iter().map(|r| (r[1] - mean_x).powi(2)).sum();
-        let residual_var_share = if tss_x > 1e-12 && inv[1][1] > 0.0 && inv[1][1].is_finite() {
-            1.0 / (tss_x * inv[1][1])
+        let Some((gamma, corr_inv)) = Self::solve_correlation_system(corr, cty) else {
+            return Self::fail_causal(intervention_value, "collinear_backdoor_design");
+        };
+        // Positivity / overlap diagnostic: 1 - R^2_{X ~ Z} = 1 / R^{-1}_{0,0} (strictly affine-invariant)
+        let residual_var_share = if corr_inv[0][0] > 0.0 && corr_inv[0][0].is_finite() {
+            1.0 / corr_inv[0][0]
         } else {
             0.0
         };
         if residual_var_share < 1e-4 {
-            return CausalEffect {
-                intervention_value,
-                estimated_outcome: 0.0,
-                confidence_interval: (0.0, 0.0),
-                method: "positivity_violation".to_string(),
-            };
+            return Self::fail_causal(intervention_value, "positivity_violation");
         }
-        let mut x_star = vec![0.0_f64; p];
-        x_star[0] = 1.0;
-        x_star[1] = f64::from(intervention_value);
-        let mut mean_z = vec![0.0_f64; confounders.len()];
-        for j in 0..confounders.len() {
-            mean_z[j] = rows.iter().map(|r| r[2 + j]).sum::<f64>() / (n as f64);
-            x_star[2 + j] = mean_z[j];
-        }
-        let est_f64: f64 = x_star.iter().zip(&beta).map(|(a, b)| a * b).sum();
-        let mut sse = 0.0_f64;
-        for (row, &y) in rows.iter().zip(&y_vals) {
-            let pred: f64 = row.iter().zip(&beta).map(|(a, b)| a * b).sum();
-            let err = y - pred;
-            sse += err * err;
-        }
+        let u_interv = (f64::from(intervention_value) - means[0]) / rms_devs[0];
+        let est_f64 = mean_y + gamma[0] * u_interv;
+        let sse: f64 = rows
+            .iter()
+            .zip(&y_vals)
+            .map(|(row, &y)| {
+                let pred = mean_y
+                    + (0..k_pred)
+                        .map(|j| gamma[j] * ((row[1 + j] - means[j]) / rms_devs[j]))
+                        .sum::<f64>();
+                (y - pred).powi(2)
+            })
+            .sum();
         let s2 = sse / ((n - p) as f64).max(1.0);
-        let mut quad = 0.0_f64;
-        for r in 0..p {
-            let mut inner = 0.0_f64;
-            for c in 0..p {
-                inner += inv[r][c] * x_star[c];
-            }
-            quad += x_star[r] * inner;
-        }
-        // Law of Total Variance G-computation term: Var(\hat{\beta}_Z^T \bar{Z}) = (\hat{\beta}_Z^T \hat{\Sigma}_Z \hat{\beta}_Z) / n
-        let mut ssq_z_lin = 0.0_f64;
-        for row in &rows {
-            let mut dz = 0.0_f64;
-            for j in 0..confounders.len() {
-                dz += beta[2 + j] * (row[2 + j] - mean_z[j]);
-            }
-            ssq_z_lin += dz * dz;
-        }
-        let var_z_mean = ssq_z_lin / ((n as f64) * ((n - 1) as f64).max(1.0));
+        let quad = (1.0 / n_f) + (u_interv * u_interv * corr_inv[0][0]) / n_f;
+        let ssq_z_lin: f64 = rows
+            .iter()
+            .map(|row| {
+                (1..k_pred)
+                    .map(|j| gamma[j] * ((row[1 + j] - means[j]) / rms_devs[j]))
+                    .sum::<f64>()
+                    .powi(2)
+            })
+            .sum();
+        let var_z_mean = ssq_z_lin / (n_f * ((n - 1) as f64).max(1.0));
         let t_crit = Self::t_critical_two_tailed(0.05, ((n - p) as f64).max(1.0));
-        let total_var = (s2 * quad.max(0.0)) + var_z_mean.max(0.0);
-        let margin = (t_crit * total_var.sqrt()).max(1e-4) as f32;
+        let margin = (t_crit * ((s2 * quad.max(0.0)) + var_z_mean.max(0.0)).sqrt()) as f32;
         let est = est_f64 as f32;
         CausalEffect {
             intervention_value,
@@ -870,46 +926,50 @@ impl CausalInference {
             };
         }
 
-        let mean_cause = clean_pairs.iter().map(|p| p.0).sum::<f32>() / n as f32;
-        let mean_effect = clean_pairs.iter().map(|p| p.1).sum::<f32>() / n as f32;
+        let n_f = n as f64;
+        let mean_cause = clean_pairs.iter().map(|&(x, _)| f64::from(x)).sum::<f64>() / n_f;
+        let mean_effect = clean_pairs.iter().map(|&(_, y)| f64::from(y)).sum::<f64>() / n_f;
 
-        let mut cov = 0.0f32;
-        let mut var_cause = 0.0f32;
+        let mut cov = 0.0_f64;
+        let mut var_cause = 0.0_f64;
+        let mut max_abs_x = 0.0_f64;
         for &(x, y) in &clean_pairs {
-            let dx = x - mean_cause;
-            let dy = y - mean_effect;
+            let xf = f64::from(x);
+            let yf = f64::from(y);
+            max_abs_x = max_abs_x.max(xf.abs());
+            let dx = xf - mean_cause;
+            let dy = yf - mean_effect;
             cov += dx * dy;
             var_cause += dx * dx;
         }
 
-        // Structural OLS slope beta_1 = Cov(X, Y) / Var(X)
-        let slope = if var_cause.abs() > 1e-12 {
-            cov / var_cause
-        } else {
-            0.0
-        };
+        // Structural OLS slope beta_1 = Cov(X, Y) / Var(X) with scale-relative degeneracy threshold
+        let var_tol = f64::EPSILON * 1024.0 * n_f * max_abs_x.powi(2).max(f64::MIN_POSITIVE);
+        let has_var = var_cause.is_finite() && var_cause > var_tol;
+        let slope = if has_var { cov / var_cause } else { 0.0 };
 
-        let estimated_effect = mean_effect + slope * (intervention_value - mean_cause);
+        let estimated_effect =
+            (mean_effect + slope * (f64::from(intervention_value) - mean_cause)) as f32;
 
-        // Compute OLS residual standard error s_e
-        let mut sse = 0.0f32;
+        // Compute OLS residual standard error s_e in f64
+        let mut sse = 0.0_f64;
         for &(x, y) in &clean_pairs {
-            let pred = mean_effect + slope * (x - mean_cause);
-            let err = y - pred;
+            let pred = mean_effect + slope * (f64::from(x) - mean_cause);
+            let err = f64::from(y) - pred;
             sse += err * err;
         }
-        let df = (n as f32 - 2.0).max(1.0);
+        let df = (n_f - 2.0).max(1.0);
         let s_e = (sse / df).sqrt();
 
-        // Standard error of the mean response at intervention_value
-        let dx_interv = intervention_value - mean_cause;
-        let se_pred = if var_cause > 1e-12 {
-            s_e * (1.0 / n as f32 + (dx_interv * dx_interv) / var_cause).sqrt()
+        // Standard error of the mean response at intervention_value (no arbitrary 1e-4 floor)
+        let dx_interv = f64::from(intervention_value) - mean_cause;
+        let se_pred = if has_var {
+            s_e * (1.0 / n_f + (dx_interv * dx_interv) / var_cause).sqrt()
         } else {
-            s_e / (n as f32).sqrt()
+            s_e / n_f.sqrt()
         };
-        let t_crit = Self::t_critical_two_tailed(0.05, f64::from(df)) as f32;
-        let margin = (t_crit * se_pred).max(1e-4);
+        let t_crit = Self::t_critical_two_tailed(0.05, df);
+        let margin = (t_crit * se_pred) as f32;
 
         CausalEffect {
             intervention_value,
@@ -1006,9 +1066,7 @@ impl CausalInference {
             }
             // Observational v-structure collider guard: marginally near-independent X,Y become correlated given collider C
             if r_xy.abs() <= self.config.min_effect_size {
-                if let Some(pr_xy_c) =
-                    Self::partial_corr_1(correlations, x, y, candidate, self.config.min_effect_size)
-                {
+                if let Some(pr_xy_c) = Self::partial_corr_1(correlations, x, y, candidate) {
                     if pr_xy_c.abs() > threshold.max(r_xy.abs() + 0.15) {
                         continue;
                     }
@@ -1631,5 +1689,111 @@ mod tests {
         let selected =
             inf_graph.identify_confounders("X", "Y", &["C_col".into(), "S_sup".into()], &corr);
         assert_eq!(selected, vec!["S_sup".to_string()]);
+    }
+
+    #[test]
+    fn test_causal_ols_micro_macro_scale_equivariance_and_fwl_projection() {
+        let inf = CausalInference::default();
+        let n = 45;
+        let z_unit: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.23).sin()).collect();
+        let x_unit: Vec<f32> = z_unit
+            .iter()
+            .enumerate()
+            .map(|(i, &zi)| 0.6 * zi + ((i as f32) * 0.61).cos())
+            .collect();
+        let y_unit: Vec<f32> = x_unit
+            .iter()
+            .zip(&z_unit)
+            .enumerate()
+            .map(|(i, (&xi, &zi))| 1.5 + 2.25 * xi - 1.75 * zi + 0.05 * ((i as f32) * 0.91).sin())
+            .collect();
+
+        let eff_u = inf.estimate_causal_effect_adjusted(&x_unit, &y_unit, &[&z_unit], 1.25);
+        assert_eq!(eff_u.method, "backdoor_adjusted_ols");
+
+        for &scale in &[1.0e-10_f32, 1.0e10_f32] {
+            let x_s: Vec<f32> = x_unit.iter().map(|&v| v * scale).collect();
+            let z_s: Vec<f32> = z_unit.iter().map(|&v| v * scale).collect();
+            let y_s: Vec<f32> = y_unit.iter().map(|&v| v * scale).collect();
+            let eff_s = inf.estimate_causal_effect_adjusted(&x_s, &y_s, &[&z_s], 1.25 * scale);
+            assert_eq!(eff_s.method, "backdoor_adjusted_ols");
+            assert!(
+                ((eff_s.estimated_outcome / scale) - eff_u.estimated_outcome).abs() < 1e-4,
+                "Scale {scale} backdoor estimate drifted: {} vs {}",
+                eff_s.estimated_outcome / scale,
+                eff_u.estimated_outcome
+            );
+            let hw_u = 0.5 * (eff_u.confidence_interval.1 - eff_u.confidence_interval.0);
+            let hw_s = 0.5 * (eff_s.confidence_interval.1 - eff_s.confidence_interval.0) / scale;
+            assert!(
+                (hw_s - hw_u).abs() < 1e-4,
+                "Scale {scale} backdoor CI half-width drifted: {hw_s} vs {hw_u}"
+            );
+
+            let biv_u = inf.estimate_causal_effect(&x_unit, &y_unit, 1.25);
+            let biv_s = inf.estimate_causal_effect(&x_s, &y_s, 1.25 * scale);
+            assert!(((biv_s.estimated_outcome / scale) - biv_u.estimated_outcome).abs() < 1e-4);
+            let b_hw_u = 0.5 * (biv_u.confidence_interval.1 - biv_u.confidence_interval.0);
+            let b_hw_s = 0.5 * (biv_s.confidence_interval.1 - biv_s.confidence_interval.0) / scale;
+            assert!((b_hw_s - b_hw_u).abs() < 1e-4);
+        }
+
+        // High-mean / low-variance offset invariance: X' = 1e6 + X, Z' = 1e6 + Z
+        let x_hi: Vec<f32> = x_unit.iter().map(|&v| 1_000_000.0 + v).collect();
+        let z_hi: Vec<f32> = z_unit.iter().map(|&v| 1_000_000.0 + v).collect();
+        let eff_hi = inf.estimate_causal_effect_adjusted(&x_hi, &y_unit, &[&z_hi], 1_000_001.25);
+        assert_eq!(eff_hi.method, "backdoor_adjusted_ols");
+        assert!((eff_hi.estimated_outcome - eff_u.estimated_outcome).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_pc_stable_high_snr_direct_edge_retained_and_order2_single_neighborhood() {
+        // High-SNR confounded direct edge A -> B with C -> A, C -> B:
+        // r(A,C) = 0.999995, r(B,C) = 0.999990, r(A,B) = 0.999992 => true partial corr r(A,B|C) ~ 0.7071
+        let mut inf = CausalInference::new(CausalConfig {
+            min_effect_size: 0.15,
+            significance_threshold: 0.05,
+            max_lag: 3,
+        });
+        let r_ac = 0.999_995_f64;
+        let r_bc = 0.999_990_f64;
+        let true_pr = 0.7071_f64;
+        let r_ab = r_ac * r_bc
+            + true_pr * (((1.0 - r_ac) * (1.0 + r_ac)) * ((1.0 - r_bc) * (1.0 + r_bc))).sqrt();
+        let mut corr = HashMap::new();
+        corr.insert(("A".into(), "C".into()), r_ac as f32);
+        corr.insert(("B".into(), "C".into()), r_bc as f32);
+        corr.insert(("A".into(), "B".into()), r_ab as f32);
+        let g = inf.pc_skeleton(&["A".into(), "B".into(), "C".into()], &corr);
+        assert!(
+            g.edges
+                .iter()
+                .any(|e| (e.from == "A" && e.to == "B") || (e.from == "B" && e.to == "A")),
+            "High-SNR direct causal edge A-B (r(A,B|C)=0.71) must NOT be falsely deleted by dimensional denom cutoff: {:?}",
+            g.edges
+        );
+
+        // Single-neighborhood order-2 d-separation: X <- Z1 -> Y and X <- Z2 -> Y (Z1 _||_ Z2)
+        // r(Z1,X)=r(Z1,Y)=r(Z2,X)=r(Z2,Y)=0.5 => r(X,Y)=0.5;
+        // Order-1 r(X,Y|Z1) = (0.5 - 0.25)/0.75 = 0.333 > 0.15 (survives order-1),
+        // Order-2 r(X,Y|Z1,Z2) = 0.0 (must prune X-Y via Z1,Z2 inside adj(X)\{Y})!
+        let mut corr2 = HashMap::new();
+        for (u, v, r) in [
+            ("X", "Z1", 0.5_f32),
+            ("Y", "Z1", 0.5),
+            ("X", "Z2", 0.5),
+            ("Y", "Z2", 0.5),
+            ("X", "Y", 0.5),
+        ] {
+            corr2.insert((u.into(), v.into()), r);
+        }
+        let g2 = inf.pc_skeleton(&["X".into(), "Y".into(), "Z1".into(), "Z2".into()], &corr2);
+        assert!(
+            !g2.edges
+                .iter()
+                .any(|e| (e.from == "X" && e.to == "Y") || (e.from == "Y" && e.to == "X")),
+            "Order-2 single-neighborhood conditioning {{Z1, Z2}} must prune X-Y: {:?}",
+            g2.edges
+        );
     }
 }

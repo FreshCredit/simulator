@@ -259,13 +259,15 @@ pub async fn list_results(
         .as_ref()
         .map(|t| t.split(',').map(|s| s.trim().to_string()).collect());
 
+    let limit = query.limit.unwrap_or(50).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0);
     let result_query = crate::persistence::result_store::ResultQuery {
         experiment_id: query.experiment_id,
         status: status_filter,
         created_by: query.created_by,
         tags: tags_filter,
-        limit: query.limit.unwrap_or(50),
-        offset: query.offset.unwrap_or(0),
+        limit,
+        offset,
     };
 
     let (results, total) = state.store.list(result_query).await;
@@ -273,8 +275,8 @@ pub async fn list_results(
     Ok(Json(ResultsListResponse {
         results,
         total,
-        offset: query.offset.unwrap_or(0),
-        limit: query.limit.unwrap_or(50),
+        offset,
+        limit,
     }))
 }
 
@@ -450,7 +452,14 @@ pub async fn export_result(
         ExportFormat::Csv => match state.store.export_csv(&result_id).await {
             Ok(csv) => (
                 StatusCode::OK,
-                [(axum::http::header::CONTENT_TYPE, "text/csv")],
+                [
+                    (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                    (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (
+                        axum::http::header::CONTENT_SECURITY_POLICY,
+                        "default-src 'none'",
+                    ),
+                ],
                 csv,
             )
                 .into_response(),

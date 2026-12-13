@@ -138,6 +138,7 @@ impl Experiment for MusicTrustCorrelationExperiment {
         }
 
         // Summary
+        // TAG: surface=simulation owner=research-team rule=SIM-001
         let summary = format!(
             "Music Trust Correlation Experiment (MUSIC-P0-3)\n\
              ================================================\n\
@@ -150,7 +151,6 @@ impl Experiment for MusicTrustCorrelationExperiment {
              \n\
              Mean |r|: {:.3}\n\
              Target: [0.20, 0.40]\n\
-             // TAG: surface=simulation owner=research-team rule=SIM-001
              \n\
              Success Criterion: r ∈ [0.15, 0.50]\n\
              Result: {}\n",

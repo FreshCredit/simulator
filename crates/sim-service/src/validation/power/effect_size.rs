@@ -115,13 +115,21 @@ impl EffectSize for HedgesG {
         // Calculate Cohen's d first
         let cohens_d = CohenD.calculate(data);
 
-        // Apply correction factor
+        // Apply exact Hedges (1981) bias-correction factor J(df) = Gamma(df/2) / (sqrt(df/2) * Gamma((df-1)/2))
         let n1 = data.n1.unwrap_or(1) as f64;
         let n2 = data.n2.unwrap_or(1) as f64;
         let df = n1 + n2 - 2.0;
 
-        if df >= 1.0 {
-            let correction = (1.0 - 3.0 / (4.0 * df - 1.0)).max(0.0);
+        if df > 1.0 {
+            let correction = if df > 1000.0 {
+                1.0 - 3.0 / (4.0 * df - 1.0)
+            } else {
+                let half_df = 0.5 * df;
+                (super::super::meta::dist::log_gamma(half_df)
+                    - 0.5 * half_df.ln()
+                    - super::super::meta::dist::log_gamma(0.5 * (df - 1.0)))
+                .exp()
+            };
             cohens_d * correction
         } else {
             cohens_d
@@ -297,16 +305,17 @@ impl EffectSize for OddsRatio {
             return 1.0;
         }
 
-        // 2x2 contingency table
-        // [a, b]
-        // [c, d]
+        // 2x2 contingency table: exact MLE when all cells > 0; Haldane-Anscombe +0.5 iff any cell == 0
         let a = freq[0][0] as f64;
         let b = freq[0][1] as f64;
         let c = freq[1][0] as f64;
         let d = freq[1][1] as f64;
 
-        // Add 0.5 correction for zero cells
-        (a + 0.5) * (d + 0.5) / ((b + 0.5) * (c + 0.5))
+        if a == 0.0 || b == 0.0 || c == 0.0 || d == 0.0 {
+            ((a + 0.5) * (d + 0.5)) / ((b + 0.5) * (c + 0.5))
+        } else {
+            (a * d) / (b * c)
+        }
     }
 
     fn effect_type(&self) -> EffectSizeType {
@@ -777,5 +786,77 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(GlassDelta.calculate(&data_zero), 0.0);
+    }
+
+    #[test]
+    fn test_odds_ratio_exact_mle_and_zero_cell_haldane_anscombe() {
+        let non_zero = EffectSizeData {
+            frequencies: Some(vec![vec![10, 2], vec![2, 10]]),
+            ..Default::default()
+        };
+        let or_mle = OddsRatio.calculate(&non_zero);
+        assert!(
+            (or_mle - 25.0).abs() < 1e-10,
+            "Expected exact MLE OR=25.0 on non-zero table, got {or_mle}"
+        );
+
+        let zero_cell = EffectSizeData {
+            frequencies: Some(vec![vec![10, 0], vec![2, 10]]),
+            ..Default::default()
+        };
+        let or_ha = OddsRatio.calculate(&zero_cell);
+        assert!(or_ha.is_finite() && (or_ha - ((10.5 * 10.5) / (0.5 * 2.5))).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_hedges_g_exact_gamma_factor_for_small_df() {
+        // df = n1 + n2 - 2 = 2: J(2) = Gamma(1) / (sqrt(1) * Gamma(0.5)) = 1 / sqrt(pi)
+        let df2_data = EffectSizeData {
+            group1_mean: Some(12.0),
+            group2_mean: Some(10.0),
+            group1_std: Some(2.0),
+            group2_std: Some(2.0),
+            n1: Some(2),
+            n2: Some(2),
+            ..Default::default()
+        };
+        let d2 = CohenD.calculate(&df2_data);
+        let g2 = HedgesG.calculate(&df2_data);
+        let expected_g2 = d2 / std::f64::consts::PI.sqrt();
+        assert!(
+            (g2 - expected_g2).abs() < 1e-10,
+            "df=2 Hedges g={g2} vs exact d/sqrt(pi)={expected_g2}"
+        );
+
+        // df = 1 (n1=1, n2=2) must NOT collapse to 0.0
+        let df1_data = EffectSizeData {
+            group1_mean: Some(12.0),
+            group2_mean: Some(10.0),
+            group1_std: Some(2.0),
+            group2_std: Some(2.0),
+            n1: Some(1),
+            n2: Some(2),
+            ..Default::default()
+        };
+        let g1 = HedgesG.calculate(&df1_data);
+        assert!(
+            g1.is_finite() && g1 > 0.0,
+            "df=1 Hedges g must not collapse to 0.0: {g1}"
+        );
+
+        assert_eq!(HedgesG.effect_type(), EffectSizeType::HedgesG);
+        assert_eq!(HedgesG.interpret(0.9), EffectSizeInterpretation::Large);
+        let eta_data = EffectSizeData {
+            ss_effect: Some(25.0),
+            ss_error: Some(75.0),
+            ss_total: Some(100.0),
+            ..Default::default()
+        };
+        assert!((EtaSquared.calculate(&eta_data) - 0.25).abs() < 1e-10);
+        assert!((PartialEtaSquared.calculate(&eta_data) - 0.25).abs() < 1e-10);
+        assert_eq!(
+            EffectSizeConverter::convert(0.5, EffectSizeType::CohensD, EffectSizeType::CohensD),
+            0.5
+        );
     }
 }

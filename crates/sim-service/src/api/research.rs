@@ -212,7 +212,7 @@ pub async fn search_literature(
     let engine = state.engine.read().await;
 
     let results: Vec<&LiteratureEntry> = engine.literature.search(&params.query);
-    let limit = params.limit.unwrap_or(10);
+    let limit = params.limit.unwrap_or(10).clamp(1, 100);
 
     let response = LiteratureSearchResponse {
         total: results.len(),

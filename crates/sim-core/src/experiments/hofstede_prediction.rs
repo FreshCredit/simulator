@@ -153,14 +153,32 @@ impl HofstedePredictionExperiment {
             .map_or_else(|| vec![50.0; 6], |(_, means)| means.clone())
     }
 
-    /// Calculate R² on test set
+    /// Calculate R² on test set against per-dimension sample mean (honest out-of-sample R²).
     fn calculate_r2(&self, model: &HofstedeModel, test_set: &[CultureSample]) -> f64 {
         if test_set.is_empty() {
             return 0.0;
         }
 
+        let n = test_set.len() as f64;
+        let mut dim_sums = [0.0_f64; 6];
+        for culture in test_set {
+            let actual = [
+                culture.hofstede.power_distance,
+                culture.hofstede.individualism,
+                culture.hofstede.masculinity,
+                culture.hofstede.uncertainty_avoidance,
+                culture.hofstede.long_term_orientation,
+                culture.hofstede.indulgence,
+            ];
+            for (sum, val) in dim_sums.iter_mut().zip(actual.iter()) {
+                *sum += *val;
+            }
+        }
+        let dim_means = dim_sums.map(|s| s / n);
+
         let mut total_ss_res = 0.0;
         let mut total_ss_tot = 0.0;
+        let mut max_sq = 0.0_f64;
 
         for culture in test_set {
             let actual = [
@@ -175,14 +193,17 @@ impl HofstedePredictionExperiment {
             let predicted = self.predict(model, culture.quadrant);
 
             for i in 0..6 {
-                let mean = 50.0; // Global mean (rough approximation)
                 total_ss_res += (actual[i] - predicted[i]).powi(2);
-                total_ss_tot += (actual[i] - mean).powi(2);
+                total_ss_tot += (actual[i] - dim_means[i]).powi(2);
+                max_sq = max_sq
+                    .max(actual[i] * actual[i])
+                    .max(predicted[i] * predicted[i]);
             }
         }
 
-        if total_ss_tot > 1e-10 {
-            1.0 - total_ss_res / total_ss_tot
+        let tol = (6.0 * n * f64::EPSILON * max_sq).max(f64::MIN_POSITIVE);
+        if total_ss_tot > tol && total_ss_tot.is_finite() && total_ss_res.is_finite() {
+            (1.0 - total_ss_res / total_ss_tot).min(1.0)
         } else {
             0.0
         }
@@ -323,5 +344,35 @@ mod tests {
         let result = exp.run(&config).expect("Experiment should run");
 
         assert!(result.metrics.get("mean_r2").is_some());
+    }
+
+    #[test]
+    fn test_calculate_r2_uses_sample_mean_not_hardcoded_50() {
+        let exp = HofstedePredictionExperiment;
+        // All test samples cluster around 90 (not 50), while model predicts 10:
+        // true R^2 against test mean is negative, whereas centered at 50 would inflate SS_tot.
+        let model = HofstedeModel {
+            quadrant_means: vec![(1, vec![10.0; 6])],
+        };
+        let mk = |v: f64| CultureSample {
+            name: "c".to_string(),
+            quadrant: 1,
+            bond_density: 0.8,
+            philosophical_tau: 0.8,
+            hofstede: HofstedeDimensions {
+                power_distance: v,
+                individualism: v,
+                masculinity: v,
+                uncertainty_avoidance: v,
+                long_term_orientation: v,
+                indulgence: v,
+            },
+        };
+        let test_set = vec![mk(89.0), mk(91.0)];
+        let r2 = exp.calculate_r2(&model, &test_set);
+        assert!(
+            r2 < 0.0,
+            "worse-than-mean prediction at y~90 must yield negative R^2, got {r2}"
+        );
     }
 }

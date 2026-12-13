@@ -125,13 +125,23 @@ impl StabilityLawExperiment {
         let mut ss_res = 0.0;
         let mut ss_tot = 0.0;
 
+        let mut max_x_sq = 0.0_f64;
+        let mut max_y_sq = 0.0_f64;
+
         // TAG: surface=simulation owner=research-team rule=SIM-001
         for (x, y) in &data {
             num += (x - mean_x) * (y - mean_y);
             den += (x - mean_x).powi(2);
+            max_x_sq = max_x_sq.max(x * x);
+            max_y_sq = max_y_sq.max(y * y);
         }
 
-        let beta = if den > 1e-10 { -num / den } else { 0.0 };
+        let tol_x = (n * f64::EPSILON * max_x_sq).max(f64::MIN_POSITIVE);
+        let beta = if den > tol_x && den.is_finite() {
+            -num / den
+        } else {
+            0.0
+        };
         let ln_s0 = mean_y + beta * mean_x;
         let s0 = ln_s0.exp();
 
@@ -142,8 +152,9 @@ impl StabilityLawExperiment {
             ss_tot += (y - mean_y).powi(2);
         }
 
-        let r_squared = if ss_tot > 1e-10 && ss_tot.is_finite() && ss_res.is_finite() {
-            (1.0 - ss_res / ss_tot).clamp(0.0, 1.0)
+        let tol_y = (n * f64::EPSILON * max_y_sq).max(f64::MIN_POSITIVE);
+        let r_squared = if ss_tot > tol_y && ss_tot.is_finite() && ss_res.is_finite() {
+            (1.0 - ss_res / ss_tot).min(1.0)
         } else {
             0.0
         };

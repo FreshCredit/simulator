@@ -88,15 +88,19 @@ impl RegressionMetrics {
 
         let ss_res: f64 = pairs.iter().map(|(t, p)| (t - p).powi(2)).sum();
         let ss_tot: f64 = pairs.iter().map(|(t, _)| (t - mean_true).powi(2)).sum();
+        let max_abs_t = pairs.iter().map(|(t, _)| t.abs()).fold(0.0_f64, f64::max);
+        let tot_floor = (max_abs_t * f64::EPSILON * 16.0)
+            .powi(2)
+            .max(f64::MIN_POSITIVE);
 
-        if ss_tot <= 1e-12 {
-            if ss_res <= 1e-12 {
+        if ss_tot <= tot_floor {
+            if ss_res <= tot_floor {
                 return 1.0;
             }
             return 0.0;
         }
 
-        (1.0 - (ss_res / ss_tot)).clamp(-1.0, 1.0)
+        (1.0 - (ss_res / ss_tot)).min(1.0)
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -137,15 +141,19 @@ impl RegressionMetrics {
             .map(|(t, _)| (t - mean_true).powi(2))
             .sum::<f64>()
             / n_valid;
+        let max_abs_t = pairs.iter().map(|(t, _)| t.abs()).fold(0.0_f64, f64::max);
+        let tot_floor = (max_abs_t * f64::EPSILON * 16.0)
+            .powi(2)
+            .max(f64::MIN_POSITIVE);
 
-        if var_tot <= 1e-12 {
-            if var_res <= 1e-12 {
+        if var_tot <= tot_floor {
+            if var_res <= tot_floor {
                 return 1.0;
             }
             return 0.0;
         }
 
-        (1.0 - (var_res / var_tot)).clamp(0.0, 1.0)
+        (1.0 - (var_res / var_tot)).min(1.0)
     }
 
     /// Mean Absolute Percentage Error
@@ -161,7 +169,7 @@ impl RegressionMetrics {
         let (sum, valid_count) = predictions.true_values[..n]
             .iter()
             .zip(predictions.predicted[..n].iter())
-            .filter(|(&t, &p)| t.is_finite() && p.is_finite() && t.abs() > 1e-10)
+            .filter(|(&t, &p)| t.is_finite() && p.is_finite() && t.abs() > f64::MIN_POSITIVE)
             .fold((0.0f64, 0usize), |(acc_sum, count), (&t, &p)| {
                 (acc_sum + ((t - p) / t).abs(), count + 1)
             });
@@ -308,7 +316,11 @@ impl ClassificationMetrics {
         // Extract binary labels and scores (using probabilities if available, else predicted)
         let mut scores: Vec<(f64, bool)> = Vec::with_capacity(n);
         for i in 0..n {
-            let label = predictions.true_values[i] >= 0.5;
+            let t = predictions.true_values[i];
+            if !t.is_finite() {
+                continue;
+            }
+            let label = t >= 0.5;
             let score = if let Some(probs) = &predictions.probabilities {
                 if i < probs.len() {
                     if probs[i].len() > 1 {
@@ -342,14 +354,14 @@ impl ClassificationMetrics {
         }
 
         // Sort ascending by score
-        scores.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        scores.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        // Exact O(N log N) rank-sum with mid-ranks for ties
+        // Exact O(N log N) rank-sum with mid-ranks for exact ties
         let mut sum_ranks_pos = 0.0f64;
         let mut i = 0;
         while i < n_valid {
             let mut j = i + 1;
-            while j < n_valid && (scores[j].0 - scores[i].0).abs() <= 1e-12 {
+            while j < n_valid && scores[j].0 == scores[i].0 {
                 j += 1;
             }
             let mid_rank = (i + 1 + j) as f64 / 2.0;
@@ -787,5 +799,70 @@ mod tests {
         };
         assert_eq!(ClassificationMetrics::accuracy(&all_nan), 0.0);
         assert_eq!(RegressionMetrics::mse(&all_nan), 0.0);
+    }
+
+    #[test]
+    fn test_roc_auc_filters_non_finite_pairs_and_explained_variance_preserves_negative() {
+        let nan_auc = Predictions {
+            true_values: vec![f64::NAN, 0.0, 1.0, 0.0, 1.0],
+            predicted: vec![0.99, 0.1, 0.9, 0.2, 0.8],
+            probabilities: None,
+        };
+        let auc = ClassificationMetrics::roc_auc(&nan_auc);
+        assert!(
+            (auc - 1.0).abs() < 1e-12,
+            "Non-finite true_value rows must be dropped before ROC AUC ranking (got {auc})"
+        );
+
+        let anti_correlated = Predictions {
+            true_values: vec![0.0, 1.0, 2.0, 3.0],
+            predicted: vec![3.0, 2.0, 1.0, 0.0],
+            probabilities: None,
+        };
+        let ev = RegressionMetrics::explained_variance(&anti_correlated);
+        assert!(
+            ev < -2.5,
+            "Anti-correlated predictions must preserve negative explained_variance (got {ev})"
+        );
+
+        let awful = Predictions {
+            true_values: vec![1.0, 2.0, 3.0],
+            predicted: vec![10.0, -20.0, 30.0],
+            probabilities: None,
+        };
+        let r2 = RegressionMetrics::r2(&awful);
+        assert!(
+            (r2 - (-646.0)).abs() < 1e-9,
+            "Out-of-sample R² must remain unclamped below -1.0 (got {r2})"
+        );
+
+        let tiny_sep = Predictions {
+            true_values: vec![0.0, 0.0, 1.0, 1.0],
+            predicted: vec![1e-15, 2e-15, 3e-15, 4e-15],
+            probabilities: None,
+        };
+        let sep_auc = ClassificationMetrics::roc_auc(&tiny_sep);
+        assert!(
+            (sep_auc - 1.0).abs() < 1e-12,
+            "Strictly ordered predictions < 1e-12 apart must yield AUC = 1.0 (got {sep_auc})"
+        );
+    }
+
+    #[test]
+    fn test_r2_and_explained_variance_scale_invariant_at_1e_minus_15() {
+        let base = create_test_predictions();
+        let micro = Predictions {
+            true_values: base.true_values.iter().map(|v| v * 1e-15).collect(),
+            predicted: base.predicted.iter().map(|v| v * 1e-15).collect(),
+            probabilities: None,
+        };
+        assert!((RegressionMetrics::r2(&base) - RegressionMetrics::r2(&micro)).abs() < 1e-12);
+        assert!(
+            (RegressionMetrics::explained_variance(&base)
+                - RegressionMetrics::explained_variance(&micro))
+            .abs()
+                < 1e-12
+        );
+        assert!((RegressionMetrics::mape(&base) - RegressionMetrics::mape(&micro)).abs() < 1e-10);
     }
 }

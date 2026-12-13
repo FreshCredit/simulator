@@ -97,8 +97,7 @@ pub fn rank_data_f64(data: &[f64]) -> Vec<f64> {
     while i < indexed.len() {
         let mut j = i + 1;
         while j < indexed.len()
-            && (indexed[j].1.total_cmp(&indexed[i].1).is_eq()
-                || (indexed[j].1 - indexed[i].1).abs() < f64::EPSILON)
+            && (indexed[j].1 == indexed[i].1 || (indexed[j].1.is_nan() && indexed[i].1.is_nan()))
         {
             j += 1;
         }
@@ -237,27 +236,27 @@ pub fn fisher_z_ci(r: f32, n: usize) -> (f32, f32) {
 /// Shannon entropy with Miller-Madow correction
 #[must_use]
 pub fn shannon_entropy_mm(counts: &[u32]) -> f32 {
-    let n: u32 = counts.iter().sum();
+    let n: u64 = counts.iter().map(|&c| u64::from(c)).sum();
     if n == 0 {
         return 0.0;
     }
 
-    let n_f = n as f32;
-    let mut entropy = 0.0;
-    let k = counts.iter().filter(|&&c| c > 0).count() as f32;
+    let n_f = n as f64;
+    let mut entropy = 0.0_f64;
+    let k = counts.iter().filter(|&&c| c > 0).count() as f64;
     if k <= 1.0 {
         return 0.0;
     }
 
     for &count in counts {
         if count > 0 {
-            let p = count as f32 / n_f;
+            let p = f64::from(count) / n_f;
             entropy -= p * p.log2();
         }
     }
 
-    let correction = (k - 1.0) / (2.0 * n_f * 2.0_f32.ln());
-    (entropy + correction).max(0.0)
+    let correction = (k - 1.0) / (2.0 * n_f * std::f64::consts::LN_2);
+    ((entropy + correction).max(0.0)) as f32
 }
 
 /// Gini coefficient for inequality measurement
@@ -333,5 +332,16 @@ mod tests {
         );
         assert_eq!(ranks[1], ranks[2]);
         assert_eq!(ranks[3], ranks[4]);
+
+        // Exact scale invariance at 1e-25 magnitude
+        let tiny = vec![1e-25, 2e-25, 2e-25, 3e-25];
+        let tiny_ranks = rank_data_f64(&tiny);
+        assert_eq!(tiny_ranks, vec![1.0, 2.5, 2.5, 4.0]);
+    }
+
+    #[test]
+    fn test_shannon_entropy_mm_large_counts_no_u32_overflow() {
+        let h = shannon_entropy_mm(&[u32::MAX / 2, u32::MAX / 2, u32::MAX / 2, u32::MAX / 2]);
+        assert!((h - 2.0).abs() < 1e-4, "expected ~2.0 bits, got {h}");
     }
 }

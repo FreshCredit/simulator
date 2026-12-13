@@ -561,3 +561,92 @@ pub struct ParameterStability {
     /// is stable
     pub is_stable: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_output(entries: &[(&str, f64)]) -> OutputSensitivity {
+        let parameter_indices = entries
+            .iter()
+            .map(|(name, val)| {
+                (
+                    (*name).to_string(),
+                    SensitivityIndex {
+                        parameter: (*name).to_string(),
+                        value: *val,
+                        index_type: IndexType::SobolTotal,
+                        interpretation: SensitivityLevel::from_value(*val),
+                    },
+                )
+            })
+            .collect();
+        OutputSensitivity {
+            output_name: "score".to_string(),
+            parameter_indices,
+            r_squared: Some(0.92),
+            confidence_intervals: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn test_sensitivity_level_from_value_and_descriptions() {
+        assert_eq!(
+            SensitivityLevel::from_value(f64::NAN),
+            SensitivityLevel::Negligible
+        );
+        assert_eq!(
+            SensitivityLevel::from_value(0.01),
+            SensitivityLevel::Negligible
+        );
+        assert_eq!(SensitivityLevel::from_value(0.10), SensitivityLevel::Low);
+        assert_eq!(
+            SensitivityLevel::from_value(-0.20),
+            SensitivityLevel::Medium
+        );
+        assert_eq!(SensitivityLevel::from_value(0.40), SensitivityLevel::High);
+        assert_eq!(
+            SensitivityLevel::from_value(0.75),
+            SensitivityLevel::VeryHigh
+        );
+        assert!(!SensitivityLevel::VeryHigh.description().is_empty());
+        assert!(!SensitivityLevel::Negligible.description().is_empty());
+    }
+
+    #[test]
+    fn test_rank_parameters_deterministic_and_excludes_suffix() {
+        assert!(rank_parameters(&HashMap::new()).is_empty());
+        assert!(rank_parameters_excluding(&HashMap::new(), "_sigma").is_empty());
+
+        let mut results = HashMap::new();
+        results.insert(
+            "out_a".to_string(),
+            mk_output(&[
+                ("alpha", 0.45),
+                ("beta", 0.45),
+                ("beta_sigma", 0.99),
+                ("gamma", 0.02),
+            ]),
+        );
+        let ranked = rank_parameters_excluding(&results, "_sigma");
+        assert_eq!(ranked.len(), 3);
+        // Tie between alpha & beta breaks lexicographically by parameter name
+        assert_eq!(ranked[0].parameter, "alpha");
+        assert_eq!(ranked[0].rank, 1);
+        assert_eq!(ranked[1].parameter, "beta");
+        assert_eq!(ranked[1].rank, 2);
+        assert_eq!(ranked[2].parameter, "gamma");
+        assert_eq!(ranked[2].significant_outputs, 0);
+
+        let full = rank_parameters(&results);
+        assert_eq!(full[0].parameter, "beta_sigma");
+    }
+
+    #[test]
+    fn test_sensitivity_config_default_values() {
+        let cfg = SensitivityConfig::default();
+        assert_eq!(cfg.method, SensitivityMethod::Local);
+        assert_eq!(cfg.samples, 100);
+        assert!((cfg.confidence_level - 0.95).abs() < 1e-12);
+    }
+}

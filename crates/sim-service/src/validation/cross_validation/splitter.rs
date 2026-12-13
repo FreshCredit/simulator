@@ -142,9 +142,9 @@ impl Splitter for StratifiedKFold {
             return Vec::new();
         }
 
-        // Group indices by class deterministically using BTreeMap
+        // Group indices by class deterministically using BTreeMap (bounded to n = min(stratify, target, features))
         let mut class_indices: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (i, label) in stratify.iter().enumerate() {
+        for (i, label) in stratify[..n].iter().enumerate() {
             class_indices.entry(label.clone()).or_default().push(i);
         }
 
@@ -209,6 +209,32 @@ pub struct GroupKFold {
     pub n_splits: usize,
 }
 
+fn assign_balanced_group_folds(
+    groups: &[String],
+    n_splits: usize,
+) -> (usize, HashMap<String, usize>) {
+    let mut group_counts: HashMap<String, usize> = HashMap::new();
+    for group in groups {
+        *group_counts.entry(group.clone()).or_insert(0) += 1;
+    }
+    let mut unique_groups: Vec<(String, usize)> = group_counts.into_iter().collect();
+    unique_groups.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let effective_splits = n_splits.min(unique_groups.len()).max(1);
+    let mut fold_loads = vec![0usize; effective_splits];
+    let mut group_to_fold: HashMap<String, usize> = HashMap::new();
+    for (group, cnt) in unique_groups {
+        let best_fold = fold_loads
+            .iter()
+            .enumerate()
+            .min_by_key(|&(idx, &load)| (load, idx))
+            .map_or(0, |(idx, _)| idx);
+        fold_loads[best_fold] += cnt;
+        group_to_fold.insert(group, best_fold);
+    }
+    (effective_splits, group_to_fold)
+}
+
 impl Splitter for GroupKFold {
     fn split(&self, dataset: &Dataset) -> Vec<Fold> {
         let Some(groups) = dataset.groups.as_ref() else {
@@ -222,21 +248,8 @@ impl Splitter for GroupKFold {
             return Vec::new();
         }
 
-        // Get unique groups
-        let mut unique_groups: Vec<String> = groups[..n].to_vec();
-        unique_groups.sort();
-        unique_groups.dedup();
-
-        if unique_groups.is_empty() {
-            return Vec::new();
-        }
-
-        // Assign groups to folds round-robin with bounded effective split count
-        let effective_splits = self.n_splits.min(unique_groups.len()).max(1);
-        let mut group_to_fold: HashMap<String, usize> = HashMap::new();
-        for (i, group) in unique_groups.iter().enumerate() {
-            group_to_fold.insert(group.clone(), i % effective_splits);
-        }
+        let (effective_splits, group_to_fold) =
+            assign_balanced_group_folds(&groups[..n], self.n_splits);
 
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
         // Create folds
@@ -580,5 +593,41 @@ mod tests {
             assert!(f.val_indices.iter().all(|&idx| idx < 2));
             assert!(f.train_indices.iter().all(|&idx| idx < 2));
         }
+
+        // StratifiedKFold with stratify.len() > target.len() must also strictly bound indices < n
+        let mut strat_ds = create_test_dataset(6);
+        strat_ds.target = vec![0.0, 1.0, 0.0, 1.0];
+        strat_ds.stratify = Some(vec![
+            "A".to_string(),
+            "B".to_string(),
+            "A".to_string(),
+            "B".to_string(),
+            "A".to_string(),
+            "B".to_string(),
+        ]);
+        let strat_folds = StratifiedKFold {
+            n_splits: 2,
+            shuffle: false,
+            seed: Some(1),
+        }
+        .split(&strat_ds);
+        assert_eq!(strat_folds.len(), 2);
+        for f in &strat_folds {
+            assert!(f.val_indices.iter().all(|&idx| idx < 4));
+            assert!(f.train_indices.iter().all(|&idx| idx < 4));
+        }
+
+        // Skewed group sizes: [100, 10, 10, 10, 10] across 2 folds balances 100 vs 40, not 110 vs 30
+        let mut skewed_groups = vec!["big".to_string(); 100];
+        for g in ["g1", "g2", "g3", "g4"] {
+            skewed_groups.extend(std::iter::repeat_n(g.to_string(), 10));
+        }
+        let mut grp_ds = create_test_dataset(140);
+        grp_ds.groups = Some(skewed_groups);
+        let grp_folds = GroupKFold { n_splits: 2 }.split(&grp_ds);
+        assert_eq!(grp_folds.len(), 2);
+        let mut sizes: Vec<usize> = grp_folds.iter().map(|f| f.val_indices.len()).collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, vec![40, 100]);
     }
 }

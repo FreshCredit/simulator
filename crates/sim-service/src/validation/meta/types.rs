@@ -468,3 +468,37 @@ pub struct RegressionCoefficient {
     /// ci upper
     pub ci_upper: f64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_meta_analysis_config_and_study_serde_roundtrip() {
+        let cfg = MetaAnalysisConfig {
+            model: MetaAnalysisModel::RandomEffects,
+            heterogeneity_method: HeterogeneityMethod::REML,
+            bias_test: PublicationBiasTest::Egger,
+            confidence_level: 0.95,
+            include_prediction_interval: true,
+        };
+        assert_eq!(cfg.model, MetaAnalysisModel::RandomEffects);
+        assert_eq!(cfg.heterogeneity_method, HeterogeneityMethod::REML);
+        assert_eq!(cfg.bias_test, PublicationBiasTest::Egger);
+        let study = Study {
+            id: "s1".to_string(),
+            name: "Study 1".to_string(),
+            effect_size: 0.4,
+            standard_error: 0.1,
+            sample_size: 40,
+            confidence_interval: Some((0.2, 0.6)),
+            year: Some(2026),
+            source: StudySource::Simulation,
+            metadata: std::collections::HashMap::new(),
+        };
+        let json = serde_json::to_string(&study).expect("serialize study");
+        let back: Study = serde_json::from_str(&json).expect("deserialize study");
+        assert_eq!(back.id, "s1");
+        assert!((back.effect_size - 0.4).abs() < 1e-12);
+    }
+}

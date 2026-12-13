@@ -81,13 +81,29 @@ impl SweepRunner {
         if steps <= 1 {
             return vec![start];
         }
-        let safe_start = start.max(1e-12);
-        let safe_end = end.max(safe_start + 1e-12);
-        let log_start = safe_start.ln();
-        let log_end = safe_end.ln();
+        let s = if start.is_finite() && start > 0.0 {
+            start
+        } else {
+            f64::MIN_POSITIVE
+        };
+        let e = if end.is_finite() && end > 0.0 { end } else { s };
+        let scale = s.abs().max(e.abs());
+        if (e - s).abs() <= scale * f64::EPSILON * 8.0 {
+            return vec![s; steps];
+        }
+        let log_start = s.ln();
+        let log_end = e.ln();
         let log_step = (log_end - log_start) / (steps - 1) as f64;
         (0..steps)
-            .map(|i| (log_start + i as f64 * log_step).exp())
+            .map(|i| {
+                if i == 0 {
+                    s
+                } else if i + 1 == steps {
+                    e
+                } else {
+                    (log_start + i as f64 * log_step).exp()
+                }
+            })
             .collect()
     }
 

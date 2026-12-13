@@ -36,9 +36,15 @@ impl FunnelPlot {
             .collect();
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
 
-        // Generate pseudo-confidence intervals for funnel lines
+        // Adapt SE axis to observed study standard errors (avoid clipping micro/macro SE studies).
+        let max_se = studies
+            .iter()
+            .map(|s| s.standard_error)
+            .filter(|se| se.is_finite() && *se > 0.0)
+            .fold(0.0_f64, f64::max);
+        let se_upper = if max_se > 0.0 { max_se * 1.05 } else { 0.20 };
         let pooled = result.pooled_effect;
-        let se_values: Vec<f64> = (1..=20).map(|i| i as f64 * 0.01).collect();
+        let se_values: Vec<f64> = (1..=20).map(|i| (i as f64 / 20.0) * se_upper).collect();
 
         let pseudo_ci_lower: Vec<(f64, f64)> = se_values
             .iter()
@@ -62,24 +68,36 @@ impl FunnelPlot {
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Generate with contour-enhanced funnel plot
+    /// Generate with Peters et al. (2008) null-centered significance contours (`0 ± z_{1 - α/2} * SE`).
     #[must_use]
     pub fn generate_contour(
         &self,
         result: &MetaAnalysisResult,
         contours: &[f64],
     ) -> FunnelPlotData {
-        // For now, same as regular funnel but could add significance contours
-        let _ = contours;
-        self.generate(result)
+        let mut data = self.generate(result);
+        let alpha = contours
+            .iter()
+            .copied()
+            .find(|a| a.is_finite() && *a > 0.0 && *a < 1.0)
+            .unwrap_or(0.05);
+        let z = super::dist::normal_quantile(1.0 - alpha / 2.0);
+        data.pseudo_ci_lower = data
+            .pseudo_ci_lower
+            .iter()
+            .map(|&(se, _)| (se, -z * se))
+            .collect();
+        data.pseudo_ci_upper = data
+            .pseudo_ci_upper
+            .iter()
+            .map(|&(se, _)| (se, z * se))
+            .collect();
+        data
     }
 
-    /// Calculate trim-and-fill adjusted studies
+    /// Calculate trim-and-fill adjusted studies via canonical Duval & Tweedie (2000) L0 estimator.
     #[must_use]
     pub fn trim_and_fill(&self, result: &MetaAnalysisResult) -> Vec<FunnelStudy> {
-        // Simplified trim-and-fill implementation
-        // In practice, this would iterate to find and impute missing studies
-
         let original: Vec<FunnelStudy> = result
             .study_results
             .iter()
@@ -92,92 +110,94 @@ impl FunnelPlot {
                 } else {
                     1.0 / sr.standard_error
                 },
-                // TAG: surface=simulation owner=platform-team rule=GENERAL-001
             })
             .collect();
 
-        // Detect asymmetry and add imputed studies
-        let asymmetry_score = self.detect_asymmetry(&original);
+        let studies: Vec<Study> = result
+            .study_results
+            .iter()
+            .map(|sr| Study {
+                id: sr.study_id.clone(),
+                name: sr.study_id.clone(),
+                effect_size: sr.effect_size,
+                standard_error: sr.standard_error,
+                sample_size: 1,
+                confidence_interval: None,
+                year: None,
+                source: StudySource::Simulation,
+                metadata: std::collections::HashMap::new(),
+            })
+            .collect();
 
-        if asymmetry_score > 0.5 && !original.is_empty() {
-            // Determine side of asymmetry: are studies skewed to the right (positive) or left (negative) of pooled_effect?
-            let pooled = result.pooled_effect;
-            let right_count = original.iter().filter(|s| s.effect_size > pooled).count();
-            let left_count = original.iter().filter(|s| s.effect_size < pooled).count();
-            let overrepresented_right = right_count >= left_count;
-
-            // Collect and sort candidate studies on the overrepresented side by distance from pooled_effect descending
-            let mut candidates: Vec<&FunnelStudy> = original
-                .iter()
-                .filter(|s| {
-                    if overrepresented_right {
-                        s.effect_size > pooled
-                    } else {
-                        s.effect_size < pooled
-                    }
-                })
-                .collect();
-            candidates.sort_by(|a, b| {
-                let dist_a = (a.effect_size - pooled).abs();
-                let dist_b = (b.effect_size - pooled).abs();
-                dist_b.total_cmp(&dist_a).then_with(|| a.id.cmp(&b.id))
-            });
-
-            let n_imputed = if candidates.is_empty() {
-                0
-            } else {
-                ((original.len() as f64 * 0.2).ceil() as usize)
-                    .min(candidates.len())
-                    .max(1)
-            };
-            let mut imputed = original.clone();
-
-            for (i, study) in candidates.into_iter().take(n_imputed).enumerate() {
-                imputed.push(FunnelStudy {
-                    id: format!("imputed_{i}"),
-                    effect_size: pooled - (study.effect_size - pooled),
-                    standard_error: study.standard_error,
-                    precision: study.precision,
-                });
-            }
-            imputed
-        } else {
-            original
+        let tf = super::bias::trim_and_fill(&result.config, &studies);
+        let k0 = tf.statistic.round().max(0.0) as usize;
+        if k0 == 0 || original.is_empty() {
+            return original;
         }
+        let center = tf.adjusted_estimate.unwrap_or(result.pooled_effect);
+        let right_sum: f64 = original
+            .iter()
+            .filter(|s| s.effect_size > center)
+            .map(|s| s.effect_size - center)
+            .sum();
+        let left_sum: f64 = original
+            .iter()
+            .filter(|s| s.effect_size < center)
+            .map(|s| center - s.effect_size)
+            .sum();
+        let trim_right = right_sum >= left_sum;
+        let mut candidates: Vec<&FunnelStudy> = original
+            .iter()
+            .filter(|s| {
+                if trim_right {
+                    s.effect_size > center
+                } else {
+                    s.effect_size < center
+                }
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            let da = (a.effect_size - center).abs();
+            let db = (b.effect_size - center).abs();
+            db.total_cmp(&da).then_with(|| a.id.cmp(&b.id))
+        });
+
+        let imputed_additions: Vec<FunnelStudy> = candidates
+            .into_iter()
+            .take(k0)
+            .enumerate()
+            .map(|(i, study)| FunnelStudy {
+                id: format!("imputed_{i}"),
+                effect_size: 2.0 * center - study.effect_size,
+                standard_error: study.standard_error,
+                precision: study.precision,
+            })
+            .collect();
+        let mut imputed = original;
+        imputed.extend(imputed_additions);
+        imputed
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Detect asymmetry in funnel plot
-    fn detect_asymmetry(&self, studies: &[FunnelStudy]) -> f64 {
-        if studies.len() < 5 {
-            return 0.0;
-        }
-
-        // Simple correlation between effect and SE
-        let mean_es = studies.iter().map(|s| s.effect_size).sum::<f64>() / studies.len() as f64;
-        let mean_se = studies.iter().map(|s| s.standard_error).sum::<f64>() / studies.len() as f64;
-
-        let numerator: f64 = studies
+    /// Detect funnel asymmetry via precision-weighted Egger regression (`1 - p_value`).
+    #[must_use]
+    pub fn detect_asymmetry_score(&self, studies: &[FunnelStudy]) -> f64 {
+        let converted: Vec<Study> = studies
             .iter()
-            .map(|s| (s.effect_size - mean_es) * (s.standard_error - mean_se))
-            .sum();
-
-        let denom_es: f64 = studies
-            .iter()
-            .map(|s| (s.effect_size - mean_es).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        let denom_se: f64 = studies
-            .iter()
-            .map(|s| (s.standard_error - mean_se).powi(2))
-            .sum::<f64>()
-            .sqrt();
-
-        if denom_es > 0.0 && denom_se > 0.0 {
-            (numerator / (denom_es * denom_se)).abs()
-        } else {
-            0.0
-        }
+            .map(|s| Study {
+                id: s.id.clone(),
+                name: s.id.clone(),
+                effect_size: s.effect_size,
+                standard_error: s.standard_error,
+                sample_size: 1,
+                confidence_interval: None,
+                year: None,
+                source: StudySource::Simulation,
+                metadata: std::collections::HashMap::new(),
+            })
+            .collect();
+        let egger = super::bias::egger_test(&converted);
+        (1.0 - egger.p_value).clamp(0.0, 1.0)
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -291,5 +311,22 @@ mod tests {
         let radial = plot.radial_plot(&result);
 
         assert_eq!(radial.len(), 5);
+    }
+
+    #[test]
+    fn test_contour_and_adaptive_se_and_duval_tweedie_symmetry() {
+        let plot = FunnelPlot::new();
+        let mut res = create_test_meta_result();
+        for (i, s) in res.study_results.iter_mut().enumerate() {
+            s.standard_error = 1.0 + i as f64 * 0.25;
+        }
+        let data = plot.generate(&res);
+        assert!(data.pseudo_ci_upper.last().unwrap().0 > 2.0);
+        let contour = plot.generate_contour(&res, &[0.01]);
+        let (se_last, hi_last) = contour.pseudo_ci_upper.last().unwrap();
+        let (_, lo_last) = contour.pseudo_ci_lower.last().unwrap();
+        assert!((*hi_last + *lo_last).abs() < 1e-12);
+        assert!(*hi_last / *se_last > 2.5);
+        assert!(plot.detect_asymmetry_score(&data.studies).is_finite());
     }
 }

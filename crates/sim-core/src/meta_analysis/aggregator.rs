@@ -28,6 +28,106 @@ impl MetaAggregator {
         self.papers.push(results);
     }
 
+    fn smd_sampling_variances(&self, study_data: &[(f64, usize)]) -> Option<Vec<f64>> {
+        if !study_data.iter().any(|(_, n)| *n > 0) {
+            return None;
+        }
+        let fallback_n = self.config.min_sample_size.max(4) as f64;
+        Some(
+            study_data
+                .iter()
+                .map(|&(d, n)| {
+                    let eff_n = if n > 0 { n as f64 } else { fallback_n };
+                    // Hedges & Olkin (1985) SMD sampling variance: 4/N + d^2/(2N)
+                    (4.0 / eff_n) + (d * d) / (2.0 * eff_n)
+                })
+                .collect(),
+        )
+    }
+
+    fn pooled_dl_statistics(effects: &[f64], variances: &[f64]) -> (f64, f64, f64) {
+        let mut pos_vars: Vec<f64> = variances
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .collect();
+        if pos_vars.is_empty() {
+            let k = effects.len() as f64;
+            let mean = effects.iter().sum::<f64>() / k;
+            return (mean, 0.0, 0.0);
+        }
+        pos_vars.sort_by(f64::total_cmp);
+        let mid = pos_vars.len() / 2;
+        let scale = if pos_vars.len() % 2 == 0 {
+            0.5 * (pos_vars[mid - 1] + pos_vars[mid])
+        } else {
+            pos_vars[mid]
+        }
+        .max(f64::MIN_POSITIVE);
+
+        let k = effects.len() as f64;
+        // Equilibrate by median variance so weights stay O(1) across extreme micro/macro scales.
+        let norm_vars: Vec<f64> = variances
+            .iter()
+            .map(|&v| {
+                if v.is_finite() && v > 0.0 {
+                    (v / scale).max(1e-12)
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        let fe_weights: Vec<f64> = norm_vars.iter().map(|&v| 1.0 / v).collect();
+        let sum_fe: f64 = fe_weights.iter().sum();
+        let mean_fe = effects
+            .iter()
+            .zip(&fe_weights)
+            .map(|(e, w)| e * w)
+            .sum::<f64>()
+            / sum_fe;
+
+        if effects.len() < 2 {
+            return (mean_fe, (scale / sum_fe).sqrt(), 0.0);
+        }
+
+        let df = k - 1.0;
+        let q_norm: f64 = effects
+            .iter()
+            .zip(&fe_weights)
+            .map(|(e, w)| w * (e - mean_fe).powi(2))
+            .sum();
+        let q = q_norm / scale;
+        let i_squared = if !q.is_finite() || q <= df || q <= 0.0 {
+            0.0
+        } else {
+            ((q - df) / q).clamp(0.0, 1.0)
+        };
+
+        let sum_fe_sq: f64 = fe_weights.iter().map(|w| w * w).sum();
+        let c_norm = sum_fe - sum_fe_sq / sum_fe;
+        let tau_squared_norm = if q > df && c_norm > 1e-12 {
+            (q - df) / c_norm
+        } else {
+            0.0
+        };
+        let tau_squared = tau_squared_norm * scale;
+        let _ = tau_squared;
+
+        let re_weights: Vec<f64> = norm_vars
+            .iter()
+            .map(|&v| 1.0 / (v + tau_squared_norm))
+            .collect();
+        let sum_re: f64 = re_weights.iter().sum();
+        let mean_re = effects
+            .iter()
+            .zip(&re_weights)
+            .map(|(e, w)| e * w)
+            .sum::<f64>()
+            / sum_re;
+        let std_error_re = (scale / sum_re).sqrt();
+        (mean_re, std_error_re, i_squared)
+    }
+
     /// Aggregate effect sizes across papers
     #[must_use]
     pub fn aggregate_effect_sizes(&self, metric: &str) -> Option<MetaEffectSize> {
@@ -49,34 +149,24 @@ impl MetaAggregator {
 
         let k = study_data.len() as f64;
         let effects: Vec<f64> = study_data.iter().map(|(e, _)| *e).collect();
-        let sample_sizes: Vec<usize> = study_data.iter().map(|(_, n)| *n).collect();
 
-        // Sample size-based inverse-variance precision weights w_i = n_i / 4.0
-        let weights: Vec<f64> = sample_sizes
-            .iter()
-            .map(|&n| if n > 0 { (n as f64) / 4.0 } else { 1.0 })
-            .collect();
-        let total_weight: f64 = weights.iter().sum();
-
-        let mean = if total_weight > 0.0 {
-            study_data
-                .iter()
-                .zip(&weights)
-                .map(|((e, _), w)| e * w)
-                .sum::<f64>()
-                / total_weight
-        } else {
-            effects.iter().sum::<f64>() / k
-        };
-
-        let std_error = if total_weight > 0.0 {
-            (1.0 / total_weight).sqrt()
-        } else if k > 1.0 {
-            let variance = effects.iter().map(|e| (e - mean).powi(2)).sum::<f64>() / (k - 1.0);
-            (variance / k).sqrt()
-        } else {
-            0.0
-        };
+        let (mean, std_error, heterogeneity) =
+            if let Some(variances) = self.smd_sampling_variances(&study_data) {
+                Self::pooled_dl_statistics(&effects, &variances)
+            } else {
+                let unweighted_mean = effects.iter().sum::<f64>() / k;
+                let unweighted_se = if k > 1.0 {
+                    let variance = effects
+                        .iter()
+                        .map(|e| (e - unweighted_mean).powi(2))
+                        .sum::<f64>()
+                        / (k - 1.0);
+                    (variance / k).sqrt()
+                } else {
+                    0.0
+                };
+                (unweighted_mean, unweighted_se, 0.0)
+            };
 
         Some(MetaEffectSize {
             metric: metric.to_string(),
@@ -84,47 +174,8 @@ impl MetaAggregator {
             // TAG: surface=simulation owner=platform-team rule=GENERAL-001
             std_error,
             num_studies: effects.len(),
-            heterogeneity: self.calculate_heterogeneity(&effects, &sample_sizes),
+            heterogeneity,
         })
-    }
-
-    /// Calculate heterogeneity (I²)
-    fn calculate_heterogeneity(&self, effects: &[f64], sample_sizes: &[usize]) -> f64 {
-        if effects.len() < 2 {
-            return 0.0;
-        }
-
-        let k = effects.len() as f64;
-        let df = k - 1.0;
-
-        let weights: Vec<f64> = sample_sizes
-            .iter()
-            .map(|&n| if n > 0 { (n as f64) / 4.0 } else { 1.0 })
-            .collect();
-        let sum_w: f64 = weights.iter().sum();
-
-        let q = if sum_w > 0.0 {
-            let weighted_mean = effects
-                .iter()
-                .zip(&weights)
-                .map(|(e, w)| e * w)
-                .sum::<f64>()
-                / sum_w;
-            effects
-                .iter()
-                .zip(&weights)
-                .map(|(e, w)| w * (e - weighted_mean).powi(2))
-                .sum::<f64>()
-        } else {
-            let mean = effects.iter().sum::<f64>() / k;
-            effects.iter().map(|e| (e - mean).powi(2)).sum::<f64>()
-        };
-
-        if q <= df || !q.is_finite() || q <= 0.0 {
-            0.0
-        } else {
-            ((q - df) / q).clamp(0.0, 1.0)
-        }
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -161,12 +212,12 @@ impl MetaAggregator {
         let correlation = Self::pearson_correlation(&a_values, &b_values).unwrap_or(0.0);
 
         let sign_of = |x: f64| -> i32 {
-            if x.abs() <= 1e-12 {
-                0
-            } else if x > 0.0 {
+            if x > 0.0 {
                 1
-            } else {
+            } else if x < 0.0 {
                 -1
+            } else {
+                0
             }
         };
 
@@ -492,5 +543,109 @@ mod tests {
 
         let gaps = aggregator.identify_gaps();
         assert!(!gaps.is_empty());
+    }
+
+    #[test]
+    fn test_aggregate_effect_sizes_zero_sample_sizes_uses_empirical_sem() {
+        let mut aggregator = MetaAggregator::default();
+        for (idx, eff) in [0.2_f64, 0.4, 0.6].iter().enumerate() {
+            let mut paper = create_test_paper(&format!("Z{idx}"), 0);
+            paper.effect_sizes.insert("main_effect".to_string(), *eff);
+            aggregator.add_paper(paper);
+        }
+        let res = aggregator.aggregate_effect_sizes("main_effect").unwrap();
+        assert!((res.mean_effect - 0.4).abs() < 1e-12);
+        // Sample variance = ((0.2^2 + 0 + 0.2^2) / 2) = 0.04; SEM = sqrt(0.04 / 3)
+        let expected_sem = (0.04_f64 / 3.0).sqrt();
+        assert!(
+            (res.std_error - expected_sem).abs() < 1e-12,
+            "expected empirical SEM {expected_sem}, got {}",
+            res.std_error
+        );
+        assert_eq!(res.heterogeneity, 0.0);
+    }
+
+    #[test]
+    fn test_aggregate_effect_sizes_dl_random_effects_monte_carlo_coverage() {
+        fn splitmix64(state: &mut u64) -> f64 {
+            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z >> 11) as f64) / ((1u64 << 53) as f64)
+        }
+        fn std_normal(state: &mut u64) -> f64 {
+            let u1 = splitmix64(state).max(1e-15);
+            let u2 = splitmix64(state);
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        }
+
+        let mut rng = 0xDEAD_BEEF_CAFE_2026_u64;
+        let true_mu = 0.5_f64;
+        let true_tau = 0.5_f64; // tau^2 = 0.25
+        let trials = 2_000usize;
+        let study_ns = [
+            80usize, 100, 120, 140, 160, 180, 200, 220, 240, 280, 320, 400,
+        ];
+        let mut covered = 0usize;
+
+        for _ in 0..trials {
+            let mut agg = MetaAggregator::default();
+            for (idx, &n) in study_ns.iter().enumerate() {
+                let eff_true = true_mu + true_tau * std_normal(&mut rng);
+                let v_i = 4.0 / (n as f64) + (eff_true * eff_true) / (2.0 * (n as f64));
+                let obs = eff_true + v_i.sqrt() * std_normal(&mut rng);
+                let mut paper = create_test_paper(&format!("S{idx}"), n);
+                paper.effect_sizes.insert("tau_test".to_string(), obs);
+                agg.add_paper(paper);
+            }
+            let pooled = agg.aggregate_effect_sizes("tau_test").unwrap();
+            let lo = pooled.mean_effect - 1.96 * pooled.std_error;
+            let hi = pooled.mean_effect + 1.96 * pooled.std_error;
+            if (lo..=hi).contains(&true_mu) {
+                covered += 1;
+            }
+        }
+        let coverage = (covered as f64) / (trials as f64);
+        assert!(
+            (0.90..=0.98).contains(&coverage),
+            "DL random-effects 95% CI coverage out of nominal range: {coverage:.4}"
+        );
+    }
+
+    #[test]
+    fn test_pooled_dl_equilibration_and_micro_scale_compare_papers() {
+        let effects = [0.2_f64, 0.5, 0.8];
+        let unit_vars = [0.04_f64, 0.09, 0.05];
+        let micro_eff: Vec<f64> = effects.iter().map(|e| e * 1e-9).collect();
+        let macro_eff: Vec<f64> = effects.iter().map(|e| e * 1e9).collect();
+        let micro_vars: Vec<f64> = unit_vars.iter().map(|v| v * 1e-18).collect();
+        let macro_vars: Vec<f64> = unit_vars.iter().map(|v| v * 1e18).collect();
+
+        let (m_unit, se_unit, i2_unit) = MetaAggregator::pooled_dl_statistics(&effects, &unit_vars);
+        let (m_micro, se_micro, i2_micro) =
+            MetaAggregator::pooled_dl_statistics(&micro_eff, &micro_vars);
+        let (m_macro, se_macro, i2_macro) =
+            MetaAggregator::pooled_dl_statistics(&macro_eff, &macro_vars);
+
+        assert!((m_micro / 1e-9 - m_unit).abs() < 1e-12);
+        assert!((m_macro / 1e9 - m_unit).abs() < 1e-12);
+        assert!((i2_unit - i2_micro).abs() < 1e-12);
+        assert!((i2_unit - i2_macro).abs() < 1e-12);
+        assert!((se_micro / 1e-9 - se_unit).abs() < 1e-12);
+        assert!((se_macro / 1e9 - se_unit).abs() < 1e-12);
+
+        let mut agg = MetaAggregator::default();
+        let mut p1 = create_test_paper("P1", 100);
+        p1.effect_sizes.clear();
+        p1.effect_sizes.insert("e".to_string(), 1e-15);
+        let mut p2 = create_test_paper("P2", 100);
+        p2.effect_sizes.clear();
+        p2.effect_sizes.insert("e".to_string(), -1e-15);
+        agg.add_paper(p1);
+        agg.add_paper(p2);
+        let cmp = agg.compare_papers("P1", "P2").unwrap();
+        assert_eq!(cmp.agreement_score, 0.0);
     }
 }

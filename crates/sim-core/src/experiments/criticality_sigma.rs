@@ -111,38 +111,33 @@ impl CriticalitySigmaExperiment {
         avalanches
     }
 
-    /// Fit power law to avalanche size distribution
-    /// Returns (sigma, R², exponent)
-    fn fit_power_law(&self, avalanches: &[Avalanche]) -> (f64, f64, f64) {
-        if avalanches.len() < 10 {
-            return (1.0, 0.0, 0.0); // Not enough data
+    fn avalanche_log_points(sizes: &[usize]) -> Vec<(f64, f64)> {
+        if sizes.len() < 10 {
+            return Vec::new();
         }
-
-        // Get avalanche sizes
-        let sizes: Vec<usize> = avalanches.iter().map(|a| a.size).collect();
-
-        // TAG: surface=simulation owner=research-team rule=SIM-001
-        // Create histogram
         let max_size = *sizes.iter().max().unwrap_or(&1);
-        let mut histogram = vec![0; max_size + 1];
-        for size in &sizes {
+        let mut histogram = vec![0usize; max_size + 1];
+        for size in sizes {
             histogram[*size] += 1;
         }
-
-        // Log-log regression for power law
-        let data_points: Vec<(f64, f64)> = histogram
+        histogram
             .iter()
             .enumerate()
-            .skip(1) // Skip size 0
+            .skip(1)
             .filter(|(_, count)| **count > 0)
             .map(|(size, count)| ((size as f64).ln(), (*count as f64).ln()))
-            .collect();
+            .collect()
+    }
 
+    /// Fit power law directly from observed avalanche size counts.
+    #[must_use]
+    pub fn fit_avalanche_sizes(&self, sizes: &[usize]) -> (f64, f64, f64) {
+        // TAG: surface=simulation owner=research-team rule=SIM-001
+        let data_points = Self::avalanche_log_points(sizes);
         if data_points.len() < 3 {
             return (1.0, 0.0, 0.0);
         }
 
-        // Linear regression on log-log data using centered deviations
         let n = data_points.len() as f64;
         let mean_x = data_points.iter().map(|(x, _)| x).sum::<f64>() / n;
         let mean_y = data_points.iter().map(|(_, y)| y).sum::<f64>() / n;
@@ -150,15 +145,21 @@ impl CriticalitySigmaExperiment {
         let mut num = 0.0;
         let mut den_x = 0.0;
         let mut ss_tot = 0.0;
+        let mut max_x_sq = 0.0_f64;
+        let mut max_y_sq = 0.0_f64;
         for (x, y) in &data_points {
             let dx = x - mean_x;
             let dy = y - mean_y;
             num += dx * dy;
             den_x += dx * dx;
             ss_tot += dy * dy;
+            max_x_sq = max_x_sq.max(x * x);
+            max_y_sq = max_y_sq.max(y * y);
         }
 
-        if den_x <= 1e-12 || !den_x.is_finite() || ss_tot <= 1e-12 || !ss_tot.is_finite() {
+        let tol_x = (n * f64::EPSILON * max_x_sq).max(f64::MIN_POSITIVE);
+        let tol_y = (n * f64::EPSILON * max_y_sq).max(f64::MIN_POSITIVE);
+        if den_x <= tol_x || !den_x.is_finite() || ss_tot <= tol_y || !ss_tot.is_finite() {
             return (1.0, 0.0, 0.0);
         }
 
@@ -166,7 +167,6 @@ impl CriticalitySigmaExperiment {
         let intercept = mean_y - slope * mean_x;
 
         // TAG: surface=simulation owner=research-team rule=SIM-001
-        // R-squared
         let ss_res: f64 = data_points
             .iter()
             .map(|(x, y)| {
@@ -175,21 +175,26 @@ impl CriticalitySigmaExperiment {
             })
             .sum();
 
-        let r_squared = if ss_tot > 1e-12 && ss_tot.is_finite() && ss_res.is_finite() {
-            (1.0 - (ss_res / ss_tot)).clamp(0.0, 1.0)
+        let r_squared = if ss_tot > tol_y && ss_tot.is_finite() && ss_res.is_finite() {
+            (1.0 - (ss_res / ss_tot)).min(1.0)
         } else {
             0.0
         };
 
-        // Sigma is related to power law exponent
-        // For critical systems, σ ≈ 1.0
-        let sigma = if slope.abs() > 1e-12 && slope.is_finite() {
-            (-1.0 / slope).clamp(0.5, 2.0)
+        let sigma = if slope.abs() > f64::EPSILON * mean_y.abs().max(1.0) && slope.is_finite() {
+            -1.0 / slope
         } else {
-            1.0
+            0.0
         };
 
         (sigma, r_squared, slope)
+    }
+
+    /// Fit power law to avalanche size distribution
+    /// Returns (sigma, R², exponent)
+    fn fit_power_law(&self, avalanches: &[Avalanche]) -> (f64, f64, f64) {
+        let sizes: Vec<usize> = avalanches.iter().map(|a| a.size).collect();
+        self.fit_avalanche_sizes(&sizes)
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001

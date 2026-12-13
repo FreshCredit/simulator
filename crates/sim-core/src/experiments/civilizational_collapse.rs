@@ -217,9 +217,9 @@ impl Experiment for CivilizationalCollapseExperiment {
         }
 
         // Summary
+        // TAG: surface=simulation owner=research-team rule=SIM-001
         let summary = format!(
             "Civilizational Collapse Experiment (MEAN-P0-2)\n\
-             // TAG: surface=simulation owner=research-team rule=SIM-001
              ==============================================\n\
              Simulations: {}\n\
              Collapse Events: {} ({:.1}%)\n\

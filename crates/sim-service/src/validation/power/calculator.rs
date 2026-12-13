@@ -75,42 +75,81 @@ impl PowerCalculator {
         }
     }
 
-    /// Calculate power for independent samples t-test
-    /// Uses normal approximation: power = Φ(δ√(n/2) - z_{1-α}) (+ Φ(-δ√(n/2) - z_{1-α/2}) for two-tailed)
+    /// Exact non-central Student-t power via Student-t critical value and
+    /// 256-panel Simpson quadrature over V/2 = s^2 ~ Gamma(df/2, 1).
+    fn noncentral_t_power(&self, df: f64, delta: f64, alpha: f64, one_tailed: bool) -> f64 {
+        if df < 1.0 || !delta.is_finite() || !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+            return alpha.clamp(0.0, 1.0);
+        }
+        if delta < 1e-12 {
+            return alpha.clamp(0.0, 1.0);
+        }
+        let q = if one_tailed {
+            1.0 - alpha
+        } else {
+            1.0 - alpha / 2.0
+        };
+        let t_crit = crate::validation::meta::dist::student_t_quantile(q, df);
+        if df >= 10_000.0 {
+            return if one_tailed {
+                self.normal_cdf(delta - t_crit).clamp(0.0, 1.0)
+            } else {
+                (self.normal_cdf(delta - t_crit) + self.normal_cdf(-delta - t_crit)).clamp(0.0, 1.0)
+            };
+        }
+        let a = 0.5 * df;
+        let s0 = a.sqrt();
+        let lo = (s0 - 7.0).max(0.0);
+        let hi = s0 + 7.0;
+        const PANELS: usize = 256;
+        let h = (hi - lo) / (PANELS as f64);
+        let lg = crate::validation::meta::dist::log_gamma(a);
+        let integrand = |s: f64| -> f64 {
+            let weight = if s <= 1e-15 {
+                if (df - 1.0).abs() < 1e-12 {
+                    2.0 / std::f64::consts::PI.sqrt()
+                } else {
+                    0.0
+                }
+            } else {
+                (2.0_f64.ln() + (df - 1.0) * s.ln() - s * s - lg).exp()
+            };
+            let scale = (2.0 * s * s / df).sqrt();
+            let c = t_crit * scale;
+            let rej = if one_tailed {
+                1.0 - self.normal_cdf(c - delta)
+            } else {
+                (1.0 - self.normal_cdf(c - delta)) + self.normal_cdf(-c - delta)
+            };
+            weight * rej
+        };
+        let mut acc = integrand(lo) + integrand(hi);
+        for i in 1..PANELS {
+            let coeff = if i % 2 == 1 { 4.0 } else { 2.0 };
+            acc += coeff * integrand(lo + (i as f64) * h);
+        }
+        (acc * h / 3.0).clamp(0.0, 1.0)
+    }
+
+    /// Calculate power for independent samples t-test (exact non-central t, df = 2n - 2).
     fn t_test_independent_power(&self, n: f64, d: f64, alpha: f64, one_tailed: bool) -> f64 {
         if n <= 1.0 || !d.is_finite() || !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
             return alpha.clamp(0.0, 1.0);
         }
-        let z_alpha = if one_tailed {
-            self.z_critical(alpha)
-        } else {
-            self.z_critical(alpha / 2.0)
-        };
+        let df = 2.0 * (n - 1.0);
         let delta = d.abs() * (n / 2.0).sqrt();
-        if one_tailed {
-            self.normal_cdf(delta - z_alpha).clamp(0.0, 1.0)
-        } else {
-            (self.normal_cdf(delta - z_alpha) + self.normal_cdf(-delta - z_alpha)).clamp(0.0, 1.0)
-        }
+        self.noncentral_t_power(df, delta, alpha, one_tailed)
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Calculate power for one-sample t-test
+    /// Calculate power for one-sample t-test (exact non-central t, df = n - 1).
     fn t_test_one_sample_power(&self, n: f64, d: f64, alpha: f64, one_tailed: bool) -> f64 {
         if n <= 1.0 || !d.is_finite() || !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
             return alpha.clamp(0.0, 1.0);
         }
-        let z_alpha = if one_tailed {
-            self.z_critical(alpha)
-        } else {
-            self.z_critical(alpha / 2.0)
-        };
+        let df = n - 1.0;
         let delta = d.abs() * n.sqrt();
-        if one_tailed {
-            self.normal_cdf(delta - z_alpha).clamp(0.0, 1.0)
-        } else {
-            (self.normal_cdf(delta - z_alpha) + self.normal_cdf(-delta - z_alpha)).clamp(0.0, 1.0)
-        }
+        self.noncentral_t_power(df, delta, alpha, one_tailed)
     }
 
     /// Calculate power for paired samples t-test
@@ -166,7 +205,7 @@ impl PowerCalculator {
         }
 
         // Fisher z-transformation
-        let r_clamped = r.clamp(-0.9999, 0.9999);
+        let r_clamped = r.clamp(-(1.0 - 1e-12), 1.0 - 1e-12);
         let z_r = ((1.0 + r_clamped) / (1.0 - r_clamped)).ln() / 2.0;
         let z_alpha = if one_tailed {
             self.z_critical(alpha)
@@ -525,5 +564,28 @@ mod tests {
         let z_025 = calc.z_critical(0.025);
         // Should be approximately 1.96
         assert!(z_025 > 1.9 && z_025 < 2.0);
+    }
+
+    #[test]
+    fn test_small_sample_ttest_power_matches_exact_noncentral_t() {
+        let calc = PowerCalculator::new();
+        let mut cfg = PowerAnalysisConfig::default();
+        cfg.test = StatisticalTest::TTestIndependent;
+        cfg.effect_size.magnitude = 1.5;
+        cfg.alpha = 0.05;
+        cfg.one_tailed = false;
+        // n=3 per group => df=4, delta = 1.5*sqrt(1.5), exact non-central t power = 0.2931946
+        // (normal approximation falsely reported ~0.451)
+        let res = calc.calculate_power(&cfg, 3);
+        assert!(
+            (res.power - 0.293_194_6).abs() < 1e-4,
+            "Small-sample independent t power must match exact non-central t (got {})",
+            res.power
+        );
+        // n=2 per group one-sample (df=1) null identity must equal alpha
+        cfg.test = StatisticalTest::TTestOneSample;
+        cfg.effect_size.magnitude = 0.0;
+        let null_res = calc.calculate_power(&cfg, 2);
+        assert!((null_res.power - 0.05).abs() < 1e-6);
     }
 }

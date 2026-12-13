@@ -19,6 +19,12 @@ impl MetaAnalyzer {
         Self { config }
     }
 
+    /// Read-only access to the analyzer configuration.
+    #[must_use]
+    pub const fn config(&self) -> &MetaAnalysisConfig {
+        &self.config
+    }
+
     fn build_empty_result(&self) -> MetaAnalysisResult {
         MetaAnalysisResult {
             config: self.config.clone(),
@@ -108,16 +114,41 @@ impl MetaAnalyzer {
 
     fn build_individual_study_results(
         studies: &[Study],
+        norm_effects: &[f64],
+        norm_variances: &[f64],
         weights: &[f64],
         sum_weights: f64,
-        pooled_effect: f64,
     ) -> Vec<StudyResult> {
+        let fixed_weights: Vec<f64> = norm_variances
+            .iter()
+            .map(|&v| 1.0 / v.max(super::heterogeneity::RELATIVE_VARIANCE_FLOOR))
+            .collect();
+        let sum_fe: f64 = fixed_weights.iter().sum();
+        let mean_fe = if sum_fe.is_finite() && sum_fe > 0.0 {
+            norm_effects
+                .iter()
+                .zip(fixed_weights.iter())
+                .map(|(&y, &w)| y * w)
+                .sum::<f64>()
+                / sum_fe
+        } else {
+            0.0
+        };
         studies
             .iter()
-            .zip(weights.iter())
-            .map(|(s, w)| {
-                let w_percent = 100.0 * w / sum_weights;
-                let q_contrib = w * (s.effect_size - pooled_effect).powi(2);
+            .zip(
+                norm_effects
+                    .iter()
+                    .zip(weights.iter().zip(fixed_weights.iter())),
+            )
+            .map(|(s, (&y_norm, (w, w_fe)))| {
+                let w_percent = if sum_weights > 0.0 {
+                    100.0 * w / sum_weights
+                } else {
+                    0.0
+                };
+                // Cochran's Q decomposition: Q_i = w_{i,FE} * (y_i - \hat{\mu}_{FE})^2 so \sum Q_i == Q
+                let q_contrib = w_fe * (y_norm - mean_fe).powi(2);
                 StudyResult {
                     study_id: s.id.clone(),
                     effect_size: s.effect_size,
@@ -148,23 +179,50 @@ impl MetaAnalyzer {
         let k = studies.len();
         let total_n: usize = studies.iter().map(|s| s.sample_size).sum();
 
-        let variances: Vec<f64> = studies
+        let mut ses: Vec<f64> = studies
             .iter()
-            .map(|s| s.standard_error.max(1e-6).powi(2))
+            .map(|s| s.standard_error)
+            .filter(|se| se.is_finite() && *se > 0.0)
+            .collect();
+        ses.sort_by(f64::total_cmp);
+        let se_scale = ses.get(ses.len() / 2).copied().unwrap_or(1.0);
+        let var_scale = se_scale * se_scale;
+
+        let norm_studies: Vec<Study> = studies
+            .iter()
+            .map(|s| Study {
+                effect_size: s.effect_size / se_scale,
+                standard_error: s.standard_error / se_scale,
+                ..s.clone()
+            })
+            .collect();
+        let norm_effects: Vec<f64> = norm_studies.iter().map(|s| s.effect_size).collect();
+        let norm_variances: Vec<f64> = norm_studies
+            .iter()
+            .map(|s| {
+                (s.standard_error * s.standard_error)
+                    .max(super::heterogeneity::RELATIVE_VARIANCE_FLOOR)
+            })
             .collect();
 
-        let tau_squared = match self.config.model {
+        let tau_norm = match self.config.model {
             MetaAnalysisModel::FixedEffect => 0.0,
             MetaAnalysisModel::RandomEffects | MetaAnalysisModel::Mixed => {
-                self.estimate_tau_squared(studies, &variances)
+                self.estimate_tau_squared(&norm_studies, &norm_variances)
             }
         };
+        let tau_squared = tau_norm * var_scale;
 
         debug!("Estimated tau² = {}", tau_squared);
 
-        let (weights, sum_weights) = Self::calculate_study_weights(&variances, tau_squared);
-        let pooled_effect = Self::calculate_weighted_mean_effect(studies, &weights, sum_weights);
-        let pooled_se = Self::calculate_pooled_se(sum_weights);
+        let (norm_weights, norm_sum_weights) =
+            Self::calculate_study_weights(&norm_variances, tau_norm);
+        let pooled_effect =
+            Self::calculate_weighted_mean_effect(&norm_studies, &norm_weights, norm_sum_weights)
+                * se_scale;
+        let pooled_se = Self::calculate_pooled_se(norm_sum_weights) * se_scale;
+        let weights: Vec<f64> = norm_weights.iter().map(|&w| w / var_scale).collect();
+        let sum_weights = norm_sum_weights / var_scale;
 
         let z_critical = self.z_critical(self.config.confidence_level);
         let ci_lower = pooled_effect - z_critical * pooled_se;
@@ -173,11 +231,18 @@ impl MetaAnalyzer {
         let prediction_interval =
             self.calculate_prediction_interval(pooled_effect, pooled_se, tau_squared, k);
 
-        let heterogeneity =
-            self.calculate_heterogeneity(studies, &weights, &variances, tau_squared);
+        let mut heterogeneity =
+            self.calculate_heterogeneity(&norm_studies, &norm_weights, &norm_variances, tau_norm);
+        heterogeneity.tau_squared = tau_squared;
+        heterogeneity.tau = tau_squared.max(0.0).sqrt();
 
-        let study_results =
-            Self::build_individual_study_results(studies, &weights, sum_weights, pooled_effect);
+        let study_results = Self::build_individual_study_results(
+            studies,
+            &norm_effects,
+            &norm_variances,
+            &weights,
+            sum_weights,
+        );
 
         let bias_tests = self.test_publication_bias(studies);
         let model_fit =
@@ -228,7 +293,8 @@ impl MetaAnalyzer {
         pooled_effect: f64,
         tau_squared: f64,
     ) -> ModelFitStats {
-        super::heterogeneity::calculate_model_fit(
+        super::heterogeneity::calculate_model_fit_with_config(
+            &self.config,
             studies,
             study_results,
             pooled_effect,
@@ -544,5 +610,173 @@ mod tests {
         let res_reml = analyzer.analyze(&studies);
         assert_eq!(res_reml.k, 3);
         assert!(!res_reml.bias_tests.is_empty());
+    }
+
+    #[test]
+    fn test_cochran_q_contributions_sum_to_overall_q_under_random_effects() {
+        let heterogeneous_studies = vec![
+            Study {
+                id: "h1".to_string(),
+                name: "H1".to_string(),
+                effect_size: 0.15,
+                standard_error: 0.08,
+                sample_size: 200,
+                confidence_interval: None,
+                year: None,
+                source: StudySource::Empirical,
+                metadata: HashMap::new(),
+            },
+            Study {
+                id: "h2".to_string(),
+                name: "H2".to_string(),
+                effect_size: 0.95,
+                standard_error: 0.10,
+                sample_size: 160,
+                confidence_interval: None,
+                year: None,
+                source: StudySource::Empirical,
+                metadata: HashMap::new(),
+            },
+            Study {
+                id: "h3".to_string(),
+                name: "H3".to_string(),
+                effect_size: -0.25,
+                standard_error: 0.12,
+                sample_size: 120,
+                confidence_interval: None,
+                year: None,
+                source: StudySource::Simulation,
+                metadata: HashMap::new(),
+            },
+            Study {
+                id: "h4".to_string(),
+                name: "H4".to_string(),
+                effect_size: 0.60,
+                standard_error: 0.07,
+                sample_size: 260,
+                confidence_interval: None,
+                year: None,
+                source: StudySource::Experimental,
+                metadata: HashMap::new(),
+            },
+        ];
+
+        for method in [
+            HeterogeneityMethod::DerSimonianLaird,
+            HeterogeneityMethod::REML,
+            HeterogeneityMethod::MaximumLikelihood,
+            HeterogeneityMethod::Hedges,
+            HeterogeneityMethod::HunterSchmidt,
+        ] {
+            let analyzer = MetaAnalyzer::new(MetaAnalysisConfig {
+                model: MetaAnalysisModel::RandomEffects,
+                heterogeneity_method: method,
+                ..Default::default()
+            });
+            let res = analyzer.analyze(&heterogeneous_studies);
+            assert!(
+                res.heterogeneity.tau_squared > 0.05,
+                "expected positive tau^2 for {method:?}"
+            );
+            let sum_qi: f64 = res.study_results.iter().map(|sr| sr.q_contribution).sum();
+            assert!(
+                (sum_qi - res.heterogeneity.q).abs() < 1e-11,
+                "Cochran Q decomposition failed for {method:?}: sum(Q_i)={sum_qi} != Q={}",
+                res.heterogeneity.q
+            );
+        }
+    }
+
+    #[test]
+    fn test_meta_analysis_viechtbauer_reml_oracle_and_bidirectional_scale_equivariance() {
+        // Viechtbauer metafor reference dataset (tips:convergence_problems_rma Example 1):
+        // yi = [-0.47, -1.56, 0.18, 0.88, 0.74, 0.89, -0.05, 0.52, 2.08, 0.81]
+        // vi = [0.663, 0.660, 0.125, 0.068, 0.971, 0.094, 0.509, 0.887, 0.704, 0.556]
+        // metafor REML tau^2 = 0.19878
+        let yi: [f64; 10] = [
+            -0.47, -1.56, 0.18, 0.88, 0.74, 0.89, -0.05, 0.52, 2.08, 0.81,
+        ];
+        let vi: [f64; 10] = [
+            0.663, 0.660, 0.125, 0.068, 0.971, 0.094, 0.509, 0.887, 0.704, 0.556,
+        ];
+        let mk_studies = |scale: f64| -> Vec<Study> {
+            yi.iter()
+                .zip(vi.iter())
+                .enumerate()
+                .map(|(idx, (&y, &v))| Study {
+                    id: format!("v{idx}"),
+                    name: format!("V{idx}"),
+                    effect_size: y * scale,
+                    standard_error: v.sqrt() * scale,
+                    sample_size: 40,
+                    confidence_interval: None,
+                    year: None,
+                    source: StudySource::Empirical,
+                    metadata: HashMap::new(),
+                })
+                .collect()
+        };
+        let base_studies = mk_studies(1.0);
+        let analyzer_reml = MetaAnalyzer::new(MetaAnalysisConfig {
+            model: MetaAnalysisModel::RandomEffects,
+            heterogeneity_method: HeterogeneityMethod::REML,
+            ..Default::default()
+        });
+        let base = analyzer_reml.analyze(&base_studies);
+        assert!(
+            (base.heterogeneity.tau_squared - 0.198_78).abs() < 5e-4,
+            "Viechtbauer REML tau^2 expected ~0.19878, got {}",
+            base.heterogeneity.tau_squared
+        );
+
+        for method in [
+            HeterogeneityMethod::DerSimonianLaird,
+            HeterogeneityMethod::REML,
+            HeterogeneityMethod::MaximumLikelihood,
+        ] {
+            let az = MetaAnalyzer::new(MetaAnalysisConfig {
+                model: MetaAnalysisModel::RandomEffects,
+                heterogeneity_method: method,
+                ..Default::default()
+            });
+            let u = az.analyze(&base_studies);
+            let k = u.k as f64;
+            let k_eff = if matches!(method, HeterogeneityMethod::REML) {
+                k - 1.0
+            } else {
+                k
+            };
+            for &c in &[1e-30_f64, 1e30_f64] {
+                let s = az.analyze(&mk_studies(c));
+                assert!(
+                    ((s.pooled_effect / c) - u.pooled_effect).abs() < 1e-11,
+                    "{method:?} scale {c} pooled_effect drifted"
+                );
+                assert!(
+                    ((s.pooled_se / c) - u.pooled_se).abs() < 1e-11,
+                    "{method:?} scale {c} pooled_se drifted"
+                );
+                assert!(
+                    ((s.heterogeneity.tau_squared / (c * c)) - u.heterogeneity.tau_squared).abs()
+                        < 1e-10,
+                    "{method:?} scale {c} tau^2 drifted"
+                );
+                assert!(
+                    (s.heterogeneity.q - u.heterogeneity.q).abs() < 1e-10,
+                    "{method:?} scale {c} Q drifted"
+                );
+                assert!(
+                    (s.heterogeneity.i_squared - u.heterogeneity.i_squared).abs() < 1e-10,
+                    "{method:?} scale {c} I^2 drifted"
+                );
+                let ll_u = u.model_fit.log_likelihood.unwrap();
+                let ll_s = s.model_fit.log_likelihood.unwrap();
+                assert!(
+                    (ll_s - (ll_u - k_eff * c.ln())).abs() < 1e-9,
+                    "{method:?} scale {c} log_likelihood Jacobian drifted: {ll_s} vs {}",
+                    ll_u - k_eff * c.ln()
+                );
+            }
+        }
     }
 }

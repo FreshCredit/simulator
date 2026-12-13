@@ -592,3 +592,58 @@ pub struct PatternSummary {
     /// total runs
     pub total_runs: usize,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_experiment_pattern_parameter_sweep_serde_roundtrip() {
+        let pattern = ExperimentPattern::ParameterSweep(SweepConfig {
+            parameters: vec![SweepParameter {
+                name: "alpha".to_string(),
+                param_type: ParameterType::Float,
+                start: 0.1,
+                end: 0.9,
+                step: Some(0.2),
+                values: None,
+            }],
+            replications: 8,
+            seed: Some(42),
+            sampling: SamplingMethod::LatinHypercube,
+            sample_count: Some(16),
+        });
+        let json = serde_json::to_string(&pattern).expect("serialize pattern");
+        assert!(json.contains("\"type\":\"parameter_sweep\""));
+        let decoded: ExperimentPattern = serde_json::from_str(&json).expect("deserialize pattern");
+        assert_eq!(decoded, pattern);
+    }
+
+    #[test]
+    fn test_experiment_pattern_ab_test_and_summary_roundtrip() {
+        let ab = ExperimentPattern::ABTest(Box::new(ABTestConfig {
+            control: ExperimentConfig {
+                name: "ctrl".to_string(),
+                description: None,
+                parameters: HashMap::new(),
+                agent_config: None,
+                environment_config: None,
+            },
+            treatment: ExperimentConfig {
+                name: "trt".to_string(),
+                description: Some("boosted".to_string()),
+                parameters: HashMap::new(),
+                agent_config: None,
+                environment_config: None,
+            },
+            replications: 10,
+            seed: Some(7),
+            metrics: vec!["gini".to_string()],
+            statistical_test: StatisticalTest::TTest,
+            alpha: 0.05,
+        }));
+        let json = serde_json::to_string(&ab).expect("serialize ab");
+        let decoded: ExperimentPattern = serde_json::from_str(&json).expect("deserialize ab");
+        assert_eq!(decoded, ab);
+    }
+}

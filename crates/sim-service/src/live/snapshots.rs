@@ -532,7 +532,7 @@ fn build_large_group_edges(
 ) {
     let (leader_id, _) = members
         .iter()
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
         .copied()
         .unwrap_or((0, 0.0));
 

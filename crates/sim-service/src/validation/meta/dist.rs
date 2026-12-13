@@ -60,91 +60,108 @@ pub fn z_critical(confidence: f64) -> f64 {
     normal_quantile(1.0 - alpha / 2.0)
 }
 
-fn chi_square_cdf_even(x: f64, nu: usize, df: f64) -> f64 {
-    let m = nu / 2;
-    let z = x / 2.0;
-    if z > 500.0 {
-        let wh_z = ((x / df).cbrt() - (1.0 - 2.0 / (9.0 * df))) / (2.0 / (9.0 * df)).sqrt();
-        return normal_cdf(wh_z).clamp(0.0, 1.0);
+fn lentz_step(d: &mut f64, c: &mut f64, h: &mut f64, num: f64, add: f64) -> f64 {
+    const FPMIN: f64 = 1e-300;
+    *d = num * *d + add;
+    if d.abs() < FPMIN {
+        *d = FPMIN;
     }
-    let mut sum = 1.0;
-    let mut term = 1.0;
-    for j in 1..m {
-        term *= z / j as f64;
-        sum += term;
+    *c = add + num / *c;
+    if c.abs() < FPMIN {
+        *c = FPMIN;
     }
-    (1.0 - (-z).exp() * sum).clamp(0.0, 1.0)
+    *d = 1.0 / *d;
+    let del = *d * *c;
+    *h *= del;
+    del
 }
 
-fn chi_square_cdf_gamma(x: f64, df: f64) -> f64 {
-    let a = df / 2.0;
-    let z = x / 2.0;
-    if z < a + 1.0 {
-        let ln_gamma_a = log_gamma(a);
-        let mut term = 1.0 / a;
-        let mut sum = term;
-        for n in 1..100 {
-            term *= z / (a + n as f64);
-            sum += term;
-            if term.abs() < sum.abs() * 1e-15 {
+/// Regularized lower incomplete gamma function P(a, x) = γ(a, x) / Γ(a)
+/// (Press et al., Numerical Recipes §6.2: series for x < a + 1, modified Lentz CF for x >= a + 1).
+fn regularized_gamma_p(a: f64, x: f64) -> f64 {
+    if !a.is_finite() || !x.is_finite() || a <= 0.0 || x <= 0.0 {
+        return 0.0;
+    }
+    let ln_ga = log_gamma(a);
+    if x < a + 1.0 {
+        let (mut ap, mut del, mut sum) = (a, 1.0 / a, 1.0 / a);
+        for _ in 0..400 {
+            ap += 1.0;
+            del *= x / ap;
+            sum += del;
+            if del.abs() < sum.abs() * 1e-15 {
                 break;
             }
         }
-        let factor = a * z.ln() - z - ln_gamma_a;
-        (factor.exp() * sum).clamp(0.0, 1.0)
+        (sum * (-x + a * x.ln() - ln_ga).exp()).clamp(0.0, 1.0)
     } else {
-        let wh_z = ((x / df).cbrt() - (1.0 - 2.0 / (9.0 * df))) / (2.0 / (9.0 * df)).sqrt();
-        normal_cdf(wh_z).clamp(0.0, 1.0)
+        let mut b = x + 1.0 - a;
+        let (mut c, mut d) = (1e300, 1.0 / b);
+        let mut h = d;
+        for i in 1..=400 {
+            let i_f = i as f64;
+            b += 2.0;
+            if (lentz_step(&mut d, &mut c, &mut h, -i_f * (i_f - a), b) - 1.0).abs() < 1e-15 {
+                break;
+            }
+        }
+        (1.0 - ((-x + a * x.ln() - ln_ga).exp() * h).clamp(0.0, 1.0)).clamp(0.0, 1.0)
     }
 }
 
-/// Chi-square cumulative distribution function
+/// Chi-square cumulative distribution function for arbitrary real `df > 0`
+/// via exact regularized lower incomplete gamma `P(df / 2, x / 2)`.
 #[must_use]
 pub fn chi_square_cdf(x: f64, df: f64) -> f64 {
     if !x.is_finite() || !df.is_finite() || x <= 0.0 || df <= 0.0 {
         return 0.0;
     }
-    let nu = (df.round() as usize).max(1);
-
-    if nu == 1 {
-        return (2.0 * normal_cdf(x.sqrt()) - 1.0).clamp(0.0, 1.0);
-    }
-    if nu == 2 {
-        return (1.0 - (-x / 2.0).exp()).clamp(0.0, 1.0);
-    }
-    if nu % 2 == 0 {
-        return chi_square_cdf_even(x, nu, df);
-    }
-    chi_square_cdf_gamma(x, df)
+    regularized_gamma_p(0.5 * df, 0.5 * x)
 }
 
-fn student_t_cdf_odd(theta: f64, sin_th: f64, cos_th: f64, nu: usize) -> f64 {
-    let mut s = 0.0;
-    let mut term = 1.0;
-    let cos2 = cos_th * cos_th;
-    let m = (nu - 1) / 2;
-    for j in 1..=m {
-        let coef = (2.0 * j as f64 - 2.0) / (2.0 * j as f64 - 1.0);
-        term = if j == 1 { 1.0 } else { term * coef * cos2 };
-        s += term;
+fn beta_cf(a: f64, b: f64, x: f64) -> f64 {
+    let (qab, qap, qam) = (a + b, a + 1.0, a - 1.0);
+    let mut c = 1.0;
+    let mut d = 1.0 - qab * x / qap;
+    if d.abs() < 1e-300 {
+        d = 1e-300;
     }
-    (0.5 + (theta + sin_th * cos_th * s) / std::f64::consts::PI).clamp(0.0, 1.0)
+    d = 1.0 / d;
+    let mut h = d;
+    for m in 1..=400 {
+        let m_f = m as f64;
+        let m2 = 2.0 * m_f;
+        let aa1 = m_f * (b - m_f) * x / ((qam + m2) * (a + m2));
+        lentz_step(&mut d, &mut c, &mut h, aa1, 1.0);
+        let aa2 = -(a + m_f) * (qab + m_f) * x / ((a + m2) * (qap + m2));
+        if (lentz_step(&mut d, &mut c, &mut h, aa2, 1.0) - 1.0).abs() < 1e-15 {
+            break;
+        }
+    }
+    h
 }
 
-fn student_t_cdf_even(sin_th: f64, cos_th: f64, nu: usize) -> f64 {
-    let mut s = 1.0;
-    let mut term = 1.0;
-    let cos2 = cos_th * cos_th;
-    let m = nu / 2;
-    for j in 1..m {
-        let coef = (2.0 * j as f64 - 1.0) / (2.0 * j as f64);
-        term *= coef * cos2;
-        s += term;
+/// Regularized incomplete beta function I_x(a, b) (Numerical Recipes §6.4).
+fn regularized_incomplete_beta(a: f64, b: f64, x: f64) -> f64 {
+    if !x.is_finite() || !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
+        return 0.0;
     }
-    (0.5 + 0.5 * sin_th * s).clamp(0.0, 1.0)
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let bt =
+        (log_gamma(a + b) - log_gamma(a) - log_gamma(b) + a * x.ln() + b * (1.0 - x).ln()).exp();
+    if x < (a + 1.0) / (a + b + 2.0) {
+        (bt * beta_cf(a, b, x) / a).clamp(0.0, 1.0)
+    } else {
+        (1.0 - bt * beta_cf(b, a, 1.0 - x) / b).clamp(0.0, 1.0)
+    }
 }
 
-/// Student's t cumulative distribution function
+/// Student's t cumulative distribution function for arbitrary real `df > 0`.
 #[must_use]
 pub fn student_t_cdf(t: f64, df: f64) -> f64 {
     if !t.is_finite() {
@@ -153,62 +170,77 @@ pub fn student_t_cdf(t: f64, df: f64) -> f64 {
     if !df.is_finite() || df <= 0.0 {
         return 0.5;
     }
-    if df >= 1000.0 {
+    if df >= 100_000.0 {
         return normal_cdf(t);
     }
-    let nu = (df.round() as usize).max(1);
-    let theta = (t / (nu as f64).sqrt()).atan();
-    let cos_th = theta.cos();
-    let sin_th = theta.sin();
-
-    if nu % 2 == 1 {
-        student_t_cdf_odd(theta, sin_th, cos_th, nu)
+    if t == 0.0 {
+        return 0.5;
+    }
+    let x = df / (df + t * t);
+    let ib = regularized_incomplete_beta(0.5 * df, 0.5, x);
+    if t > 0.0 {
+        (1.0 - 0.5 * ib).clamp(0.0, 1.0)
     } else {
-        student_t_cdf_even(sin_th, cos_th, nu)
+        (0.5 * ib).clamp(0.0, 1.0)
     }
 }
 
-/// Student's t quantile function
+/// Student's t quantile function for arbitrary real `df > 0`.
 #[must_use]
 pub fn student_t_quantile(p: f64, df: f64) -> f64 {
     if !p.is_finite() || !df.is_finite() || df <= 0.0 {
         return 0.0;
     }
-    let p_clamped = p.clamp(1e-9, 1.0 - 1e-9);
-    if df >= 1000.0 {
+    let p_clamped = p.clamp(1e-12, 1.0 - 1e-12);
+    if df >= 100_000.0 {
         return normal_quantile(p_clamped);
     }
-    let nu = (df.round() as usize).max(1);
-
-    if nu == 1 {
+    if (df - 1.0).abs() < 1e-12 {
         return (std::f64::consts::PI * (p_clamped - 0.5)).tan();
     }
-    if nu == 2 {
+    if (df - 2.0).abs() < 1e-12 {
         let num = 2.0 * p_clamped - 1.0;
         let den = (2.0 * p_clamped * (1.0 - p_clamped)).sqrt().max(1e-12);
         return num / den;
     }
 
-    let nu_f = nu as f64;
-    let ln_c_nu = log_gamma((nu_f + 1.0) / 2.0)
-        - log_gamma(nu_f / 2.0)
-        - 0.5 * (nu_f * std::f64::consts::PI).ln();
+    let ln_c_nu =
+        log_gamma((df + 1.0) / 2.0) - log_gamma(df / 2.0) - 0.5 * (df * std::f64::consts::PI).ln();
     let c_nu = ln_c_nu.exp();
 
     let mut x = normal_quantile(p_clamped);
-    for _ in 0..8 {
-        let cdf = student_t_cdf(x, nu_f);
-        let pdf = c_nu * (1.0 + x * x / nu_f).powf(-(nu_f + 1.0) / 2.0);
+    for _ in 0..16 {
+        let cdf = student_t_cdf(x, df);
+        let pdf = c_nu * (1.0 + x * x / df).powf(-(df + 1.0) / 2.0);
         if pdf < 1e-15 {
             break;
         }
         let diff = (cdf - p_clamped) / pdf;
         x -= diff;
-        if diff.abs() < 1e-10 {
+        if diff.abs() < 1e-12 {
             break;
         }
     }
-    x
+    if (student_t_cdf(x, df) - p_clamped).abs() <= 1e-9 {
+        return x;
+    }
+    // Safe monotonic bisection fallback for extreme small-df tails
+    let (mut lo, mut hi) = (-1.0_f64, 1.0_f64);
+    while student_t_cdf(lo, df) > p_clamped && lo > -1e9 {
+        lo *= 2.0;
+    }
+    while student_t_cdf(hi, df) < p_clamped && hi < 1e9 {
+        hi *= 2.0;
+    }
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        if student_t_cdf(mid, df) < p_clamped {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
 }
 
 /// Lanczos log-gamma approximation
@@ -266,5 +298,31 @@ mod tests {
         let t60 = student_t_quantile(0.975, 60.0);
         let t120 = student_t_quantile(0.975, 120.0);
         assert!(t30 > t60 && t60 > t120 && t120 > 1.97);
+    }
+
+    #[test]
+    fn test_chi_square_and_student_t_exact_and_fractional_df() {
+        // chi2(df=3) 95th percentile = 7.814727903251179
+        let c3 = chi_square_cdf(7.814_727_903_251_179, 3.0);
+        assert!((c3 - 0.95).abs() < 1e-11, "chi2(df=3) 95% mismatch: {c3}");
+
+        // Fractional df = 1.5 strictly distinct from df = 2.0
+        let c_frac = chi_square_cdf(2.5, 1.5);
+        let c_int2 = chi_square_cdf(2.5, 2.0);
+        assert!(
+            (c_frac - c_int2).abs() > 0.05,
+            "Fractional chi2 df=1.5 must not round to df=2.0: frac={c_frac}, int2={c_int2}"
+        );
+
+        // Fractional Student-t df = 2.5 strictly between df = 2.0 and df = 3.0
+        let t_2 = student_t_cdf(1.5, 2.0);
+        let t_2_5 = student_t_cdf(1.5, 2.5);
+        let t_3 = student_t_cdf(1.5, 3.0);
+        assert!(
+            t_2 < t_2_5 && t_2_5 < t_3,
+            "t2={t_2}, t2.5={t_2_5}, t3={t_3}"
+        );
+        let roundtrip = student_t_quantile(t_2_5, 2.5);
+        assert!((roundtrip - 1.5).abs() < 1e-9, "roundtrip={roundtrip}");
     }
 }
