@@ -381,10 +381,10 @@ mod tests {
 
         // Kuramoto phase wrapping preserves circle group bound for extreme values
         let wrapped_pos = crate::kuramoto_leakage::wrap_phase_pi(50.0 * std::f64::consts::PI);
-        assert!(wrapped_pos >= -std::f64::consts::PI && wrapped_pos <= std::f64::consts::PI);
+        assert!((-std::f64::consts::PI..=std::f64::consts::PI).contains(&wrapped_pos));
 
         let wrapped_neg = crate::kuramoto_leakage::wrap_phase_pi(-100.5 * std::f64::consts::PI);
-        assert!(wrapped_neg >= -std::f64::consts::PI && wrapped_neg <= std::f64::consts::PI);
+        assert!((-std::f64::consts::PI..=std::f64::consts::PI).contains(&wrapped_neg));
     }
 
     #[test]

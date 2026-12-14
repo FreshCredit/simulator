@@ -244,7 +244,7 @@ pub fn run_baylor_simulation(kappas: &[f32], seed: u64) -> BaylorEvaluationResul
     let paired_block_deltas = if n_agents == 0 {
         Vec::new()
     } else {
-        let n_blocks = if n_agents >= 20 && n_agents.is_multiple_of(20) {
+        let n_blocks = if n_agents >= 20 && n_agents % 20 == 0 {
             20
         } else {
             n_agents.min(20)

@@ -410,7 +410,7 @@ mod tests {
 
         let sim = consolidator.calculate_similarity(&m1, &m2);
         assert!(
-            sim >= 0.0 && sim <= 1.0,
+            (0.0..=1.0).contains(&sim),
             "Similarity {sim} must be bounded in [0.0, 1.0]"
         );
         assert!(sim.is_finite());

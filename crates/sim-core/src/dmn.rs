@@ -233,6 +233,7 @@ pub fn plan_action_with_nudges_and_horizon(
 }
 
 /// DMN planning with configurable Choice Architecture and simulation budget override
+#[allow(clippy::too_many_arguments)]
 pub fn plan_action_full(
     agent: &Agent,
     env: &Environment,

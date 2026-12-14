@@ -1757,7 +1757,7 @@ mod tests {
         });
         let r_ac = 0.999_995_f64;
         let r_bc = 0.999_990_f64;
-        let true_pr = 0.7071_f64;
+        let true_pr = std::f64::consts::FRAC_1_SQRT_2;
         let r_ab = r_ac * r_bc
             + true_pr * (((1.0 - r_ac) * (1.0 + r_ac)) * ((1.0 - r_bc) * (1.0 + r_bc))).sqrt();
         let mut corr = HashMap::new();

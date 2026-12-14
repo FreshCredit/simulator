@@ -20,6 +20,7 @@ impl AucValidationExperiment {
         Self
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn generate_csv(
         &self,
         auc: f64,

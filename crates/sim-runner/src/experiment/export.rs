@@ -85,7 +85,7 @@ impl ExperimentRunner {
 
         let mut sorted = values;
         sorted.sort_by(f64::total_cmp);
-        let median = if n.is_multiple_of(2) {
+        let median = if n % 2 == 0 {
             0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
         } else {
             sorted[n / 2]

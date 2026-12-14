@@ -247,6 +247,7 @@ impl DocasState {
     }
 
     /// Update DOCAS state using continuous DialConfig parameters
+    #[allow(clippy::too_many_arguments)]
     pub fn update_with_dials(
         &mut self,
         genome: &Genome,
@@ -289,6 +290,7 @@ impl DocasState {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_docas_dynamics(
         &mut self,
         genome: &Genome,

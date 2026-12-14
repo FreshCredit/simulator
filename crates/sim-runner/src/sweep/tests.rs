@@ -434,7 +434,7 @@ mod tests {
         let zero = *sample.get("zero_width").unwrap();
 
         assert!(
-            inv >= 2.0 && inv <= 10.0,
+            (2.0..=10.0).contains(&inv),
             "inverted bound should be respected: {inv}"
         );
         assert_eq!(zero, 5.0, "zero-width bound should produce exact value");

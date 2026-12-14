@@ -61,6 +61,7 @@ impl MorrisAnalyzer {
     }
 
     /// Run a single trajectory, updating `elementary_effects` and `total_runs`.
+    #[allow(clippy::too_many_arguments)]
     fn run_trajectory<F, R: Rng>(
         &self,
         parameters: &[SensitivityParameter],

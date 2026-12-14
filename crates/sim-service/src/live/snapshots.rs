@@ -406,6 +406,7 @@ fn build_agent_snapshots(sim: &Simulation) -> AgentSnapshotData {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_agent_snapshot(
     agent: &sim_core::Agent,
     tau: f32,
