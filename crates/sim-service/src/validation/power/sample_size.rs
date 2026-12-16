@@ -183,7 +183,7 @@ impl SampleSizeCalculator {
         if f_abs <= f64::EPSILON {
             return 10000;
         }
-        let z_alpha = z_critical(alpha / 2.0);
+        let z_alpha = z_critical(alpha);
         let z_beta = z_critical(1.0 - power);
 
         let z_sum = (z_alpha + z_beta).max(0.0);

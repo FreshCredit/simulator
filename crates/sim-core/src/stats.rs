@@ -476,8 +476,8 @@ impl DataQualityReport {
         let clean_values = clean_numeric(values);
         let required_n = required_sample_size(expected_effect_size, 0.05, 0.80);
         let sample_size_adequate = clean_values.len() >= required_n;
-        let outliers_iqr = detect_outliers(&clean_values);
-        let outliers_zscore = detect_outliers_zscore(&clean_values, 3.0);
+        let outliers_iqr = detect_outliers(values);
+        let outliers_zscore = detect_outliers_zscore(values, 3.0);
         let distribution_skewness = calculate_skewness(&clean_values);
         let distribution_kurtosis = calculate_kurtosis(&clean_values);
 
@@ -729,27 +729,36 @@ pub fn pearson_r(x: &[f32], y: &[f32]) -> Option<f32> {
         eprintln!("Warning: Detected outliers - x: {outliers_x:?}, y: {outliers_y:?}");
     }
 
-    let n = x.len() as f32;
-    let mean_x = x.iter().sum::<f32>() / n;
-    let mean_y = y.iter().sum::<f32>() / n;
+    let scale = x
+        .iter()
+        .chain(y.iter())
+        .map(|&v| f64::from(v).abs())
+        .fold(0.0_f64, f64::max);
+    if scale <= f64::MIN_POSITIVE || !scale.is_finite() {
+        return Some(0.0);
+    }
 
-    let mut num = 0.0;
-    let mut den_x = 0.0;
-    let mut den_y = 0.0;
+    let n = x.len() as f64;
+    let mean_x = x.iter().map(|&v| f64::from(v) / scale).sum::<f64>() / n;
+    let mean_y = y.iter().map(|&v| f64::from(v) / scale).sum::<f64>() / n;
+
+    let mut num = 0.0_f64;
+    let mut den_x = 0.0_f64;
+    let mut den_y = 0.0_f64;
 
     for i in 0..x.len() {
-        let dx = x[i] - mean_x;
-        let dy = y[i] - mean_y;
+        let dx = (f64::from(x[i]) / scale) - mean_x;
+        let dy = (f64::from(y[i]) / scale) - mean_y;
         num += dx * dy;
         den_x += dx * dx;
         den_y += dy * dy;
     }
 
     let den = (den_x * den_y).sqrt();
-    if den == 0.0 || !den.is_finite() {
+    if den <= f64::MIN_POSITIVE || !den.is_finite() {
         Some(0.0)
     } else {
-        Some((num / den).clamp(-1.0, 1.0))
+        Some(((num / den).clamp(-1.0, 1.0)) as f32)
     }
 }
 
@@ -757,7 +766,7 @@ pub mod metrics;
 pub use metrics::*;
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
-/// Mean and standard deviation
+/// Mean and standard deviation ($L_\infty$-equilibrated `f64` accumulation)
 #[must_use]
 pub fn mean_std(values: &[f32]) -> (f32, f32) {
     if values.is_empty() {
@@ -771,15 +780,27 @@ pub fn mean_std(values: &[f32]) -> (f32, f32) {
         return (0.0, 0.0);
     }
 
-    let n = clean_values.len() as f32;
-    let mean = clean_values.iter().sum::<f32>() / n;
+    let n = clean_values.len() as f64;
+    let mean_f64 = clean_values.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
 
     if clean_values.len() < 2 {
-        return (mean, 0.0);
+        return (mean_f64 as f32, 0.0);
     }
 
-    let variance = clean_values.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / (n - 1.0);
-    (mean, variance.sqrt())
+    let scale = clean_values
+        .iter()
+        .map(|&v| f64::from(v).abs())
+        .fold(0.0_f64, f64::max);
+    if scale <= f64::MIN_POSITIVE || !scale.is_finite() {
+        return (mean_f64 as f32, 0.0);
+    }
+    let mean_scaled = mean_f64 / scale;
+    let variance_scaled = clean_values
+        .iter()
+        .map(|&x| ((f64::from(x) / scale) - mean_scaled).powi(2))
+        .sum::<f64>()
+        / (n - 1.0);
+    (mean_f64 as f32, (variance_scaled.sqrt() * scale) as f32)
 }
 
 /// Confidence interval for mean (exact Student-t critical value across all df).
@@ -1480,5 +1501,35 @@ mod tests {
         let w30 = hi30 - lo30;
         let w31 = hi31 - lo31;
         assert!((w30 - w31).abs() < 0.25, "w30={w30}, w31={w31}");
+    }
+
+    #[test]
+    fn test_data_quality_report_preserves_raw_outlier_indices_and_extreme_f32_scale() {
+        let dirty = vec![
+            1.0_f32,
+            f32::NAN,
+            2.0,
+            3.0,
+            4.0,
+            5.0,
+            6.0,
+            7.0,
+            8.0,
+            9.0,
+            10.0,
+            f32::INFINITY,
+            100.0,
+        ];
+        let report = DataQualityReport::from_data(&dirty, 0.5);
+        assert_eq!(report.outliers_iqr, vec![12]);
+        assert_eq!(report.outliers_zscore, vec![12]);
+
+        // 1e25^2 overflows f32 (> 3.4e38) without f64 L_inf equilibration
+        let x_huge = vec![1e25_f32, 2e25, 3e25, 4e25, 5e25];
+        let y_huge = vec![2e25_f32, 4e25, 6e25, 8e25, 10e25];
+        let r = pearson_r(&x_huge, &y_huge).unwrap();
+        assert!((r - 1.0).abs() < 1e-5, "huge f32 pearson_r={r}");
+        let (m, sd) = mean_std(&x_huge);
+        assert!(m.is_finite() && sd.is_finite() && sd > 0.0);
     }
 }

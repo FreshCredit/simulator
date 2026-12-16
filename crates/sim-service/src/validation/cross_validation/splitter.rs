@@ -30,14 +30,16 @@ pub struct TrainTestSplit {
 impl Splitter for TrainTestSplit {
     fn split(&self, dataset: &Dataset) -> Vec<Fold> {
         let n = dataset.target.len().min(dataset.features.len());
-        if n == 0 {
+        if n < 2 {
             return Vec::new();
         }
-        let n_test = if n >= 2 {
-            ((n as f64 * self.test_size).round() as usize).clamp(1, n - 1)
-        } else {
-            0
-        };
+        let safe_test_size =
+            if self.test_size.is_finite() && self.test_size > 0.0 && self.test_size < 1.0 {
+                self.test_size
+            } else {
+                0.2
+            };
+        let n_test = ((n as f64 * safe_test_size).round() as usize).clamp(1, n - 1);
         let n_train = n - n_test;
 
         let mut indices: Vec<usize> = (0..n).collect();
@@ -73,10 +75,10 @@ pub struct KFold {
 impl Splitter for KFold {
     fn split(&self, dataset: &Dataset) -> Vec<Fold> {
         let n = dataset.target.len().min(dataset.features.len());
-        if self.n_splits == 0 || n == 0 {
+        if self.n_splits < 2 || n < 2 {
             return Vec::new();
         }
-        let k = self.n_splits.min(n);
+        let k = self.n_splits.min(n).max(2);
         let base_size = n / k;
         let remainder = n % k;
 
@@ -629,5 +631,34 @@ mod tests {
         let mut sizes: Vec<usize> = grp_folds.iter().map(|f| f.val_indices.len()).collect();
         sizes.sort_unstable();
         assert_eq!(sizes, vec![40, 100]);
+    }
+
+    #[test]
+    fn test_train_test_and_kfold_never_emit_empty_train_or_nan_split() {
+        let ds_1 = create_test_dataset(1);
+        assert!(TrainTestSplit {
+            test_size: f64::NAN,
+            shuffle: false,
+            seed: None,
+        }
+        .split(&ds_1)
+        .is_empty());
+        assert!(KFold {
+            n_splits: 5,
+            shuffle: false,
+            seed: None,
+        }
+        .split(&ds_1)
+        .is_empty());
+
+        let ds_5 = create_test_dataset(5);
+        let tts = TrainTestSplit {
+            test_size: f64::NAN,
+            shuffle: false,
+            seed: None,
+        }
+        .split(&ds_5);
+        assert_eq!(tts.len(), 1);
+        assert!(!tts[0].train_indices.is_empty() && !tts[0].val_indices.is_empty());
     }
 }

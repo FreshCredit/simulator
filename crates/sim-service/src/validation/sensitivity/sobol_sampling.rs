@@ -131,36 +131,39 @@ pub fn compute_s1(b: &[f64], a: &[f64], c: &[f64], n: usize) -> f64 {
     if n_valid < 2 {
         return 0.0;
     }
+    let max_abs_y = valid_triples
+        .iter()
+        .flat_map(|&(a, b, c)| [a.abs(), b.abs(), c.abs()])
+        .fold(0.0_f64, f64::max);
+    if max_abs_y <= f64::MIN_POSITIVE || !max_abs_y.is_finite() {
+        return 0.0;
+    }
+
     let n_f = n_valid as f64;
-    let mean_a: f64 = valid_triples.iter().map(|t| t.0).sum::<f64>() / n_f;
-    let mean_b: f64 = valid_triples.iter().map(|t| t.1).sum::<f64>() / n_f;
+    let mean_a: f64 = valid_triples.iter().map(|t| t.0 / max_abs_y).sum::<f64>() / n_f;
+    let mean_b: f64 = valid_triples.iter().map(|t| t.1 / max_abs_y).sum::<f64>() / n_f;
     let mean_y = (mean_a + mean_b) / 2.0;
 
     let denom = n_f - 1.0;
     let var_a: f64 = valid_triples
         .iter()
-        .map(|t| (t.0 - mean_y).powi(2))
+        .map(|t| ((t.0 / max_abs_y) - mean_y).powi(2))
         .sum::<f64>()
         / denom;
     let var_b: f64 = valid_triples
         .iter()
-        .map(|t| (t.1 - mean_y).powi(2))
+        .map(|t| ((t.1 / max_abs_y) - mean_y).powi(2))
         .sum::<f64>()
         / denom;
     let var_y = (var_a + var_b) / 2.0;
-    let max_abs_y = valid_triples
-        .iter()
-        .flat_map(|&(a, b, _)| [a.abs(), b.abs()])
-        .fold(0.0_f64, f64::max);
-    let u_noise = max_abs_y * f64::EPSILON * 16.0;
-    let var_floor = (u_noise * u_noise).max(f64::MIN_POSITIVE);
+    let var_floor = (f64::EPSILON * 16.0).powi(2).max(f64::MIN_POSITIVE);
     if var_y <= var_floor || !var_y.is_finite() {
         return 0.0;
     }
 
     let v_cond: f64 = valid_triples
         .iter()
-        .map(|t| (t.1 - mean_y) * (t.2 - t.0))
+        .map(|t| ((t.1 / max_abs_y) - mean_y) * ((t.2 / max_abs_y) - (t.0 / max_abs_y)))
         .sum::<f64>()
         / denom;
 
@@ -194,36 +197,39 @@ pub fn compute_st(a: &[f64], b: &[f64], c: &[f64], n: usize) -> f64 {
     if n_valid < 2 {
         return 0.0;
     }
+    let max_abs_y = valid_triples
+        .iter()
+        .flat_map(|&(a, b, c)| [a.abs(), b.abs(), c.abs()])
+        .fold(0.0_f64, f64::max);
+    if max_abs_y <= f64::MIN_POSITIVE || !max_abs_y.is_finite() {
+        return 0.0;
+    }
+
     let n_f = n_valid as f64;
-    let mean_a: f64 = valid_triples.iter().map(|t| t.0).sum::<f64>() / n_f;
-    let mean_b: f64 = valid_triples.iter().map(|t| t.1).sum::<f64>() / n_f;
+    let mean_a: f64 = valid_triples.iter().map(|t| t.0 / max_abs_y).sum::<f64>() / n_f;
+    let mean_b: f64 = valid_triples.iter().map(|t| t.1 / max_abs_y).sum::<f64>() / n_f;
     let mean_y = (mean_a + mean_b) / 2.0;
 
     let denom = n_f - 1.0;
     let var_a: f64 = valid_triples
         .iter()
-        .map(|t| (t.0 - mean_y).powi(2))
+        .map(|t| ((t.0 / max_abs_y) - mean_y).powi(2))
         .sum::<f64>()
         / denom;
     let var_b: f64 = valid_triples
         .iter()
-        .map(|t| (t.1 - mean_y).powi(2))
+        .map(|t| ((t.1 / max_abs_y) - mean_y).powi(2))
         .sum::<f64>()
         / denom;
     let var_y = (var_a + var_b) / 2.0;
-    let max_abs_y = valid_triples
-        .iter()
-        .flat_map(|&(a, b, _)| [a.abs(), b.abs()])
-        .fold(0.0_f64, f64::max);
-    let u_noise = max_abs_y * f64::EPSILON * 16.0;
-    let var_floor = (u_noise * u_noise).max(f64::MIN_POSITIVE);
+    let var_floor = (f64::EPSILON * 16.0).powi(2).max(f64::MIN_POSITIVE);
     if var_y <= var_floor || !var_y.is_finite() {
         return 0.0;
     }
 
     let v_tot: f64 = valid_triples
         .iter()
-        .map(|t| (t.0 - t.2).powi(2))
+        .map(|t| ((t.0 / max_abs_y) - (t.2 / max_abs_y)).powi(2))
         .sum::<f64>()
         / (2.0 * denom);
 
@@ -341,5 +347,23 @@ mod tests {
         );
         assert_eq!(lo, 0.25);
         assert_eq!(hi, 0.25);
+    }
+
+    #[test]
+    fn test_sobol_s1_st_scale_invariant_at_macro_1e200() {
+        let a_unit = [1.0, 2.0, 3.0, 4.0, 5.0];
+        let b_unit = [2.0, 4.0, 1.0, 3.0, 5.0];
+        let c_unit = [1.0, 2.1, 2.9, 4.1, 4.9];
+        let s1_u = compute_s1(&b_unit, &a_unit, &c_unit, 5);
+        let st_u = compute_st(&a_unit, &b_unit, &c_unit, 5);
+
+        let a_macro: Vec<f64> = a_unit.iter().map(|v| v * 1e200).collect();
+        let b_macro: Vec<f64> = b_unit.iter().map(|v| v * 1e200).collect();
+        let c_macro: Vec<f64> = c_unit.iter().map(|v| v * 1e200).collect();
+        let s1_m = compute_s1(&b_macro, &a_macro, &c_macro, 5);
+        let st_m = compute_st(&a_macro, &b_macro, &c_macro, 5);
+
+        assert!((s1_u - s1_m).abs() < 1e-12, "s1_u={s1_u} vs s1_m={s1_m}");
+        assert!((st_u - st_m).abs() < 1e-12, "st_u={st_u} vs st_m={st_m}");
     }
 }

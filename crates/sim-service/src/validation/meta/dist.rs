@@ -142,7 +142,8 @@ fn beta_cf(a: f64, b: f64, x: f64) -> f64 {
 }
 
 /// Regularized incomplete beta function I_x(a, b) (Numerical Recipes §6.4).
-fn regularized_incomplete_beta(a: f64, b: f64, x: f64) -> f64 {
+#[must_use]
+pub fn regularized_incomplete_beta(a: f64, b: f64, x: f64) -> f64 {
     if !x.is_finite() || !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
         return 0.0;
     }
@@ -159,6 +160,182 @@ fn regularized_incomplete_beta(a: f64, b: f64, x: f64) -> f64 {
     } else {
         (1.0 - bt * beta_cf(b, a, 1.0 - x) / b).clamp(0.0, 1.0)
     }
+}
+
+/// F-distribution cumulative distribution function P(F_{df1, df2} <= x).
+#[must_use]
+pub fn f_cdf(x: f64, df1: f64, df2: f64) -> f64 {
+    if !x.is_finite()
+        || !df1.is_finite()
+        || !df2.is_finite()
+        || x <= 0.0
+        || df1 <= 0.0
+        || df2 <= 0.0
+    {
+        return 0.0;
+    }
+    let num = df1 * x;
+    let z = if num.is_finite() {
+        num / (num + df2)
+    } else {
+        1.0
+    };
+    regularized_incomplete_beta(0.5 * df1, 0.5 * df2, z)
+}
+
+/// Exact chi-square quantile via bracketed monotonic bisection over `chi_square_cdf`.
+#[must_use]
+pub fn chi_square_quantile(p: f64, df: f64) -> f64 {
+    if !p.is_finite() || !df.is_finite() || df <= 0.0 || p <= 0.0 {
+        return 0.0;
+    }
+    if p >= 1.0 {
+        return f64::INFINITY;
+    }
+    let p_clamped = p.clamp(1e-15, 1.0 - 1e-15);
+    let mut lo = 0.0_f64;
+    let mut hi = (df + 10.0).max(10.0);
+    while chi_square_cdf(hi, df) < p_clamped && hi < 1e12 {
+        lo = hi;
+        hi *= 2.0;
+    }
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        if chi_square_cdf(mid, df) < p_clamped {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Exact F-distribution quantile via bracketed monotonic bisection over `f_cdf`.
+#[must_use]
+pub fn f_quantile(p: f64, df1: f64, df2: f64) -> f64 {
+    if !p.is_finite()
+        || !df1.is_finite()
+        || !df2.is_finite()
+        || df1 <= 0.0
+        || df2 <= 0.0
+        || p <= 0.0
+    {
+        return 0.0;
+    }
+    if p >= 1.0 {
+        return f64::INFINITY;
+    }
+    let p_clamped = p.clamp(1e-15, 1.0 - 1e-15);
+    let mut lo = 0.0_f64;
+    let mut hi = 10.0_f64;
+    while f_cdf(hi, df1, df2) < p_clamped && hi < 1e18 {
+        lo = hi;
+        hi *= 2.0;
+    }
+    for _ in 0..96 {
+        let mid = 0.5 * (lo + hi);
+        if f_cdf(mid, df1, df2) < p_clamped {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Exact mode-anchored Poisson-mixture non-central chi-square CDF P(chi'^2_{df}(lambda) <= x).
+#[must_use]
+pub fn noncentral_chi_square_cdf(x: f64, df: f64, lambda: f64) -> f64 {
+    if !x.is_finite() || !df.is_finite() || !lambda.is_finite() || x <= 0.0 || df <= 0.0 {
+        return 0.0;
+    }
+    let lam = lambda.max(0.0);
+    if lam <= 1e-15 {
+        return chi_square_cdf(x, df);
+    }
+    let mu = 0.5 * lam;
+    let j0 = mu.floor() as u64;
+    let w0 = if j0 == 0 {
+        (-mu).exp()
+    } else {
+        let j0_f = j0 as f64;
+        (-mu + j0_f * mu.ln() - log_gamma(j0_f + 1.0)).exp()
+    };
+    let mut cdf = w0 * chi_square_cdf(x, df + 2.0 * (j0 as f64));
+    let mut wj = w0;
+    for step in 1..=100_000_u64 {
+        let j = j0 + step;
+        wj *= mu / (j as f64);
+        let term = wj * chi_square_cdf(x, df + 2.0 * (j as f64));
+        cdf += term;
+        if wj < 1e-16 && term < 1e-16 {
+            break;
+        }
+    }
+    wj = w0;
+    for j in (1..=j0).rev().take(100_000) {
+        wj *= (j as f64) / mu;
+        let term = wj * chi_square_cdf(x, df + 2.0 * ((j - 1) as f64));
+        cdf += term;
+        if wj < 1e-16 && term < 1e-16 {
+            break;
+        }
+    }
+    cdf.clamp(0.0, 1.0)
+}
+
+/// Exact mode-anchored Poisson-mixture non-central F CDF P(F'_{df1, df2}(lambda) <= x).
+#[must_use]
+pub fn noncentral_f_cdf(x: f64, df1: f64, df2: f64, lambda: f64) -> f64 {
+    if !x.is_finite()
+        || !df1.is_finite()
+        || !df2.is_finite()
+        || !lambda.is_finite()
+        || x <= 0.0
+        || df1 <= 0.0
+        || df2 <= 0.0
+    {
+        return 0.0;
+    }
+    let lam = lambda.max(0.0);
+    if lam <= 1e-15 {
+        return f_cdf(x, df1, df2);
+    }
+    let num = df1 * x;
+    let z = if num.is_finite() {
+        num / (num + df2)
+    } else {
+        1.0
+    };
+    let mu = 0.5 * lam;
+    let j0 = mu.floor() as u64;
+    let w0 = if j0 == 0 {
+        (-mu).exp()
+    } else {
+        let j0_f = j0 as f64;
+        (-mu + j0_f * mu.ln() - log_gamma(j0_f + 1.0)).exp()
+    };
+    let mut cdf = w0 * regularized_incomplete_beta(0.5 * df1 + (j0 as f64), 0.5 * df2, z);
+    let mut wj = w0;
+    for step in 1..=100_000_u64 {
+        let j = j0 + step;
+        wj *= mu / (j as f64);
+        let term = wj * regularized_incomplete_beta(0.5 * df1 + (j as f64), 0.5 * df2, z);
+        cdf += term;
+        if wj < 1e-16 && term < 1e-16 {
+            break;
+        }
+    }
+    wj = w0;
+    for j in (1..=j0).rev().take(100_000) {
+        wj *= (j as f64) / mu;
+        let term = wj * regularized_incomplete_beta(0.5 * df1 + ((j - 1) as f64), 0.5 * df2, z);
+        cdf += term;
+        if wj < 1e-16 && term < 1e-16 {
+            break;
+        }
+    }
+    cdf.clamp(0.0, 1.0)
 }
 
 /// Student's t cumulative distribution function for arbitrary real `df > 0`.

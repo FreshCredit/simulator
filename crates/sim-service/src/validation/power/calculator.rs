@@ -158,7 +158,7 @@ impl PowerCalculator {
         self.t_test_one_sample_power(n, d, alpha, one_tailed)
     }
 
-    /// Calculate power for one-way ANOVA using Cohen's f and Patnaik's non-central F approximation
+    /// Exact power for one-way ANOVA via F'_{k-1, k(n-1)}(n*k*f^2) Poisson mixture.
     fn anova_one_way_power(&self, n: f64, k: f64, f: f64, alpha: f64) -> f64 {
         if n <= 1.0
             || k <= 1.0
@@ -167,7 +167,7 @@ impl PowerCalculator {
             || alpha <= 0.0
             || alpha >= 1.0
         {
-            return alpha;
+            return alpha.clamp(0.0, 1.0);
         }
 
         let f_abs = f.abs();
@@ -176,26 +176,14 @@ impl PowerCalculator {
         let df_within = k * (n - 1.0);
 
         if lambda < 1e-12 {
-            return alpha;
+            return alpha.clamp(0.0, 1.0);
         }
 
         let f_crit = self.f_critical(df_between, df_within, alpha);
-
-        // Patnaik (1949) approximation: non-central F(nu1, nu2; lambda) ~ c * F(nu*, nu2)
-        // where c = (nu1 + lambda) / nu1, nu* = (nu1 + lambda)^2 / (nu1 + 2*lambda)
-        let c = (df_between + lambda) / df_between;
-        let nu_star = (df_between + lambda).powi(2) / (df_between + 2.0 * lambda);
-        let x = (f_crit / c).max(1e-12);
-
-        // Paulson (1942) normal approximation of F(nu*, df_within)
-        let a = 2.0 / (9.0 * nu_star);
-        let b = 2.0 / (9.0 * df_within);
-        let x_cbrt = x.cbrt();
-        let num = (1.0 - b) * x_cbrt - (1.0 - a);
-        let den = (a + b * x_cbrt * x_cbrt).sqrt().max(1e-12);
-        let z = num / den;
-
-        (1.0 - self.normal_cdf(z)).clamp(0.0, 1.0)
+        (1.0 - crate::validation::meta::dist::noncentral_f_cdf(
+            f_crit, df_between, df_within, lambda,
+        ))
+        .clamp(0.0, 1.0)
     }
 
     /// Calculate power for Pearson correlation using exact two-tailed / one-tailed normal power
@@ -224,7 +212,7 @@ impl PowerCalculator {
         }
     }
 
-    /// Calculate power for chi-square test using Patnaik (1949) / Abdel-Aty (1954) cube-root approximation
+    /// Exact power for chi-square test via Poisson-mixture non-central chi^2_{df}(n * w^2).
     fn chi_square_power(&self, n: f64, w: f64, df: usize, alpha: f64) -> f64 {
         if n <= 0.0 || !w.is_finite() || !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
             return alpha.clamp(0.0, 1.0);
@@ -238,18 +226,8 @@ impl PowerCalculator {
         }
 
         let chi2_crit = self.chi2_critical(df_f, alpha);
-
-        // Patnaik (1949) / Abdel-Aty (1954) two-moment non-central chi-square approximation:
-        // c = (df + 2*lambda) / (df + lambda), nu* = (df + lambda)^2 / (df + 2*lambda)
-        let c = (df_f + 2.0 * lambda) / (df_f + lambda);
-        let nu_star = (df_f + lambda).powi(2) / (df_f + 2.0 * lambda);
-        let y = (chi2_crit / (c * nu_star)).max(1e-12);
-
-        // Wilson-Hilferty cube-root transformation
-        let h = 2.0 / (9.0 * nu_star);
-        let z = (y.cbrt() - (1.0 - h)) / h.sqrt();
-
-        (1.0 - self.normal_cdf(z)).clamp(0.0, 1.0)
+        (1.0 - crate::validation::meta::dist::noncentral_chi_square_cdf(chi2_crit, df_f, lambda))
+            .clamp(0.0, 1.0)
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -416,35 +394,19 @@ impl PowerCalculator {
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Critical F-value approximation using Paulson (1942) / Wilson-Hilferty normal inversion
+    /// Exact upper-tail critical F-value F_{1 - alpha}(df1, df2) via regularized incomplete beta inversion.
     fn f_critical(&self, df1: f64, df2: f64, alpha: f64) -> f64 {
         let df1 = df1.max(1.0);
         let df2 = df2.max(1.0);
-        let z = self.z_critical(alpha);
-
-        let a = 2.0 / (9.0 * df1);
-        let b = 2.0 / (9.0 * df2);
-        let c = 1.0 - a;
-        let d = 1.0 - b;
-
-        let radicand = c * c * b + d * d * a - z * z * a * b;
-        let denom = d * d - z * z * b;
-
-        if radicand > 0.0 && denom > 0.05 {
-            let root = (c * d + z * radicand.sqrt()) / denom;
-            root.powi(3).max(0.01)
-        } else {
-            // Asymptotic fallback for extreme degrees of freedom
-            let chi2 = self.chi2_critical(df1, alpha);
-            (chi2 / df1).max(0.01)
-        }
+        let alpha_c = alpha.clamp(1e-12, 1.0 - 1e-12);
+        crate::validation::meta::dist::f_quantile(1.0 - alpha_c, df1, df2)
     }
 
-    /// Critical chi-square value approximation
+    /// Exact upper-tail critical chi-square value chi^2_{1 - alpha}(df) via incomplete gamma inversion.
     fn chi2_critical(&self, df: f64, alpha: f64) -> f64 {
-        // Wilson-Hilferty approximation
-        let z = self.z_critical(alpha);
-        df * (1.0 - 2.0 / (9.0 * df) + z * (2.0 / (9.0 * df)).sqrt()).powi(3)
+        let df = df.max(1.0);
+        let alpha_c = alpha.clamp(1e-12, 1.0 - 1e-12);
+        crate::validation::meta::dist::chi_square_quantile(1.0 - alpha_c, df)
     }
 }
 
@@ -587,5 +549,38 @@ mod tests {
         cfg.effect_size.magnitude = 0.0;
         let null_res = calc.calculate_power(&cfg, 2);
         assert!((null_res.power - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_exact_f_chi2_critical_and_noncentral_poisson_mixture_power() {
+        let calc = PowerCalculator::new();
+        // F_{0.999}(1, 2) = t_{0.9995, 2}^2 = 998.500 (old Paulson collapsed to 10.69)
+        let f_crit = calc.f_critical(1.0, 2.0, 0.001);
+        assert!((f_crit - 998.5).abs() < 0.05, "F(1,2)@0.001={f_crit}");
+
+        // chi2_{0.95}(1) = 1.9599639845^2 = 3.84145882; chi2_{0.02}(1) > 0
+        let c1_95 = calc.chi2_critical(1.0, 0.05);
+        assert!((c1_95 - 3.841_458_82).abs() < 1e-5, "chi2(1)@0.05={c1_95}");
+        let c1_low = calc.chi2_critical(1.0, 0.98);
+        assert!(
+            c1_low > 0.0,
+            "chi2 quantile must never be negative: {c1_low}"
+        );
+
+        // Exact non-central chi2(N=120, w=0.3, df=3, alpha=0.05): lambda=10.8 -> 0.79585109
+        let mut cfg = PowerAnalysisConfig::default();
+        cfg.test = StatisticalTest::ChiSquare;
+        cfg.effect_size.magnitude = 0.3;
+        cfg.num_groups = 4;
+        cfg.alpha = 0.05;
+        let chi2_pow = calc.calculate_power(&cfg, 30).power;
+        assert!(
+            (chi2_pow - 0.795_851_1).abs() < 1e-6,
+            "Exact non-central chi2 power={chi2_pow}"
+        );
+
+        // Exact ANOVA null identity (f=0 -> power == alpha even for df1=1, df2=2)
+        let null_anova = calc.anova_one_way_power(2.0, 2.0, 0.0, 0.05);
+        assert!((null_anova - 0.05).abs() < 1e-6);
     }
 }

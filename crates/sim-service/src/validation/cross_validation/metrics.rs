@@ -61,7 +61,7 @@ impl RegressionMetrics {
         diffs.iter().sum::<f64>() / diffs.len() as f64
     }
 
-    /// R-squared coefficient
+    /// R-squared coefficient ($L_\infty$-equilibrated for scale invariance across regimes)
     #[must_use]
     pub fn r2(predictions: &Predictions) -> f64 {
         let n = predictions
@@ -83,12 +83,29 @@ impl RegressionMetrics {
             return 0.0;
         }
 
-        let n_valid = pairs.len() as f64;
-        let mean_true = pairs.iter().map(|(t, _)| *t).sum::<f64>() / n_valid;
+        let scale = pairs
+            .iter()
+            .flat_map(|&(t, p)| [t.abs(), p.abs()])
+            .fold(0.0_f64, f64::max);
+        if scale <= f64::MIN_POSITIVE || !scale.is_finite() {
+            return 1.0;
+        }
 
-        let ss_res: f64 = pairs.iter().map(|(t, p)| (t - p).powi(2)).sum();
-        let ss_tot: f64 = pairs.iter().map(|(t, _)| (t - mean_true).powi(2)).sum();
-        let max_abs_t = pairs.iter().map(|(t, _)| t.abs()).fold(0.0_f64, f64::max);
+        let n_valid = pairs.len() as f64;
+        let mean_true = pairs.iter().map(|&(t, _)| t / scale).sum::<f64>() / n_valid;
+
+        let ss_res: f64 = pairs
+            .iter()
+            .map(|&(t, p)| ((t / scale) - (p / scale)).powi(2))
+            .sum();
+        let ss_tot: f64 = pairs
+            .iter()
+            .map(|&(t, _)| ((t / scale) - mean_true).powi(2))
+            .sum();
+        let max_abs_t = pairs
+            .iter()
+            .map(|&(t, _)| (t / scale).abs())
+            .fold(0.0_f64, f64::max);
         let tot_floor = (max_abs_t * f64::EPSILON * 16.0)
             .powi(2)
             .max(f64::MIN_POSITIVE);
@@ -100,11 +117,15 @@ impl RegressionMetrics {
             return 0.0;
         }
 
-        (1.0 - (ss_res / ss_tot)).min(1.0)
+        let ratio = ss_res / ss_tot;
+        if !ratio.is_finite() {
+            return 0.0;
+        }
+        (1.0 - ratio).min(1.0)
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Explained variance
+    /// Explained variance ($L_\infty$-equilibrated for scale invariance across regimes)
     #[must_use]
     pub fn explained_variance(predictions: &Predictions) -> f64 {
         let n = predictions
@@ -126,22 +147,33 @@ impl RegressionMetrics {
             return 0.0;
         }
 
+        let scale = pairs
+            .iter()
+            .flat_map(|&(t, p)| [t.abs(), p.abs()])
+            .fold(0.0_f64, f64::max);
+        if scale <= f64::MIN_POSITIVE || !scale.is_finite() {
+            return 1.0;
+        }
+
         let n_valid = pairs.len() as f64;
-        let mean_true = pairs.iter().map(|(t, _)| *t).sum::<f64>() / n_valid;
-        let mean_pred = pairs.iter().map(|(_, p)| *p).sum::<f64>() / n_valid;
+        let mean_true = pairs.iter().map(|&(t, _)| t / scale).sum::<f64>() / n_valid;
+        let mean_pred = pairs.iter().map(|&(_, p)| p / scale).sum::<f64>() / n_valid;
 
         let var_res: f64 = pairs
             .iter()
-            .map(|(t, p)| ((t - mean_true) - (p - mean_pred)).powi(2))
+            .map(|&(t, p)| (((t / scale) - mean_true) - ((p / scale) - mean_pred)).powi(2))
             .sum::<f64>()
             / n_valid;
 
         let var_tot: f64 = pairs
             .iter()
-            .map(|(t, _)| (t - mean_true).powi(2))
+            .map(|&(t, _)| ((t / scale) - mean_true).powi(2))
             .sum::<f64>()
             / n_valid;
-        let max_abs_t = pairs.iter().map(|(t, _)| t.abs()).fold(0.0_f64, f64::max);
+        let max_abs_t = pairs
+            .iter()
+            .map(|&(t, _)| (t / scale).abs())
+            .fold(0.0_f64, f64::max);
         let tot_floor = (max_abs_t * f64::EPSILON * 16.0)
             .powi(2)
             .max(f64::MIN_POSITIVE);
@@ -153,7 +185,11 @@ impl RegressionMetrics {
             return 0.0;
         }
 
-        (1.0 - (var_res / var_tot)).min(1.0)
+        let ratio = var_res / var_tot;
+        if !ratio.is_finite() {
+            return 0.0;
+        }
+        (1.0 - ratio).min(1.0)
     }
 
     /// Mean Absolute Percentage Error
@@ -864,5 +900,36 @@ mod tests {
                 < 1e-12
         );
         assert!((RegressionMetrics::mape(&base) - RegressionMetrics::mape(&micro)).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_r2_and_explained_variance_macro_micro_no_nan_one_collapse() {
+        // Anti-correlated predictions at 1e160 and 1e-170 must yield exact -27.0, NOT NaN -> 1.0
+        let anti_unit = Predictions {
+            true_values: vec![1.0, 2.0, 3.0],
+            predicted: vec![-1.0, -2.0, -3.0],
+            probabilities: None,
+        };
+        let expected_r2 = RegressionMetrics::r2(&anti_unit);
+        let expected_ev = RegressionMetrics::explained_variance(&anti_unit);
+        assert!(expected_r2 < -20.0 && expected_ev < -2.5);
+
+        for factor in [1e160_f64, 1e-170_f64] {
+            let scaled = Predictions {
+                true_values: anti_unit.true_values.iter().map(|v| v * factor).collect(),
+                predicted: anti_unit.predicted.iter().map(|v| v * factor).collect(),
+                probabilities: None,
+            };
+            let r2 = RegressionMetrics::r2(&scaled);
+            let ev = RegressionMetrics::explained_variance(&scaled);
+            assert!(
+                (r2 - expected_r2).abs() < 1e-9,
+                "Scale factor {factor:e}: r2={r2} vs {expected_r2}"
+            );
+            assert!(
+                (ev - expected_ev).abs() < 1e-9,
+                "Scale factor {factor:e}: ev={ev} vs {expected_ev}"
+            );
+        }
     }
 }

@@ -60,7 +60,7 @@ impl EffectSize for CohenD {
         let mean1 = data.group1_mean.unwrap_or(0.0);
         let mean2 = data.group2_mean.unwrap_or(0.0);
 
-        // Use pooled SD if available, otherwise calculate from group SDs
+        // Use pooled SD if available, otherwise calculate from group SDs (L_inf equilibrated)
         let pooled_sd = if let Some(psd) = data.pooled_std {
             if psd > 0.0 && psd.is_finite() {
                 psd
@@ -72,24 +72,29 @@ impl EffectSize for CohenD {
             let sd2 = data.group2_std.unwrap_or(0.0);
             if !sd1.is_finite() || sd1 <= 0.0 || !sd2.is_finite() || sd2 <= 0.0 {
                 0.0
-            } else if data.n1.is_none() && data.n2.is_none() {
-                // Unweighted pooled standard deviation (Cohen 1988, Eq. 2.5.2)
-                ((sd1 * sd1 + sd2 * sd2) / 2.0).sqrt()
             } else {
-                let n1 = data.n1.unwrap_or(1) as f64;
-                let n2 = data.n2.unwrap_or(1) as f64;
-                if n1 <= 1.0 && n2 <= 1.0 {
-                    // Small-sample/summary fallback
-                    ((sd1 * sd1 + sd2 * sd2) / 2.0).sqrt()
+                let sd_scale = sd1.max(sd2);
+                let u1 = sd1 / sd_scale;
+                let u2 = sd2 / sd_scale;
+                if data.n1.is_none() && data.n2.is_none() {
+                    // Unweighted pooled standard deviation (Cohen 1988, Eq. 2.5.2)
+                    sd_scale * ((u1 * u1 + u2 * u2) / 2.0).sqrt()
                 } else {
-                    let denom = (n1 + n2 - 2.0).max(1.0);
-                    let num = (n1 - 1.0).max(0.0) * sd1 * sd1 + (n2 - 1.0).max(0.0) * sd2 * sd2;
-                    (num / denom).sqrt()
+                    let n1 = data.n1.unwrap_or(1) as f64;
+                    let n2 = data.n2.unwrap_or(1) as f64;
+                    if n1 <= 1.0 && n2 <= 1.0 {
+                        // Small-sample/summary fallback
+                        sd_scale * ((u1 * u1 + u2 * u2) / 2.0).sqrt()
+                    } else {
+                        let denom = (n1 + n2 - 2.0).max(1.0);
+                        let num = (n1 - 1.0).max(0.0) * u1 * u1 + (n2 - 1.0).max(0.0) * u2 * u2;
+                        sd_scale * (num / denom).sqrt()
+                    }
                 }
             }
         };
 
-        if pooled_sd <= 0.0 || !pooled_sd.is_finite() {
+        if !mean1.is_finite() || !mean2.is_finite() || pooled_sd <= 0.0 || !pooled_sd.is_finite() {
             0.0
         } else {
             (mean1 - mean2) / pooled_sd
@@ -398,7 +403,14 @@ impl CohenF {
     /// Convert to eta-squared
     #[must_use]
     pub fn to_eta_squared(f: f64) -> f64 {
-        let f2 = f * f;
+        if !f.is_finite() {
+            return if f.is_nan() { 0.0 } else { 1.0 };
+        }
+        let fa = f.abs();
+        if fa >= 1.0e150 {
+            return 1.0;
+        }
+        let f2 = fa * fa;
         f2 / (1.0 + f2)
     }
 }
@@ -509,7 +521,17 @@ impl EffectSizeConverter {
     #[must_use]
     pub fn d_to_r(d: f64) -> f64 {
         if !d.is_finite() {
-            return if d > 0.0 { 1.0 } else { -1.0 };
+            return if d.is_nan() {
+                0.0
+            } else if d > 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+        }
+        let da = d.abs();
+        if da >= 1.0e150 {
+            return d.signum();
         }
         d / (d * d + 4.0).sqrt()
     }
@@ -528,9 +550,13 @@ impl EffectSizeConverter {
     #[must_use]
     pub fn d_to_eta2(d: f64) -> f64 {
         if !d.is_finite() {
-            return 0.0;
+            return if d.is_nan() { 0.0 } else { 1.0 };
         }
-        let d2 = d * d;
+        let da = d.abs();
+        if da >= 1.0e150 {
+            return 1.0;
+        }
+        let d2 = da * da;
         d2 / (d2 + 4.0)
     }
 
@@ -866,5 +892,27 @@ mod tests {
         };
         assert_eq!(CohenD.calculate(&missing_sd), 0.0);
         assert_eq!(GlassDelta.calculate(&missing_sd), 0.0);
+    }
+
+    #[test]
+    fn test_effect_size_macro_micro_scale_invariance_and_nan_safety() {
+        let d_macro = CohenD.calculate(&EffectSizeData {
+            group1_mean: Some(100e200),
+            group2_mean: Some(90e200),
+            group1_std: Some(10e200),
+            group2_std: Some(10e200),
+            n1: Some(25),
+            n2: Some(25),
+            ..Default::default()
+        });
+        assert!((d_macro - 1.0).abs() < 1e-12, "macro CohenD={d_macro}");
+
+        assert_eq!(EffectSizeConverter::d_to_r(f64::NAN), 0.0);
+        assert_eq!(EffectSizeConverter::d_to_r(1e200), 1.0);
+        assert_eq!(EffectSizeConverter::d_to_r(-1e200), -1.0);
+        assert_eq!(EffectSizeConverter::d_to_eta2(f64::NAN), 0.0);
+        assert_eq!(EffectSizeConverter::d_to_eta2(1e200), 1.0);
+        assert_eq!(CohenF::to_eta_squared(f64::NAN), 0.0);
+        assert_eq!(CohenF::to_eta_squared(1e200), 1.0);
     }
 }
