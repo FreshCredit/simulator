@@ -106,10 +106,10 @@ impl HofstedePredictionExperiment {
     // TAG: surface=simulation owner=research-team rule=SIM-001
     /// Train model on training set
     fn train_model(&self, train_set: &[CultureSample]) -> HofstedeModel {
-        let mut quadrant_sums: std::collections::HashMap<u8, Vec<f64>> =
-            std::collections::HashMap::new();
-        let mut quadrant_counts: std::collections::HashMap<u8, usize> =
-            std::collections::HashMap::new();
+        let mut quadrant_sums: std::collections::BTreeMap<u8, Vec<f64>> =
+            std::collections::BTreeMap::new();
+        let mut quadrant_counts: std::collections::BTreeMap<u8, usize> =
+            std::collections::BTreeMap::new();
 
         for culture in train_set {
             let dims = [

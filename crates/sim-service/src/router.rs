@@ -289,6 +289,7 @@ fn create_router_with_config_and_auth(
 
     // Start the continuous simulation loop
     live::spawn_simulation_loop(live_state.clone());
+    let result_store = Arc::new(ResultStore::new());
     let live_routes = build_live_routes(&live_state);
     let artifact_routes = build_artifact_routes(&artifact_store);
     let job_routes = build_job_routes(&job_store, &executor_config);
@@ -296,11 +297,11 @@ fn create_router_with_config_and_auth(
     let sweep_routes = build_sweep_routes(&job_store, &executor_config);
     let experiment_routes = build_experiment_routes(&executor_config);
     let battery_routes = build_battery_routes();
-    let pde4b_routes = build_pde4b_routes();
+    let pde4b_routes = build_pde4b_routes(&live_state);
     let neural_routes = build_neural_routes(&live_state);
     let ai_routes = build_ai_routes(&live_state);
     let analysis_routes = build_analysis_routes(&artifact_store, &ai_state);
-    let results_routes = build_results_routes();
+    let results_routes = build_results_routes(&result_store);
     let batch_routes = build_batch_routes(&executor_config);
     let health_routes = build_health_routes();
     let memory_routes = build_memory_routes();
@@ -313,11 +314,11 @@ fn create_router_with_config_and_auth(
     let meta_routes = build_meta_routes();
     let reproducibility_routes = build_reproducibility_routes();
     let visualization_routes = build_visualization_routes();
-    let cross_paper_routes = build_cross_paper_routes();
+    let cross_paper_routes = build_cross_paper_routes(&result_store);
     let export_routes = build_export_routes();
     let import_routes = build_import_routes();
     let research_routes = build_research_routes();
-    let docas_routes = build_docas_routes();
+    let docas_routes = build_docas_routes(&live_state);
     let ws_routes = build_ws_routes();
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -549,10 +550,10 @@ fn build_battery_routes() -> Router {
 }
 
 /// Builds the `pde4b_routes` router.
-fn build_pde4b_routes() -> Router {
+fn build_pde4b_routes(live_state: &LiveSimulationState) -> Router {
     // TAG: surface=simulation owner=research-team rule=SIM-001
     // PDE4B configuration routes
-    let pde4b_state = Pde4bState::new();
+    let pde4b_state = Pde4bState::with_live_state(live_state.clone());
     Router::new()
         .route(
             "/config/pde4b",
@@ -595,11 +596,11 @@ fn build_analysis_routes(artifact_store: &Arc<ArtifactStore>, ai_state: &Arc<AiS
 }
 
 /// Builds the `results_routes` router.
-fn build_results_routes() -> Router {
+fn build_results_routes(result_store: &Arc<ResultStore>) -> Router {
     // TAG: surface=simulation owner=research-team rule=SIM-001
     // Results API routes (P1-SIM-2: Result persistence)
     let results_state = ResultsState {
-        store: Arc::new(ResultStore::new()),
+        store: result_store.clone(),
     };
     Router::new()
         .route("/results", get(list_results).post(store_result))
@@ -917,7 +918,7 @@ fn build_visualization_routes() -> Router {
 }
 
 /// Builds the `cross_paper_routes` router.
-fn build_cross_paper_routes() -> Router {
+fn build_cross_paper_routes(result_store: &Arc<ResultStore>) -> Router {
     // Cross-Paper Meta-Analysis routes (P1-SIM-5: Cross-Paper Meta-Analysis)
     Router::new()
         .route("/cross-paper/analysis", get(get_cross_paper_analysis))
@@ -930,6 +931,7 @@ fn build_cross_paper_routes() -> Router {
         .route("/cross-paper/papers", get(list_papers))
         .route("/cross-paper/papers/:paper_id", get(get_paper_details))
         .route("/cross-paper/synthesis", get(get_synthesis))
+        .with_state(result_store.clone())
 }
 
 /// Builds the `export_routes` router.
@@ -983,8 +985,7 @@ fn build_research_routes() -> Router {
 }
 
 /// Builds the `docas_routes` router.
-fn build_docas_routes() -> Router {
-    let docas_state = Arc::new(crate::api::docas::DocasStreamState::new());
+fn build_docas_routes(live_state: &LiveSimulationState) -> Router {
     Router::new()
         .route(
             "/docas/snapshot",
@@ -997,7 +998,7 @@ fn build_docas_routes() -> Router {
             get(crate::api::docas::get_agent_docas_history),
         )
         .route("/docas/docas.js", get(crate::api::docas::docas_js))
-        .with_state(docas_state)
+        .with_state(live_state.clone())
 }
 
 /// Builds the `ws_routes` router.

@@ -2,21 +2,42 @@
 //!
 //! REST endpoints for aggregating results across all 12 research papers.
 
-use axum::{extract::Query, http::StatusCode, Json};
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    Json,
+};
 use serde::Deserialize;
+use std::sync::Arc;
 
 use crate::meta_analysis::{MetaAggregator, PaperComparisonRequest, ResearchPaper};
+use crate::persistence::result_store::{ResultQuery, ResultStore};
+
+async fn load_all_stored_results(
+    store: &ResultStore,
+) -> Vec<crate::persistence::result_store::StoredResult> {
+    let (results, _) = store
+        .list(ResultQuery {
+            limit: 1000,
+            offset: 0,
+            ..Default::default()
+        })
+        .await;
+    results
+}
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
-/// Get aggregated analysis of all papers
+/// Get aggregated analysis of all papers from empirical `ResultStore` runs
 /// # Errors
 ///
 /// Returns an error if the operation fails.
 pub async fn get_cross_paper_analysis(
+    State(store): State<Arc<ResultStore>>,
     Query(params): Query<AnalysisQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    let stored = load_all_stored_results(&store).await;
     let aggregator = MetaAggregator::new();
-    let analysis = aggregator.aggregate_all();
+    let analysis = aggregator.aggregate_from_results(&stored);
 
     // Filter by papers if specified
     let papers = if let Some(ref paper_codes) = params.papers {
@@ -39,10 +60,13 @@ pub async fn get_cross_paper_analysis(
 }
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
-/// Get summary statistics
-pub async fn get_summary_statistics() -> Json<serde_json::Value> {
+/// Get summary statistics from empirical `ResultStore` runs
+pub async fn get_summary_statistics(
+    State(store): State<Arc<ResultStore>>,
+) -> Json<serde_json::Value> {
+    let stored = load_all_stored_results(&store).await;
     let aggregator = MetaAggregator::new();
-    let analysis = aggregator.aggregate_all();
+    let analysis = aggregator.aggregate_from_results(&stored);
 
     let total_experiments: usize = analysis.papers.values().map(|p| p.experiments.len()).sum();
     let completed_experiments: usize = analysis
@@ -84,10 +108,13 @@ pub async fn get_summary_statistics() -> Json<serde_json::Value> {
 }
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
-/// Get cross-cutting themes
-pub async fn get_cross_cutting_themes() -> Json<serde_json::Value> {
+/// Get cross-cutting themes from empirical `ResultStore` runs
+pub async fn get_cross_cutting_themes(
+    State(store): State<Arc<ResultStore>>,
+) -> Json<serde_json::Value> {
+    let stored = load_all_stored_results(&store).await;
     let aggregator = MetaAggregator::new();
-    let analysis = aggregator.aggregate_all();
+    let analysis = aggregator.aggregate_from_results(&stored);
 
     Json(serde_json::json!({
         "themes": analysis.cross_cutting_themes,
@@ -96,10 +123,11 @@ pub async fn get_cross_cutting_themes() -> Json<serde_json::Value> {
 }
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
-/// Get research gaps
-pub async fn get_research_gaps() -> Json<serde_json::Value> {
+/// Get research gaps from empirical `ResultStore` runs
+pub async fn get_research_gaps(State(store): State<Arc<ResultStore>>) -> Json<serde_json::Value> {
+    let stored = load_all_stored_results(&store).await;
     let aggregator = MetaAggregator::new();
-    let analysis = aggregator.aggregate_all();
+    let analysis = aggregator.aggregate_from_results(&stored);
 
     Json(serde_json::json!({
         "gaps": analysis.overall_synthesis.research_gaps,
@@ -108,15 +136,18 @@ pub async fn get_research_gaps() -> Json<serde_json::Value> {
     }))
 }
 
-/// Compare two papers
+/// Compare two papers from empirical `ResultStore` runs
 /// # Errors
 ///
 /// Returns an error if the operation fails.
 pub async fn compare_papers(
+    State(store): State<Arc<ResultStore>>,
     Json(request): Json<PaperComparisonRequest>,
 ) -> Json<serde_json::Value> {
+    let stored = load_all_stored_results(&store).await;
     let aggregator = MetaAggregator::new();
-    let comparison = aggregator.compare_papers(request.paper1, request.paper2);
+    let comparison =
+        aggregator.compare_papers_from_results(request.paper1, request.paper2, &stored);
 
     Json(serde_json::json!({
         "paper1": comparison.paper1.short_code(),
@@ -135,12 +166,14 @@ pub async fn compare_papers(
 ///
 /// Returns an error if the operation fails.
 pub async fn get_publication_readiness(
+    State(store): State<Arc<ResultStore>>,
     Query(params): Query<ReadinessQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let paper = parse_paper_code(&params.paper).ok_or(StatusCode::BAD_REQUEST)?;
 
+    let stored = load_all_stored_results(&store).await;
     let aggregator = MetaAggregator::new();
-    let readiness = aggregator.assess_publication_readiness(paper);
+    let readiness = aggregator.assess_publication_readiness_from_results(paper, &stored);
 
     Ok(Json(serde_json::json!({
         "paper": readiness.paper.short_code(),
@@ -155,7 +188,8 @@ pub async fn get_publication_readiness(
 }
 
 /// Get all papers publication readiness
-pub async fn get_all_readiness() -> Json<serde_json::Value> {
+pub async fn get_all_readiness(State(store): State<Arc<ResultStore>>) -> Json<serde_json::Value> {
+    let stored = load_all_stored_results(&store).await;
     let aggregator = MetaAggregator::new();
     let papers = ResearchPaper::all();
 
@@ -163,7 +197,7 @@ pub async fn get_all_readiness() -> Json<serde_json::Value> {
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
         .iter()
         .map(|&paper| {
-            let readiness = aggregator.assess_publication_readiness(paper);
+            let readiness = aggregator.assess_publication_readiness_from_results(paper, &stored);
             serde_json::json!({
                 "paper": paper.short_code(),
                 "paper_name": paper.name(),
@@ -217,9 +251,10 @@ pub async fn list_papers() -> Json<serde_json::Value> {
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-pub async fn get_synthesis() -> Json<serde_json::Value> {
+pub async fn get_synthesis(State(store): State<Arc<ResultStore>>) -> Json<serde_json::Value> {
+    let stored = load_all_stored_results(&store).await;
     let aggregator = MetaAggregator::new();
-    let analysis = aggregator.aggregate_all();
+    let analysis = aggregator.aggregate_from_results(&stored);
 
     Json(serde_json::json!({
         "synthesis": analysis.overall_synthesis,
@@ -232,12 +267,14 @@ pub async fn get_synthesis() -> Json<serde_json::Value> {
 ///
 /// Returns an error if the operation fails.
 pub async fn get_paper_details(
+    State(store): State<Arc<ResultStore>>,
     Query(params): Query<PaperQuery>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let paper = parse_paper_code(&params.paper).ok_or(StatusCode::BAD_REQUEST)?;
 
+    let stored = load_all_stored_results(&store).await;
     let aggregator = MetaAggregator::new();
-    let results = aggregator.aggregate_paper(paper);
+    let results = aggregator.aggregate_paper_from_results(paper, &stored);
 
     Ok(Json(serde_json::json!({
             "paper": paper.short_code(),

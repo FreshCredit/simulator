@@ -412,7 +412,70 @@ impl Simulation {
             self.regulate_criticality();
         }
 
+        self.record_trust_history_and_cross_domain();
         self.cleanup_and_log();
+    }
+
+    fn record_trust_history_and_cross_domain(&mut self) {
+        const MAX_METRIC_HISTORY: usize = 10_000;
+        let mut tau_sum = 0.0f32;
+        let mut alive_cnt = 0usize;
+        let mut group_stability: std::collections::HashMap<Option<GroupId>, (f32, usize)> =
+            std::collections::HashMap::new();
+        for agent in &self.agents {
+            if !agent.alive {
+                continue;
+            }
+            tau_sum += agent.docas.compute_tau();
+            alive_cnt += 1;
+            let st = agent
+                .meaning_state
+                .as_ref()
+                .map_or(0.8, |m| m.meaning_stability);
+            let entry = group_stability.entry(agent.group_id).or_insert((0.0, 0));
+            entry.0 += st;
+            entry.1 += 1;
+        }
+        let mean_tau = if alive_cnt > 0 {
+            tau_sum / alive_cnt as f32
+        } else {
+            0.0
+        };
+        self.metrics.trust_history.push(mean_tau);
+        if self.metrics.trust_history.len() > MAX_METRIC_HISTORY {
+            let excess = self.metrics.trust_history.len() - MAX_METRIC_HISTORY;
+            self.metrics.trust_history.drain(0..excess);
+        }
+        if self.metrics.cooperation_history.len() > MAX_METRIC_HISTORY {
+            let excess = self.metrics.cooperation_history.len() - MAX_METRIC_HISTORY;
+            self.metrics.cooperation_history.drain(0..excess);
+        }
+
+        if self.config.toggles.docas_enabled {
+            let tick = self.tick;
+            let update_meaning = self.config.toggles.philosophy_enabled;
+            for agent in &mut self.agents {
+                if !agent.alive {
+                    continue;
+                }
+                if update_meaning {
+                    agent.initialize_meaning();
+                    let (sum_st, cnt_st) = group_stability
+                        .get(&agent.group_id)
+                        .copied()
+                        .unwrap_or((0.8, 1));
+                    let neighbor_mean = sum_st / cnt_st.max(1) as f32;
+                    let tau = agent.docas.compute_tau();
+                    if let Some(ref mut ms) = agent.meaning_state {
+                        ms.update(tau, &[neighbor_mean], tick);
+                        agent.trust_in_meaning = ms.trust_in_meaning;
+                        agent.semantic_coherence = ms.semantic_coherence;
+                        agent.semantic_entropy = ms.semantic_entropy;
+                    }
+                }
+                agent.refresh_cross_domain_psi();
+            }
+        }
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001

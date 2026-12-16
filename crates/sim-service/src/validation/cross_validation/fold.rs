@@ -190,12 +190,10 @@ impl CrossValidator {
         metrics
     }
 
-    /// Aggregate metrics across folds
-    fn aggregate_metrics(
-        &self,
-        fold_results: &[FoldResult],
-        metric_names: &[String],
-    ) -> AggregatedMetrics {
+    fn aggregate_metric_series<F>(metric_names: &[String], extract_values: F) -> AggregatedMetrics
+    where
+        F: Fn(&str) -> Vec<f64>,
+    {
         let mut mean = HashMap::new();
         let mut std = HashMap::new();
         let mut min = HashMap::new();
@@ -203,55 +201,32 @@ impl CrossValidator {
         let mut ci_95 = HashMap::new();
 
         for name in metric_names {
-            let values: Vec<f64> = fold_results
-                .iter()
-                .filter_map(|f| f.val_metrics.get(name).copied())
-                .filter(|v| v.is_finite())
-                .collect();
-
-            // TAG: surface=simulation owner=research-team rule=SIM-001
-            if !values.is_empty() {
-                let n = values.len();
-                let m = values.iter().sum::<f64>() / n as f64;
-                let variance = if n > 1 {
-                    values.iter().map(|&v| (v - m).powi(2)).sum::<f64>() / (n - 1) as f64
-                } else {
-                    0.0
-                };
-                let s = variance.sqrt();
-                let min_val = values.iter().copied().fold(f64::INFINITY, f64::min);
-                let max_val = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-
-                // 95% CI using Student-t distribution critical values
-                let df = n.saturating_sub(1);
-                let t_crit = match df {
-                    0 => 1.96,
-                    1 => 12.706,
-                    2 => 4.303,
-                    3 => 3.182,
-                    4 => 2.776,
-                    5 => 2.571,
-                    6 => 2.447,
-                    7 => 2.365,
-                    8 => 2.306,
-                    9 => 2.262,
-                    10..=14 => 2.201,
-                    15..=19 => 2.110,
-                    20..=29 => 2.064,
-                    _ => 1.96,
-                };
-                let ci_margin = if n > 0 {
-                    t_crit * s / (n as f64).sqrt()
-                } else {
-                    0.0
-                };
-
-                mean.insert(name.clone(), m);
-                std.insert(name.clone(), s);
-                min.insert(name.clone(), min_val);
-                max.insert(name.clone(), max_val);
-                ci_95.insert(name.clone(), (m - ci_margin, m + ci_margin));
+            let values = extract_values(name);
+            if values.is_empty() {
+                continue;
             }
+            let n = values.len();
+            let m = values.iter().sum::<f64>() / n as f64;
+            let variance = if n > 1 {
+                values.iter().map(|&v| (v - m).powi(2)).sum::<f64>() / (n - 1) as f64
+            } else {
+                0.0
+            };
+            let s = variance.sqrt();
+            let min_val = values.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_val = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let ci_margin = if n > 1 {
+                let t_crit = sim_core::stats::student_t_two_tailed_critical(0.95, (n - 1) as f64);
+                t_crit * s / (n as f64).sqrt()
+            } else {
+                0.0
+            };
+
+            mean.insert(name.clone(), m);
+            std.insert(name.clone(), s);
+            min.insert(name.clone(), min_val);
+            max.insert(name.clone(), max_val);
+            ci_95.insert(name.clone(), (m - ci_margin, m + ci_margin));
         }
 
         AggregatedMetrics {
@@ -261,6 +236,21 @@ impl CrossValidator {
             max,
             ci_95,
         }
+    }
+
+    /// Aggregate metrics across folds using exact continuous Student-t 95% CIs
+    fn aggregate_metrics(
+        &self,
+        fold_results: &[FoldResult],
+        metric_names: &[String],
+    ) -> AggregatedMetrics {
+        Self::aggregate_metric_series(metric_names, |name| {
+            fold_results
+                .iter()
+                .filter_map(|f| f.val_metrics.get(name).copied())
+                .filter(|v| v.is_finite())
+                .collect()
+        })
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -296,8 +286,9 @@ impl CrossValidator {
             if !fraction.is_finite() || fraction <= 0.0 {
                 continue;
             }
-            let train_size =
-                ((n as f64 * fraction * 0.8) as usize).clamp(1, train_indices_all.len());
+            let train_size = ((train_indices_all.len() as f64) * fraction.clamp(0.0, 1.0))
+                .round()
+                .clamp(1.0, train_indices_all.len() as f64) as usize;
             let train_indices = &train_indices_all[..train_size.min(train_indices_all.len())];
 
             let (train_features, train_target) = self.extract_fold_data(dataset, train_indices);
@@ -352,20 +343,24 @@ impl CrossValidator {
         for fold in &outer_folds {
             let (train_features, train_target) =
                 self.extract_fold_data(dataset, &fold.train_indices);
+            let max_idx = fold.train_indices.iter().copied().max().unwrap_or(0);
             let inner_dataset = Dataset {
                 features: train_features.clone(),
                 target: train_target.clone(),
                 sample_weights: dataset
                     .sample_weights
                     .as_ref()
+                    .filter(|sw| sw.len() > max_idx)
                     .map(|sw| fold.train_indices.iter().map(|&i| sw[i]).collect()),
                 groups: dataset
                     .groups
                     .as_ref()
+                    .filter(|g| g.len() > max_idx)
                     .map(|g| fold.train_indices.iter().map(|&i| g[i].clone()).collect()),
                 stratify: dataset
                     .stratify
                     .as_ref()
+                    .filter(|st| st.len() > max_idx)
                     .map(|st| fold.train_indices.iter().map(|&i| st[i].clone()).collect()),
             };
 
@@ -404,57 +399,13 @@ impl CrossValidator {
         fold_metrics: &[HashMap<String, f64>],
         metric_names: &[String],
     ) -> AggregatedMetrics {
-        let mut mean = HashMap::new();
-        let mut std = HashMap::new();
-        let mut min = HashMap::new();
-        let mut max = HashMap::new();
-        let mut ci_95 = HashMap::new();
-
-        for name in metric_names {
-            let values: Vec<f64> = fold_metrics
+        Self::aggregate_metric_series(metric_names, |name| {
+            fold_metrics
                 .iter()
                 .filter_map(|m| m.get(name).copied())
                 .filter(|v| v.is_finite())
-                .collect();
-
-            if !values.is_empty() {
-                let n = values.len();
-                let m = values.iter().sum::<f64>() / n as f64;
-                let variance = if n > 1 {
-                    values.iter().map(|&v| (v - m).powi(2)).sum::<f64>() / (n - 1) as f64
-                } else {
-                    0.0
-                };
-                let s = variance.sqrt();
-
-                // TAG: surface=simulation owner=research-team rule=SIM-001
-                mean.insert(name.clone(), m);
-                std.insert(name.clone(), s);
-                min.insert(
-                    name.clone(),
-                    values.iter().copied().fold(f64::INFINITY, f64::min),
-                );
-                max.insert(
-                    name.clone(),
-                    values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                );
-
-                let ci_margin = if n > 0 {
-                    1.96 * s / (n as f64).sqrt()
-                } else {
-                    0.0
-                };
-                ci_95.insert(name.clone(), (m - ci_margin, m + ci_margin));
-            }
-        }
-
-        AggregatedMetrics {
-            mean,
-            std,
-            min,
-            max,
-            ci_95,
-        }
+                .collect()
+        })
     }
 }
 
@@ -547,5 +498,26 @@ mod tests {
 
         assert_eq!(curve.len(), 3);
         assert!(curve[0].train_size < curve[1].train_size);
+    }
+
+    #[test]
+    fn test_nested_validate_guards_ragged_auxiliary_slices() {
+        let config = CrossValidationConfig {
+            method: CrossValidationMethod::KFold,
+            n_folds: 3,
+            seed: Some(42),
+            shuffle: false,
+            ..Default::default()
+        };
+        let mut dataset = create_test_dataset(15);
+        dataset.sample_weights = Some(vec![1.0, 2.0]); // Shorter than features/target
+        let validator = CrossValidator::new(config.clone());
+        let nested = validator.nested_validate(
+            &dataset,
+            &config,
+            &|| BaselineModel::new(),
+            &["mse".to_string()],
+        );
+        assert_eq!(nested.outer_results.len(), 3);
     }
 }

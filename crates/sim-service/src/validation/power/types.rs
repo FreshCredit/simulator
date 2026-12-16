@@ -64,6 +64,33 @@ pub struct PowerAnalysisConfig {
     pub min_detectable_effect: Option<f64>,
 }
 
+impl PowerAnalysisConfig {
+    /// Exhaustive effective group count across all 16 statistical tests.
+    /// Single-sample, paired, correlation, regression, and non-parametric 1-sample
+    /// designs require `1 * n_per_group` total observations (never inflated by default `num_groups = 2`).
+    #[must_use]
+    pub fn effective_group_count(&self) -> usize {
+        match self.test {
+            StatisticalTest::TTestOneSample
+            | StatisticalTest::TTestPaired
+            | StatisticalTest::CorrelationPearson
+            | StatisticalTest::CorrelationSpearman
+            | StatisticalTest::RegressionLinear
+            | StatisticalTest::RegressionLogistic
+            | StatisticalTest::Wilcoxon
+            | StatisticalTest::BinomialTest => 1,
+            StatisticalTest::ChiSquare => self.num_groups.max(1),
+            StatisticalTest::TTestIndependent
+            | StatisticalTest::AnovaOneWay
+            | StatisticalTest::AnovaTwoWay
+            | StatisticalTest::AnovaRepeatedMeasures
+            | StatisticalTest::FishersExact
+            | StatisticalTest::MannWhitney
+            | StatisticalTest::KruskalWallis => self.num_groups.max(2),
+        }
+    }
+}
+
 // TAG: surface=simulation owner=research-team rule=SIM-001
 impl Default for PowerAnalysisConfig {
     fn default() -> Self {

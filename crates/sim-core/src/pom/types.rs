@@ -2,13 +2,13 @@
 //! POM types, categories, and metrics structures
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// POM Validation Suite containing complete results across all categories
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PomValidationSuite {
     /// Validation results by category
-    pub categories: HashMap<PomCategory, CategoryResults>,
+    pub categories: BTreeMap<PomCategory, CategoryResults>,
     /// Overall validation score (0-100)
     pub overall_score: f32,
     /// Number of targets passing
@@ -19,7 +19,7 @@ pub struct PomValidationSuite {
 // TAG: surface=simulation owner=platform-team rule=GENERAL-001
 
 /// POM Target Categories
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PomCategory {
     /// Stage 0: Geography and fundamental survival
     Geography,

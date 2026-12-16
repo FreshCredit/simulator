@@ -23,6 +23,7 @@
 
 use crate::experiments::{Experiment, ExperimentConfig, ExperimentResult};
 use anyhow::Result;
+use rand::Rng;
 use serde_json::json;
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -113,7 +114,12 @@ pub struct HistoricalCollapseValidation;
 
 impl HistoricalCollapseValidation {
     /// Simulate societal dynamics for a historical case
-    fn simulate_case(&self, case: &HistoricalCase, _config: &ExperimentConfig) -> CaseResult {
+    fn simulate_case(
+        &self,
+        case: &HistoricalCase,
+        _config: &ExperimentConfig,
+        rng: &mut impl Rng,
+    ) -> CaseResult {
         let _n_agents = (case.population / 50) as usize; // Scale down for simulation
         let ticks = (case.decline_duration / 10) as usize; // 10 years per tick
 
@@ -138,7 +144,7 @@ impl HistoricalCollapseValidation {
                 collapse_tick = Some(tick as u32);
 
                 // After collapse, possible recovery or continued decline
-                if case.recovery_possible && rand::random::<f64>() < 0.3 {
+                if case.recovery_possible && rng.gen::<f64>() < 0.3 {
                     // Recovery path
                     tau_mean = case.collapse_threshold + 0.1;
                     recovered = true;
@@ -188,11 +194,12 @@ impl Experiment for HistoricalCollapseValidation {
     }
 
     fn run(&self, config: &ExperimentConfig) -> Result<ExperimentResult> {
+        let mut rng = config.rng();
         let mut results = Vec::new();
 
         // Run simulation for each historical case
         for case in HISTORICAL_CASES {
-            let result = self.simulate_case(case, config);
+            let result = self.simulate_case(case, config, &mut rng);
             results.push(result);
         }
 

@@ -150,6 +150,9 @@ impl super::Simulation {
             if stress > 0.5 {
                 agent.docas.levels[2] = (agent.docas.levels[2] + stress * 0.05).min(1.0);
             }
+            agent.economics.compute_default_probability(bio_tau);
+            agent.economics.update_income(bio_tau);
+            agent.economics.update_consumption();
 
             let innovation_input =
                 agent.economics.market_trust_score * (1.0 - agent.economics.debt_burden.min(1.0));

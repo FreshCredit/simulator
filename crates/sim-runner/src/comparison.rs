@@ -75,7 +75,8 @@ impl ComparisonRunner {
         let mut config = self.base_config.clone();
         config.simulation.seed = seed;
         config.simulation.verification_mode = VerificationMode::CentralizedOracle;
-        config.toggles.protocol_enabled = false;
+        config.toggles.docas_enabled = true;
+        config.toggles.protocol_enabled = true;
         config
     }
 
@@ -84,6 +85,7 @@ impl ComparisonRunner {
         let mut config = self.base_config.clone();
         config.simulation.seed = seed;
         config.simulation.verification_mode = VerificationMode::DecentralizedProtocol;
+        config.toggles.docas_enabled = true;
         config.toggles.protocol_enabled = true;
         config
     }
@@ -143,17 +145,40 @@ impl From<&BatchResult> for ModeResult {
         } else {
             0.0
         };
-        let coop_rate = (branching / 2.0).clamp(0.0, 1.0);
-        let trust_estimate = (1.0 - gini).clamp(0.0, 2.0);
+        let coop_rate = if result.cooperation_rate_mean.is_finite() {
+            result.cooperation_rate_mean.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let trust_mean = if result.trust_mean.is_finite() {
+            result.trust_mean.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        let verification_cost = if result.verification_cost_mean.is_finite() {
+            result.verification_cost_mean.max(0.0)
+        } else {
+            0.0
+        };
+        let verification_latency = if result.verification_latency_mean.is_finite() {
+            result.verification_latency_mean.max(0.0)
+        } else {
+            0.0
+        };
+        let verification_success_rate = if result.verification_success_rate.is_finite() {
+            result.verification_success_rate.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         Self {
             gini_mean: gini,
             branching_ratio_mean: branching,
             final_agents_mean: agents,
             cooperation_rate_mean: coop_rate,
-            trust_mean: trust_estimate,
-            verification_cost: agents * 0.73,
-            verification_latency: (1.0 / branching.max(0.1)).clamp(1.0, 10.0),
-            verification_success_rate: if agents > 0.0 { 1.0 } else { 0.0 },
+            trust_mean,
+            verification_cost,
+            verification_latency,
+            verification_success_rate,
         }
     }
 }
@@ -188,8 +213,23 @@ impl ComparisonResult {
     ) -> Self {
         let central = ModeResult::from(centralized);
         let decentral = ModeResult::from(decentralized);
+        let central_trusts: Vec<f32> = centralized
+            .individual_results
+            .iter()
+            .map(|r| r.avg_trust as f32)
+            .collect();
+        let decentral_trusts: Vec<f32> = decentralized
+            .individual_results
+            .iter()
+            .map(|r| r.avg_trust as f32)
+            .collect();
 
-        let comparison = ComparisonMetrics::compute(&central, &decentral);
+        let comparison = ComparisonMetrics::compute_with_samples(
+            &central,
+            &decentral,
+            &central_trusts,
+            &decentral_trusts,
+        );
 
         Self {
             centralized: central,
@@ -344,11 +384,13 @@ impl ComparisonResult {
 }
 
 impl ComparisonMetrics {
-    /// Compute comparison metrics from mode results
-    /// # Errors
-    ///
-    /// Returns an error if the operation fails.
-    fn compute(central: &ModeResult, decentral: &ModeResult) -> Self {
+    /// Compute comparison metrics from mode results and per-run trust samples
+    fn compute_with_samples(
+        central: &ModeResult,
+        decentral: &ModeResult,
+        central_trusts: &[f32],
+        decentral_trusts: &[f32],
+    ) -> Self {
         let trust_improvement = if central.trust_mean > 0.0
             && central.trust_mean.is_finite()
             && decentral.trust_mean.is_finite()
@@ -394,9 +436,14 @@ impl ComparisonMetrics {
             VerificationMode::CentralizedOracle
         };
 
-        // Statistical significance: difference > 2 standard deviations
-        // (Simplified - actual would use proper statistical test)
-        let significant_difference = trust_improvement.abs() > 0.1;
+        let significant_difference = if central_trusts.len() >= 2 && decentral_trusts.len() >= 2 {
+            let (_, p_val) = sim_core::stats::welch_t_test(decentral_trusts, central_trusts);
+            let (d, ci_lo, ci_hi) =
+                sim_core::stats::cohens_d_with_ci(decentral_trusts, central_trusts);
+            p_val.is_finite() && p_val < 0.05 && d.is_finite() && (ci_lo > 0.0 || ci_hi < 0.0)
+        } else {
+            false
+        };
 
         Self {
             trust_improvement,
@@ -408,6 +455,11 @@ impl ComparisonMetrics {
             // TAG: surface=simulation owner=platform-team rule=GENERAL-001
             significant_difference,
         }
+    }
+
+    #[cfg(test)]
+    fn compute(central: &ModeResult, decentral: &ModeResult) -> Self {
+        Self::compute_with_samples(central, decentral, &[], &[])
     }
 }
 
@@ -457,6 +509,13 @@ mod tests {
             branching_ratio_ci: (0.75, 0.85),
             docas_magnitude_mean: 0.7,
             docas_magnitude_ci: (0.6, 0.8),
+            trust_mean: 1.15,
+            trust_ci: (1.05, 1.25),
+            cooperation_rate_mean: 0.72,
+            total_verifications_mean: 14.0,
+            verification_cost_mean: 0.42,
+            verification_latency_mean: 4.5,
+            verification_success_rate: 0.88,
             // TAG: surface=simulation owner=research-team rule=SIM-001
             mean_final_agents: 100.0,
             std_final_agents: 10.0,
@@ -467,6 +526,11 @@ mod tests {
         assert_eq!(mode_result.gini_mean, 0.5);
         assert_eq!(mode_result.branching_ratio_mean, 0.8);
         assert_eq!(mode_result.final_agents_mean, 100.0);
+        assert_eq!(mode_result.trust_mean, 1.15);
+        assert_eq!(mode_result.cooperation_rate_mean, 0.72);
+        assert_eq!(mode_result.verification_cost, 0.42);
+        assert_eq!(mode_result.verification_latency, 4.5);
+        assert_eq!(mode_result.verification_success_rate, 0.88);
     }
 
     #[test]
@@ -493,7 +557,14 @@ mod tests {
             verification_success_rate: 0.95,
         };
 
-        let metrics = ComparisonMetrics::compute(&central, &decentral);
+        let central_samples = [0.98_f32, 1.01, 0.99, 1.02, 1.00];
+        let decentral_samples = [1.18_f32, 1.22, 1.19, 1.21, 1.20];
+        let metrics = ComparisonMetrics::compute_with_samples(
+            &central,
+            &decentral,
+            &central_samples,
+            &decentral_samples,
+        );
 
         // Trust improved by 20%
         assert!((metrics.trust_improvement - 0.2).abs() < 0.001);
@@ -501,7 +572,24 @@ mod tests {
         assert!(metrics.cost_overhead > 10.0);
         // Winner should be decentralized (higher trust)
         assert_eq!(metrics.winner, VerificationMode::DecentralizedProtocol);
-        // Significant difference (20% > 10% threshold)
+        // Welch t-test + Cohen's d CI confirm significant difference
         assert!(metrics.significant_difference);
+
+        // Without sample evidence, significance must fail closed (false), never trust_improvement.abs() > 0.1
+        let no_sample_metrics = ComparisonMetrics::compute(&central, &decentral);
+        assert!(!no_sample_metrics.significant_difference);
+    }
+
+    #[test]
+    fn test_comparison_runner_propagates_verification_modes_and_real_metrics() {
+        let mut config = RunConfig::default();
+        config.simulation.agent_count = 16;
+        config.simulation.max_ticks = 30;
+        config.output.dir = String::new();
+        let runner = ComparisonRunner::new(config);
+        let res = runner.run_comparison(2, 42).unwrap();
+        assert!(res.centralized.trust_mean.is_finite());
+        assert!(res.decentralized.trust_mean.is_finite());
+        assert!(res.decentralized.verification_latency >= 0.0);
     }
 }

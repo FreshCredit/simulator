@@ -19,7 +19,7 @@ use crate::experiments::{Experiment, ExperimentConfig, ExperimentResult};
 use anyhow::Result;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
 /// Philosophical oscillation experiment for PHIL-P0-2
@@ -355,7 +355,7 @@ impl Experiment for PhilosophicalOscillationExperiment {
         ];
 
         let mut all_metrics = Vec::new();
-        let mut trajectories = HashMap::new();
+        let mut trajectories = BTreeMap::new();
 
         for stance in &stances {
             let trajectory = self.simulate_dynamics(*stance, tau_c, 10000, 0.01, &mut rng);

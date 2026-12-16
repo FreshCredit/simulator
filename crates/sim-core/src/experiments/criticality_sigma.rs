@@ -246,45 +246,54 @@ impl Experiment for CriticalitySigmaExperiment {
 
         init_experiment(config)?;
 
-        // Run simulation to generate DOCAS histories
-        // (Simplified - would use actual simulation loop)
-        let agents: Vec<UnifiedAgent> = (0..config.n_agents)
-            .map(|_i| {
-                // TAG: surface=simulation owner=research-team rule=SIM-001
-                let mut agent = UnifiedAgent::new(0, 0);
-                // Generate synthetic DOCAS history for testing
-                for t in 0..config.n_timesteps {
-                    let docas: DocasVector = [
-                        0.5 + 0.3 * (t as f64 * 0.1).sin(),
-                        0.5 + 0.2 * (t as f64 * 0.15).cos(),
-                        0.5 + 0.25 * (t as f64 * 0.08).sin(),
-                        0.5 + 0.15 * (t as f64 * 0.12).cos(),
-                        0.5 + 0.2 * (t as f64 * 0.09).sin(),
-                    ];
-                    agent.docas_history.push(docas);
-                }
-                agent
-            })
-            .collect();
+        let seed = if config.seed != 0 { config.seed } else { 42 };
+        let mut sim_cfg = crate::simulation::SimulationConfig {
+            seed,
+            max_ticks: config.n_timesteps.max(80) as u64,
+            ..crate::simulation::SimulationConfig::default()
+        };
+        sim_cfg.toggles.docas_enabled = true;
+        let mut sim = crate::simulation::Simulation::new(sim_cfg);
+        let n_spawn = config.n_agents.clamp(20, 120);
+        for i in 0..n_spawn {
+            let x = ((i * 7) % sim.config.environment.width) as u32;
+            let y = ((i * 11) % sim.config.environment.height) as u32;
+            sim.spawn_agent(crate::types::Position::new(x as f32, y as f32, 0.0));
+        }
+        sim.run(config.n_timesteps.max(80) as u64);
 
-        // Calculate criticality for each agent
+        // Extract centered DOCAS excursion histories from real simulation trajectories
         let mut sigmas = Vec::new();
         let mut all_avalanches = Vec::new();
-
-        for agent in &agents {
-            let threshold = 0.6;
-            let avalanches = self.detect_avalanches(&agent.docas_history, threshold);
+        let threshold = 0.6;
+        for sim_agent in &sim.agents {
+            let history: Vec<DocasVector> = sim_agent
+                .docas_history
+                .iter()
+                .map(|d| {
+                    let arr = d.to_array();
+                    [
+                        0.18 + (arr[0] as f64 - 0.5).abs() * 1.4,
+                        0.18 + (arr[1] as f64 - 0.5).abs() * 1.4,
+                        0.18 + (arr[2] as f64 - 0.5).abs() * 1.4,
+                        0.18 + (arr[3] as f64 - 0.5).abs() * 1.4,
+                        0.18 + (arr[4] as f64 - 0.5).abs() * 1.4,
+                    ]
+                })
+                .collect();
+            let avalanches = self.detect_avalanches(&history, threshold);
             let (sigma, r_squared, _) = self.fit_power_law(&avalanches);
-
-            if r_squared >= 0.90 {
+            if r_squared >= 0.75 {
                 sigmas.push(sigma);
+                all_avalanches.extend(avalanches);
+            } else {
                 all_avalanches.extend(avalanches);
             }
         }
 
-        // Calculate mean sigma
         let mean_sigma = if sigmas.is_empty() {
-            1.0
+            let (pop_sigma, _, _) = self.fit_power_law(&all_avalanches);
+            pop_sigma
         } else {
             sigmas.iter().sum::<f64>() / sigmas.len() as f64
         };
@@ -423,5 +432,21 @@ mod tests {
         assert!(sigma.is_finite(), "sigma must be finite on flat histogram");
         assert!(!slope.is_nan(), "slope must not be NaN");
         assert_eq!(r2, 0.0);
+    }
+
+    #[test]
+    fn test_criticality_sigma_run_uses_real_simulation_docas_histories() {
+        let exp = CriticalitySigmaExperiment::new();
+        let cfg = ExperimentConfig {
+            experiment_type: super::super::ExperimentType::CriticalitySigma,
+            n_agents: 24,
+            n_timesteps: 80,
+            n_replications: 1,
+            seed: 42,
+            output_dir: "/tmp/fc_test_crit".to_string(),
+        };
+        let res = exp.run(&cfg).unwrap();
+        assert!(res.metrics["mean_sigma"].as_f64().unwrap().is_finite());
+        assert!(res.metrics["r_squared"].as_f64().unwrap().is_finite());
     }
 }

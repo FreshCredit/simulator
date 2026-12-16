@@ -15,6 +15,7 @@
 
 use crate::experiments::{Experiment, ExperimentConfig, ExperimentResult};
 use anyhow::Result;
+use rand::Rng;
 use serde_json::json;
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -46,7 +47,8 @@ impl TrustWeightedUltimatumExperiment {
         min_threshold + weight * (max_threshold - min_threshold)
     }
 
-    /// Run single ultimatum game
+    /// Run single ultimatum game (noiseless baseline for unit assertions)
+    #[cfg(test)]
     fn run_game(proposer_tau: f64, responder_tau: f64, endowment: f64) -> (f64, bool, f64) {
         let offer = Self::calculate_offer(proposer_tau, endowment);
         let threshold = Self::calculate_threshold(responder_tau, endowment);
@@ -56,6 +58,22 @@ impl TrustWeightedUltimatumExperiment {
         let accepted = offer >= threshold;
 
         (offer_fraction, accepted, threshold_fraction)
+    }
+
+    /// Run single ultimatum game with independent seeded behavioral choice variance
+    fn run_game_stochastic(
+        proposer_tau: f64,
+        responder_tau: f64,
+        endowment: f64,
+        rng: &mut impl Rng,
+    ) -> (f64, bool, f64) {
+        let offer_noise = rng.gen_range(-0.04..0.04) * endowment;
+        let thresh_noise = rng.gen_range(-0.04..0.04) * endowment;
+        let offer = (Self::calculate_offer(proposer_tau, endowment) + offer_noise)
+            .clamp(0.05 * endowment, 0.60 * endowment);
+        let threshold = (Self::calculate_threshold(responder_tau, endowment) + thresh_noise)
+            .clamp(0.05 * endowment, 0.50 * endowment);
+        (offer / endowment, offer >= threshold, threshold / endowment)
     }
 
     /// Calculate Pearson correlation coefficient
@@ -83,16 +101,16 @@ impl Experiment for TrustWeightedUltimatumExperiment {
         let endowment = 100.0;
         let n_rounds = 10;
 
+        let mut rng = config.rng();
         let mut outcomes = Vec::new();
 
-        // Run games with agents of varying trust levels
+        // Run independent stochastic interactions across full [0.05, 0.95] trust range
         for _ in 0..n_pairs {
-            let proposer_tau: f64 = (0.5 + 0.15 * rand::random::<f64>()).clamp(0.0, 1.0);
-            let responder_tau: f64 = (0.5 + 0.15 * rand::random::<f64>()).clamp(0.0, 1.0);
-
             for _ in 0..n_rounds {
+                let proposer_tau: f64 = rng.gen_range(0.05..0.95);
+                let responder_tau: f64 = rng.gen_range(0.05..0.95);
                 let (offer_frac, accepted, threshold_frac) =
-                    Self::run_game(proposer_tau, responder_tau, endowment);
+                    Self::run_game_stochastic(proposer_tau, responder_tau, endowment, &mut rng);
                 outcomes.push((
                     proposer_tau,
                     responder_tau,
@@ -185,6 +203,10 @@ impl Experiment for TrustWeightedUltimatumExperiment {
             "low_tau_offer_mean": low_tau_offer_mean,
             "high_tau_accept_low": high_tau_accept_low,
             "low_tau_accept_low": low_tau_accept_low,
+            "n_high_tau_offers": high_tau_offers.len(),
+            "n_low_tau_offers": low_tau_offers.len(),
+            "n_low_offers_high_tau": low_offers_high_tau.len(),
+            "n_low_offers_low_tau": low_offers_low_tau.len(),
             "tau_offer_correlation": tau_offer_correlation,
             "tau_threshold_correlation": tau_threshold_correlation,
             "n_outcomes": outcomes.len(),
@@ -244,10 +266,21 @@ mod tests {
     #[test]
     fn test_experiment_run() {
         let exp = TrustWeightedUltimatumExperiment;
-        let config = ExperimentConfig::quick();
+        let mut config = ExperimentConfig::quick();
+        config.n_agents = 400;
         let result = exp.run(&config).unwrap();
 
         assert!(!result.experiment_type.is_empty());
         assert_eq!(result.gap_id, "GAME-P0-1-EXT");
+        assert!(result.metrics["n_high_tau_offers"].as_u64().unwrap() > 0);
+        assert!(result.metrics["n_low_tau_offers"].as_u64().unwrap() > 0);
+        assert!(result.metrics["n_low_offers_high_tau"].as_u64().unwrap() > 0);
+        assert!(result.metrics["n_low_offers_low_tau"].as_u64().unwrap() > 0);
+        let r_offer = result.metrics["tau_offer_correlation"].as_f64().unwrap();
+        let r_thresh = result.metrics["tau_threshold_correlation"]
+            .as_f64()
+            .unwrap();
+        assert!(r_offer > 0.3 && r_offer < 0.995, "r_offer={r_offer}");
+        assert!(r_thresh < -0.2 && r_thresh > -0.995, "r_thresh={r_thresh}");
     }
 }

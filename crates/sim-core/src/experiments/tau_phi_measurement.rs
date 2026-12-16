@@ -15,6 +15,7 @@
 
 use crate::experiments::{Experiment, ExperimentConfig, ExperimentResult};
 use anyhow::Result;
+use rand::Rng;
 use serde_json::json;
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -69,7 +70,11 @@ pub struct TauPhiMeasurement;
 
 impl TauPhiMeasurement {
     /// Simulate philosophical oscillation dynamics
-    fn simulate_oscillation(&self, n_ticks: usize) -> Vec<PhilosophicalPosition> {
+    fn simulate_oscillation(
+        &self,
+        n_ticks: usize,
+        rng: &mut impl Rng,
+    ) -> Vec<PhilosophicalPosition> {
         let mut positions = Vec::new();
         let mut utilitarian_score = 0.0;
         let mut care_score = 0.0;
@@ -87,8 +92,8 @@ impl TauPhiMeasurement {
             let forcing_c = 0.08 * ((tick as f64 / 150.0) + 1.0).sin();
 
             // Noise
-            let noise_u = (rand::random::<f64>() - 0.5) * 0.05;
-            let noise_c = (rand::random::<f64>() - 0.5) * 0.05;
+            let noise_u = (rng.gen::<f64>() - 0.5) * 0.05;
+            let noise_c = (rng.gen::<f64>() - 0.5) * 0.05;
 
             velocity_u += attraction_u + forcing_u + noise_u;
             velocity_c += attraction_c + forcing_c + noise_c;
@@ -239,8 +244,9 @@ impl Experiment for TauPhiMeasurement {
     }
 
     fn run(&self, config: &ExperimentConfig) -> Result<ExperimentResult> {
+        let mut rng = config.rng();
         let n_ticks = config.n_timesteps;
-        let positions = self.simulate_oscillation(n_ticks);
+        let positions = self.simulate_oscillation(n_ticks, &mut rng);
         let metrics = self.calculate_metrics(&positions);
 
         // Validation criteria
@@ -295,14 +301,16 @@ mod tests {
     #[test]
     fn test_simulation_runs() {
         let exp = TauPhiMeasurement;
-        let positions = exp.simulate_oscillation(1000);
+        let mut rng = ExperimentConfig::quick().rng();
+        let positions = exp.simulate_oscillation(1000, &mut rng);
         assert_eq!(positions.len(), 1000);
     }
 
     #[test]
     fn test_metrics_calculation() {
         let exp = TauPhiMeasurement;
-        let positions = exp.simulate_oscillation(1000);
+        let mut rng = ExperimentConfig::quick().rng();
+        let positions = exp.simulate_oscillation(1000, &mut rng);
         let metrics = exp.calculate_metrics(&positions);
 
         assert!(metrics.amplitude >= 0.0 && metrics.amplitude <= 1.0);

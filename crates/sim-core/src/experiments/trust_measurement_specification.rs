@@ -14,6 +14,7 @@
 
 use crate::experiments::{Experiment, ExperimentConfig, ExperimentResult};
 use anyhow::Result;
+use rand::Rng;
 use serde_json::json;
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -57,9 +58,9 @@ pub struct TrustMeasurementSpecification;
 impl TrustMeasurementSpecification {
     /// Simulate behavioral trust measurement
     // TAG: surface=simulation owner=platform-team rule=GENERAL-001
-    fn simulate_measurement(&self, true_trust: f64) -> TrustDimensions {
-        // Add measurement noise
-        let noise = || (rand::random::<f64>() - 0.5) * 0.2;
+    fn simulate_measurement(&self, true_trust: f64, rng: &mut impl Rng) -> TrustDimensions {
+        // Add seeded measurement noise
+        let mut noise = || (rng.gen::<f64>() - 0.5) * 0.2;
 
         TrustDimensions {
             risk_taking: (true_trust + noise()).clamp(0.0, 1.0),
@@ -143,6 +144,7 @@ impl Experiment for TrustMeasurementSpecification {
     }
 
     fn run(&self, config: &ExperimentConfig) -> Result<ExperimentResult> {
+        let mut rng = config.rng();
         let scenarios = self.generate_scenarios();
         let mut observations: Vec<BehavioralObservation> = Vec::new();
         let mut repeated_measures: Vec<Vec<f64>> = Vec::new();
@@ -150,7 +152,7 @@ impl Experiment for TrustMeasurementSpecification {
         // Generate observations across trust levels
         for i in 0..config.n_agents {
             let true_trust = i as f64 / config.n_agents as f64;
-            let observed = self.simulate_measurement(true_trust);
+            let observed = self.simulate_measurement(true_trust, &mut rng);
 
             observations.push(BehavioralObservation {
                 stated_trust: true_trust,
@@ -161,7 +163,7 @@ impl Experiment for TrustMeasurementSpecification {
             // Repeated measures for ICC
             let mut repeats = Vec::new();
             for _ in 0..5 {
-                let m = self.simulate_measurement(true_trust);
+                let m = self.simulate_measurement(true_trust, &mut rng);
                 repeats.push(m.risk_taking); // Use risk-taking for ICC
             }
             repeated_measures.push(repeats);
@@ -260,7 +262,8 @@ mod tests {
     #[test]
     fn test_measurement_simulation() {
         let exp = TrustMeasurementSpecification;
-        let dims = exp.simulate_measurement(0.8);
+        let mut rng = ExperimentConfig::quick().rng();
+        let dims = exp.simulate_measurement(0.8, &mut rng);
 
         assert!(dims.risk_taking >= 0.0 && dims.risk_taking <= 1.0);
         assert!(dims.reciprocity >= 0.0 && dims.reciprocity <= 1.0);

@@ -4,6 +4,101 @@
 use super::*;
 use rand::Rng;
 
+fn apply_theft_docas_impact(
+    docas: &mut crate::docas::DocasState,
+    cortisol_delta: f32,
+    adrenaline_delta: f32,
+    oxytocin_loss: f32,
+    serotonin_loss: f32,
+) {
+    docas.levels[1] = (docas.levels[1] - oxytocin_loss).clamp(0.0, 1.0);
+    docas.levels[2] = (docas.levels[2] + cortisol_delta).clamp(0.0, 1.0);
+    docas.levels[3] = (docas.levels[3] + adrenaline_delta).clamp(0.0, 1.0);
+    docas.levels[4] = (docas.levels[4] - serotonin_loss).clamp(0.0, 1.0);
+}
+
+fn compute_victim_security(victim: &crate::agent::Agent, protocol_enabled: bool) -> f32 {
+    let Some(ref identity) = victim.identity else {
+        return 0.0;
+    };
+    let verification_bonus = if protocol_enabled {
+        identity.verification_rate() * 0.5
+    } else {
+        0.0
+    };
+    let anchored_bonus = if identity.anchored_claims.is_empty() {
+        0.0
+    } else {
+        0.2
+    };
+    let reputation_factor = victim.reputation_score * 0.3;
+    verification_bonus + anchored_bonus + reputation_factor
+}
+
+fn classify_theft_failure(
+    victim: &crate::agent::Agent,
+    protocol_enabled: bool,
+    roll: f32,
+    success_probability: f32,
+) -> TheftFailureReason {
+    if protocol_enabled && roll > success_probability * 2.0 {
+        let has_anchored = victim
+            .identity
+            .as_ref()
+            .is_some_and(|i| !i.anchored_claims.is_empty());
+        if has_anchored {
+            TheftFailureReason::AnchoredProtection
+        } else {
+            TheftFailureReason::ProtocolVerification
+        }
+    } else if victim.reputation_score > 0.7 {
+        TheftFailureReason::StrongSecurity
+    } else {
+        TheftFailureReason::RandomFailure
+    }
+}
+
+fn apply_theft_success(
+    thief: &mut crate::agent::Agent,
+    victim: &mut crate::agent::Agent,
+    current_tick: Tick,
+    global_stats: &mut IdentityTheftStats,
+) -> TheftResult {
+    let Some(ref mut identity) = victim.identity else {
+        global_stats.record_failure(&TheftFailureReason::RandomFailure);
+        return TheftResult::Failed {
+            reason: TheftFailureReason::RandomFailure,
+            thief_penalty: 0.0,
+        };
+    };
+    identity.mark_stolen(current_tick);
+
+    let stolen_claims: Vec<ClaimType> = identity
+        .claims
+        .iter()
+        .filter(|c| c.value > 0.5)
+        .map(|c| c.claim_type)
+        .collect();
+
+    let reputation_damage = 0.3 * (1.0 - victim.reputation_score * 0.5);
+    victim.reputation_score = (victim.reputation_score - reputation_damage).max(0.0);
+    apply_theft_docas_impact(&mut victim.docas, 0.3, 0.2, 0.2, 0.0);
+
+    global_stats.record_success(
+        TheftMethod::SocialEngineering,
+        identity.recovery_duration as f32,
+    );
+    global_stats.total_reputation_damage += reputation_damage;
+    thief.energy += 0.1 * 100.0;
+    victim.is_identity_theft_victim = true;
+
+    TheftResult::Success {
+        stolen_claims,
+        reputation_damage,
+        method: TheftMethod::SocialEngineering,
+    }
+}
+
 /// Attempt to execute identity theft between two agents
 pub fn attempt_identity_theft(
     thief: &mut crate::agent::Agent,
@@ -13,137 +108,38 @@ pub fn attempt_identity_theft(
     global_stats: &mut IdentityTheftStats,
     rng: &mut impl Rng,
 ) -> TheftResult {
-    // Increment attempt counter
     if let Some(identity) = &mut victim.identity {
         identity.theft_attempts += 1;
     }
     global_stats.attempts += 1;
 
-    // Check if victim is already compromised
-    if let Some(ref identity) = victim.identity {
-        if identity.is_compromised {
-            global_stats.record_failure(&TheftFailureReason::AlreadyCompromised);
-            return TheftResult::Failed {
-                reason: TheftFailureReason::AlreadyCompromised,
-                thief_penalty: 0.0,
-            };
-        }
+    if victim.identity.as_ref().is_some_and(|i| i.is_compromised) {
+        global_stats.record_failure(&TheftFailureReason::AlreadyCompromised);
+        return TheftResult::Failed {
+            reason: TheftFailureReason::AlreadyCompromised,
+            thief_penalty: 0.0,
+        };
     }
 
-    // Calculate base success probability
-    // 5-10% annual rate = ~0.014-0.027% per tick (assuming 365 ticks/year)
-    // At 1000 ticks/year: 0.5-1.0% per tick
-    let base_success_rate = 0.0075; // 0.75% per tick = ~7.5% annual at 1000 ticks
+    let base_success_rate = 0.0075;
+    let victim_security = compute_victim_security(victim, protocol_enabled);
+    let thief_skill = thief.reputation_score * 0.1;
+    let success_probability = (base_success_rate + thief_skill - victim_security).clamp(0.001, 0.5);
 
-    // Modify based on victim's security (reputation and verification)
-    let victim_security = if let Some(ref identity) = victim.identity {
-        let verification_bonus = if protocol_enabled {
-            identity.verification_rate() * 0.5 // Up to 50% protection from verification
-                                               // TAG: surface=simulation owner=platform-team rule=GENERAL-001
-        } else {
-            0.0
-        };
-        let anchored_bonus = if identity.anchored_claims.is_empty() {
-            0.0
-        } else {
-            0.2 // 20% reduction from anchored identity
-        };
-        let reputation_factor = victim.reputation_score * 0.3; // Up to 30% from reputation
-        verification_bonus + anchored_bonus + reputation_factor
-    } else {
-        0.0
-    };
-
-    // Modify based on thief's skill (reputation-based)
-    let thief_skill = thief.reputation_score * 0.1; // Small bonus/penalty
-
-    let success_probability = (base_success_rate + thief_skill - victim_security).clamp(0.001, 0.5); // Never 0% or above 50%
-
-    // Determine if theft succeeds
     let roll: f32 = rng.gen();
-
     if roll > success_probability {
-        // Theft failed
-        let failure_reason = if protocol_enabled && roll > success_probability * 2.0 {
-            if victim
-                .identity
-                .as_ref()
-                .is_some_and(|i| !i.anchored_claims.is_empty())
-            {
-                TheftFailureReason::AnchoredProtection
-            // TAG: surface=simulation owner=platform-team rule=GENERAL-001
-            } else {
-                TheftFailureReason::ProtocolVerification
-            }
-        } else if victim.reputation_score > 0.7 {
-            TheftFailureReason::StrongSecurity
-        } else {
-            TheftFailureReason::RandomFailure
-        };
-
-        let thief_penalty = 0.1; // Reputation penalty for failed theft attempt
+        let failure_reason =
+            classify_theft_failure(victim, protocol_enabled, roll, success_probability);
+        let thief_penalty = 0.1;
         thief.reputation_score = (thief.reputation_score - thief_penalty).max(0.0);
-
         global_stats.record_failure(&failure_reason);
-
         return TheftResult::Failed {
             reason: failure_reason,
             thief_penalty,
         };
     }
 
-    // Theft succeeded
-    if let Some(ref mut identity) = victim.identity {
-        identity.mark_stolen(current_tick);
-
-        // Determine what was stolen
-        let stolen_claims: Vec<ClaimType> = identity
-            .claims
-            .iter()
-            .filter(|c| c.value > 0.5) // High-value claims targeted
-            .map(|c| c.claim_type)
-            .collect();
-
-        // Calculate reputation damage
-        let base_damage = 0.3;
-        let damage_multiplier = 1.0 - victim.reputation_score * 0.5; // Less damage if high rep
-        let reputation_damage = base_damage * damage_multiplier;
-
-        // TAG: surface=simulation owner=research-team rule=SIM-001
-        victim.reputation_score = (victim.reputation_score - reputation_damage).max(0.0);
-
-        // Update victim's DOCAS (distress)
-        // Access levels array directly: [D, O, C, A, S]
-        victim.docas.levels[2] += 0.3; // Cortisol - Stress from theft
-        victim.docas.levels[3] += 0.2; // Adrenaline - Arousal/alert
-        victim.docas.levels[1] = (victim.docas.levels[1] - 0.2).max(0.0); // Oxytocin - Trust damaged
-
-        global_stats.record_success(
-            TheftMethod::SocialEngineering,
-            identity.recovery_duration as f32,
-        );
-        global_stats.total_reputation_damage += reputation_damage;
-
-        // Thief gains some benefit (but also risk)
-        let theft_benefit = 0.1;
-        thief.energy += theft_benefit * 100.0; // Energy boost from successful theft
-
-        // Update victim's theft status
-        victim.is_identity_theft_victim = true;
-
-        TheftResult::Success {
-            stolen_claims,
-            reputation_damage,
-            method: TheftMethod::SocialEngineering,
-        }
-    } else {
-        // Victim has no identity - cannot steal
-        global_stats.record_failure(&TheftFailureReason::RandomFailure);
-        TheftResult::Failed {
-            reason: TheftFailureReason::RandomFailure,
-            thief_penalty: 0.0,
-        }
-    }
+    apply_theft_success(thief, victim, current_tick, global_stats)
 }
 
 // TAG: surface=simulation owner=platform-team rule=GENERAL-001
@@ -224,6 +220,40 @@ fn update_risk_profile(agent: &mut crate::agent::Agent, _current_tick: Tick) {
         .map_or(0.0, Identity::verification_rate);
 }
 
+fn collect_breach_cascade(
+    agents: &[crate::agent::Agent],
+    origin_idx: usize,
+    rng: &mut impl Rng,
+) -> Vec<(usize, u32)> {
+    const PROPAGATION_PROB: f32 = 0.08;
+    const MAX_CASCADE_DEPTH: u32 = 3;
+
+    let mut affected: Vec<(usize, u32)> = vec![(origin_idx, 0)];
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(origin_idx);
+
+    let mut i = 0;
+    while i < affected.len() {
+        let (current_idx, depth) = affected[i];
+        i += 1;
+        if depth >= MAX_CASCADE_DEPTH {
+            continue;
+        }
+        let Some(agent) = agents.get(current_idx) else {
+            continue;
+        };
+        for &connected_id in &agent.engagement_network {
+            if let Some(connected_idx) = agents.iter().position(|a| a.id == connected_id) {
+                if !visited.contains(&connected_idx) && rng.gen::<f32>() < PROPAGATION_PROB {
+                    visited.insert(connected_idx);
+                    affected.push((connected_idx, depth + 1));
+                }
+            }
+        }
+    }
+    affected
+}
+
 /// Process network breach propagation (20% of thefts)
 /// Spreads through engagement network edges
 fn process_network_breach_propagation(
@@ -233,100 +263,34 @@ fn process_network_breach_propagation(
     global_stats: &mut IdentityTheftStats,
     rng: &mut impl Rng,
 ) {
-    // Breach initiation rate: λ = 0.032 per tick for N=1000 to achieve ~10% annual
+    if agents.is_empty() {
+        return;
+    }
     let breach_initiation_rate = 0.032 * (agents.len() as f32 / 1000.0);
-
     if rng.gen::<f32>() >= breach_initiation_rate {
-        // TAG: surface=simulation owner=platform-team rule=GENERAL-001
-        return; // No breach this tick
+        return;
     }
 
-    // Select origin agent (random)
     let origin_idx = rng.gen_range(0..agents.len());
+    let affected = collect_breach_cascade(agents, origin_idx, rng);
 
-    // Propagation probability per edge: p = 0.08
-    const PROPAGATION_PROB: f32 = 0.08;
-    const MAX_CASCADE_DEPTH: u32 = 3;
-
-    // BFS for cascade propagation
-    let mut affected: Vec<(usize, u32)> = vec![(origin_idx, 0)]; // (agent_idx, depth)
-    let mut visited = std::collections::HashSet::new();
-    visited.insert(origin_idx);
-
-    let mut i = 0;
-    // P10-R4: bounded — BFS index walk; each iteration consumes one affected entry and i only advances.
-    while i < affected.len() {
-        let (current_idx, depth) = affected[i];
-        i += 1;
-
-        if depth >= MAX_CASCADE_DEPTH {
-            continue;
-        }
-        // TAG: surface=simulation owner=platform-team rule=GENERAL-001
-
-        // Get engagement network of current agent
-        let connections: Vec<AgentId> = if let Some(agent) = agents.get(current_idx) {
-            agent.engagement_network.clone()
-        } else {
+    for (victim_idx, _depth) in affected {
+        let Some(victim) = agents.get_mut(victim_idx) else {
             continue;
         };
-
-        // Try to propagate to each connection
-        for &connected_id in &connections {
-            // Find index of connected agent
-            if let Some(connected_idx) = agents.iter().position(|a| a.id == connected_id) {
-                if visited.contains(&connected_idx) {
-                    continue;
-                }
-
-                // Propagation attempt
-                if rng.gen::<f32>() < PROPAGATION_PROB {
-                    // TAG: surface=simulation owner=research-team rule=SIM-001
-                    visited.insert(connected_idx);
-                    affected.push((connected_idx, depth + 1));
-                }
-            }
-        }
-    }
-
-    // Execute theft on affected agents
-    for (victim_idx, _depth) in affected {
-        if victim_idx >= agents.len() {
-            continue;
-        }
-
-        // TAG: surface=simulation owner=research-team rule=SIM-001
-        // Check if victim is vulnerable
-        let victim_vulnerable = agents[victim_idx]
+        if !victim
             .identity
             .as_ref()
-            .is_some_and(Identity::is_vulnerable);
-
-        if !victim_vulnerable {
+            .is_some_and(Identity::is_vulnerable)
+        {
             continue;
         }
-
-        // Execute theft (simplified - no specific thief for network breach)
-        let victim = &mut agents[victim_idx];
-
-        // Apply network breach theft
-        if victim.identity.is_some() {
-            let base_damage = 0.3;
-            let damage_multiplier = 1.0 - victim.reputation_score * 0.5;
-            let reputation_damage = base_damage * damage_multiplier;
-
-            victim.reputation_score = (victim.reputation_score - reputation_damage).max(-1.0);
-            victim.risk_profile.record_victimization();
-
-            // Record in stats
-            global_stats.record_success(TheftMethod::AccountTakeover, 300.0);
-            global_stats.total_reputation_damage += reputation_damage;
-
-            // DOCAS impact
-            victim.docas.levels[2] += 0.3; // Cortisol
-            victim.docas.levels[3] += 0.2; // Adrenaline
-            victim.docas.levels[1] = (victim.docas.levels[1] - 0.2).max(0.0); // Oxytocin
-        }
+        let reputation_damage = 0.3 * (1.0 - victim.reputation_score * 0.5);
+        victim.reputation_score = (victim.reputation_score - reputation_damage).max(-1.0);
+        victim.risk_profile.record_victimization();
+        global_stats.record_success(TheftMethod::AccountTakeover, 300.0);
+        global_stats.total_reputation_damage += reputation_damage;
+        apply_theft_docas_impact(&mut victim.docas, 0.3, 0.2, 0.2, 0.0);
     }
 }
 
@@ -484,11 +448,25 @@ fn process_mega_breach(
             global_stats.record_success(TheftMethod::CredentialTheft, 400.0);
             global_stats.total_reputation_damage += reputation_damage;
 
-            // Severe DOCAS impact
-            victim.docas.levels[2] += 0.4; // High cortisol
-            victim.docas.levels[3] += 0.3; // High adrenaline
-            victim.docas.levels[1] = (victim.docas.levels[1] - 0.3).max(0.0); // Damaged trust
-            victim.docas.levels[4] -= 0.2; // Reduced serotonin
+            // Severe DOCAS impact (clamped to [0.0, 1.0])
+            apply_theft_docas_impact(&mut victim.docas, 0.4, 0.3, 0.3, 0.2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_theft_docas_impact_clamps_within_unit_interval() {
+        let mut docas = crate::docas::DocasState::new([0.9, 0.1, 0.95, 0.95, 0.05]);
+        apply_theft_docas_impact(&mut docas, 0.4, 0.3, 0.3, 0.2);
+        for level in docas.levels {
+            assert!(
+                (0.0..=1.0).contains(&level),
+                "DOCAS level {level} escaped [0.0, 1.0]"
+            );
         }
     }
 }

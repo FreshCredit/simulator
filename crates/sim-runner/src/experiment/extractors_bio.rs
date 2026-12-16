@@ -30,31 +30,41 @@ impl ExperimentRunner {
         metrics
     }
 
+    fn agent_untreated_baseline_tau(agent: &sim_core::agent::Agent) -> f32 {
+        let g = &agent.genome;
+        sim_core::docas::DocasState::new([
+            (0.35 + g.get_trait(5) * 0.30).clamp(0.1, 0.9),
+            (0.35 + g.get_trait(6) * 0.30).clamp(0.1, 0.9),
+            (0.35 + g.get_trait(7) * 0.30).clamp(0.1, 0.9),
+            (0.35 + g.get_trait(8) * 0.30).clamp(0.1, 0.9),
+            (0.35 + g.get_trait(9) * 0.30).clamp(0.1, 0.9),
+        ])
+        .compute_tau()
+    }
+
     fn extract_pde4b_pharmacology_metrics(sim: &Simulation) -> HashMap<String, f64> {
         let mut metrics = HashMap::new();
-        let agent_count = sim.agents.len();
-        let mut pre_trusts: Vec<f32> = Vec::with_capacity(agent_count);
-        let mut post_trusts: Vec<f32> = Vec::with_capacity(agent_count);
-        for agent in &sim.agents {
-            let baseline = agent.docas.compute_tau();
-            pre_trusts.push(baseline);
-            let pde4b_level = agent.genome.pde4b_level();
-            let post_trust = (baseline + pde4b_level * 0.25).clamp(0.0, 1.0);
-            post_trusts.push(post_trust);
-        }
-        if pre_trusts.is_empty() {
+        let living: Vec<&sim_core::agent::Agent> = sim.agents.iter().filter(|a| a.alive).collect();
+        if sim.tick == 0 || living.len() < 2 {
             metrics.insert("pharm_effect_size".to_string(), 0.0);
-        } else {
-            let pre_mean = mean_f32(&pre_trusts);
-            let post_mean = mean_f32(&post_trusts);
-            let pre_std = std_f32(&pre_trusts);
-            let effect_size = if pre_std > f32::EPSILON * pre_mean.abs().max(1.0) {
-                ((post_mean - pre_mean) / pre_std).abs()
-            } else {
-                0.0
-            };
-            metrics.insert("pharm_effect_size".to_string(), effect_size as f64);
+            return metrics;
         }
+        let mut pre_trusts: Vec<f32> = Vec::with_capacity(living.len());
+        let mut post_trusts: Vec<f32> = Vec::with_capacity(living.len());
+        for agent in &living {
+            pre_trusts.push(Self::agent_untreated_baseline_tau(agent));
+            post_trusts.push(agent.docas.compute_tau());
+        }
+        let pre_mean = mean_f32(&pre_trusts);
+        let post_mean = mean_f32(&post_trusts);
+        let pre_std = std_f32(&pre_trusts);
+        // Signed Glass's delta preserves direction (never masks negative/harmful deltas with .abs()).
+        let effect_size = if pre_std > f32::EPSILON * pre_mean.abs().max(1.0) {
+            (post_mean - pre_mean) / pre_std
+        } else {
+            0.0
+        };
+        metrics.insert("pharm_effect_size".to_string(), effect_size as f64);
         metrics
     }
 
@@ -93,20 +103,23 @@ impl ExperimentRunner {
                 metrics.insert("valence_correlation".to_string(), valence_r as f64);
             }
             ExperimentType::EmotionPharmacology => {
-                let mut pre_trusts: Vec<f32> = Vec::with_capacity(sim.agents.len());
-                let mut post_trusts: Vec<f32> = Vec::with_capacity(sim.agents.len());
-                for agent in &sim.agents {
-                    let baseline = agent.docas.compute_tau();
-                    pre_trusts.push(baseline);
-                    post_trusts.push((baseline + 0.20f32).clamp(0.0, 1.0));
-                }
-                if pre_trusts.is_empty() {
+                let living: Vec<&sim_core::agent::Agent> =
+                    sim.agents.iter().filter(|a| a.alive).collect();
+                if sim.tick == 0 || living.len() < 2 {
                     metrics.insert("emotion_pharm_r2".to_string(), 0.0);
                 } else {
+                    let mut pre_trusts: Vec<f32> = Vec::with_capacity(living.len());
+                    let mut post_trusts: Vec<f32> = Vec::with_capacity(living.len());
+                    for agent in &living {
+                        pre_trusts.push(Self::agent_untreated_baseline_tau(agent));
+                        post_trusts.push(agent.docas.compute_tau());
+                    }
                     let n = pre_trusts.len() as f32;
                     let mean_pre = mean_f32(&pre_trusts);
                     let mean_post = mean_f32(&post_trusts);
-                    let ss_treatment = n * (mean_post - mean_pre).powi(2);
+                    // Two balanced groups of size n: grand mean = (mean_pre + mean_post) / 2
+                    // => SS_between = n*(mean_pre - grand)^2 + n*(mean_post - grand)^2 = 0.5 * n * (mean_post - mean_pre)^2
+                    let ss_treatment = 0.5 * n * (mean_post - mean_pre).powi(2);
                     let ss_within: f32 = pre_trusts
                         .iter()
                         .zip(post_trusts.iter())

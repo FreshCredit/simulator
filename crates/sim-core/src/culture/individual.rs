@@ -380,21 +380,37 @@ impl PopulationValidation {
             .max(dev_lto)
             .max(dev_ivr);
 
-        // Compute variance
-        let var_pdi = population
-            .iter()
-            .map(|o| (o.power_distance - mean_pdi).powi(2))
-            .sum::<f32>()
-            / n;
-
-        // Estimate ICC (simplified)
-        let within_var = var_pdi;
-        let between_var = (mean_pdi - 50.0).powi(2);
+        // Compute Bessel-corrected sample variance across all 6 Hofstede dimensions
+        let bessel_var = |extract: fn(&IndividualCulturalOrientation) -> f32, mean: f32| -> f32 {
+            if population.len() < 2 {
+                return 0.0;
+            }
+            population
+                .iter()
+                .map(|o| (extract(o) - mean).powi(2))
+                .sum::<f32>()
+                / ((population.len() - 1) as f32)
+        };
+        let within_var = (bessel_var(|o| o.power_distance, mean_pdi)
+            + bessel_var(|o| o.individualism, mean_idv)
+            + bessel_var(|o| o.masculinity, mean_mas)
+            + bessel_var(|o| o.uncertainty_avoidance, mean_uai)
+            + bessel_var(|o| o.long_term_orientation, mean_lto)
+            + bessel_var(|o| o.indulgence, mean_ivr))
+            / 6.0;
+        let between_var = ((mean_pdi - 50.0).powi(2)
+            + (mean_idv - 50.0).powi(2)
+            + (mean_mas - 50.0).powi(2)
+            + (mean_uai - 50.0).powi(2)
+            + (mean_lto - 50.0).powi(2)
+            + (mean_ivr - 50.0).powi(2))
+            / 6.0;
         let total_var = within_var + between_var;
-        let icc_estimate = if total_var > 0.0 {
-            between_var / total_var
+        let (within_share, icc_estimate) = if total_var > f32::MIN_POSITIVE && total_var.is_finite()
+        {
+            (within_var / total_var, between_var / total_var)
         } else {
-            0.0
+            (0.0, 0.0)
         };
 
         // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -408,7 +424,7 @@ impl PopulationValidation {
             mean_uncertainty_avoidance: mean_uai,
             mean_long_term_orientation: mean_lto,
             mean_indulgence: mean_ivr,
-            within_country_variance: within_var / total_var,
+            within_country_variance: within_share,
             icc_estimate,
             max_deviation,
             passed,
@@ -661,5 +677,27 @@ mod tests {
             usa_mean_idv > china_mean_idv + 50.0,
             "USA mean IDV ({usa_mean_idv}) should be much higher than China mean IDV ({china_mean_idv})"
         );
+    }
+
+    #[test]
+    fn test_zero_variance_cohort_does_not_produce_nan() {
+        let uniform = vec![
+            IndividualCulturalOrientation::new(50.0, 50.0, 50.0, 50.0, 50.0, 50.0),
+            IndividualCulturalOrientation::new(50.0, 50.0, 50.0, 50.0, 50.0, 50.0),
+        ];
+        let profile = HofstedeCountryProfile {
+            country_code: "ZERO".to_string(),
+            power_distance: 50.0,
+            individualism: 50.0,
+            masculinity: 50.0,
+            uncertainty_avoidance: 50.0,
+            long_term_orientation: 50.0,
+            indulgence: 50.0,
+            tightness: 1.0,
+        };
+        let validation = PopulationValidation::compute(&uniform, &profile);
+        assert!(validation.within_country_variance.is_finite());
+        assert_eq!(validation.within_country_variance, 0.0);
+        assert_eq!(validation.icc_estimate, 0.0);
     }
 }

@@ -436,6 +436,35 @@ impl ExperimentConfig {
                 toggles.genome_enabled = true;
             }
             _ => match exp_type.paper() {
+                "GTT" => {
+                    toggles.docas_enabled = true;
+                    toggles.genome_enabled = true;
+                    toggles.economics_enabled = true;
+                }
+                "Culture" => {
+                    toggles.docas_enabled = true;
+                    toggles.economics_enabled = true;
+                    toggles.philosophy_enabled = true;
+                }
+                "GameTheory" => {
+                    toggles.docas_enabled = true;
+                    toggles.genome_enabled = true;
+                    toggles.institutions_enabled = true;
+                    toggles.norms_enabled = true;
+                }
+                "TFP" => {
+                    toggles.docas_enabled = true;
+                    toggles.genome_enabled = true;
+                    toggles.economics_enabled = true;
+                    toggles.language_enabled = true;
+                }
+                "Meaning" => {
+                    toggles.docas_enabled = true;
+                    toggles.genome_enabled = true;
+                    toggles.philosophy_enabled = true;
+                    toggles.language_enabled = true;
+                    toggles.norms_enabled = true;
+                }
                 "DOCAS" => {
                     toggles.docas_enabled = true;
                     toggles.criticality_enabled = true;

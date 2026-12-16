@@ -15,11 +15,12 @@
 
 use crate::experiments::{Experiment, ExperimentConfig, ExperimentResult};
 use anyhow::Result;
+use rand::Rng;
 use serde_json::json;
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
 /// Philosophical framework in different taxonomies
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Framework {
     // Western taxonomy
     /// deontology.
@@ -143,15 +144,16 @@ impl PhilosophicalTaxonomySensitivity {
         &self,
         taxonomy: &'static str,
         frameworks: &[Framework],
+        rng: &mut impl Rng,
     ) -> TaxonomyResult {
-        let mut framework_counts: std::collections::HashMap<Framework, usize> =
-            std::collections::HashMap::new();
+        let mut framework_counts: std::collections::BTreeMap<Framework, usize> =
+            std::collections::BTreeMap::new();
         let mut trust_correlations = Vec::new();
 
         // Test across trust levels
         for _ in 0..100 {
-            let trust: f64 = rand::random();
-            let framework = frameworks[rand::random::<u32>() as usize % frameworks.len()];
+            let trust: f64 = rng.gen();
+            let framework = frameworks[rng.gen_range(0..frameworks.len())];
             *framework_counts.entry(framework).or_insert(0) += 1;
 
             // Calculate average decision score across scenarios
@@ -170,8 +172,23 @@ impl PhilosophicalTaxonomySensitivity {
         let scores: Vec<f64> = trust_correlations.iter().map(|(_, s)| *s).collect();
         let correlation = self.pearson_correlation(&trusts, &scores);
 
-        // Find critical tau (where behavior shifts)
-        let critical_tau = 0.5; // Simplified estimation
+        // Estimate empirical critical tau at the midpoint decision threshold
+        let mut sorted = trust_correlations.clone();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mid_score = sorted.iter().map(|(_, s)| *s).fold(f64::INFINITY, f64::min)
+            + sorted
+                .iter()
+                .map(|(_, s)| *s)
+                .fold(f64::NEG_INFINITY, f64::max);
+        let target_mid = 0.5 * mid_score;
+        let critical_tau = sorted
+            .iter()
+            .min_by(|a, b| {
+                (a.1 - target_mid)
+                    .abs()
+                    .total_cmp(&(b.1 - target_mid).abs())
+            })
+            .map_or(0.5, |(t, _)| *t);
 
         // Calculate framework distribution
         let total: usize = framework_counts.values().sum();
@@ -209,7 +226,8 @@ impl Experiment for PhilosophicalTaxonomySensitivity {
         300
     }
 
-    fn run(&self, _config: &ExperimentConfig) -> Result<ExperimentResult> {
+    fn run(&self, config: &ExperimentConfig) -> Result<ExperimentResult> {
+        let mut rng = config.rng();
         // Test three different taxonomies
         let western = self.simulate_taxonomy(
             "Western",
@@ -219,6 +237,7 @@ impl Experiment for PhilosophicalTaxonomySensitivity {
                 Framework::Virtue,
                 Framework::Care,
             ],
+            &mut rng,
         );
 
         let eastern = self.simulate_taxonomy(
@@ -230,6 +249,7 @@ impl Experiment for PhilosophicalTaxonomySensitivity {
                 Framework::Legalist,
                 Framework::Mohist,
             ],
+            &mut rng,
         );
 
         let political = self.simulate_taxonomy(
@@ -240,6 +260,7 @@ impl Experiment for PhilosophicalTaxonomySensitivity {
                 Framework::Egalitarian,
                 Framework::Hierarchical,
             ],
+            &mut rng,
         );
 
         // Calculate cross-taxonomy correlations
@@ -315,8 +336,12 @@ mod tests {
     #[test]
     fn test_taxonomy_simulation() {
         let exp = PhilosophicalTaxonomySensitivity;
-        let result =
-            exp.simulate_taxonomy("Test", &[Framework::Deontology, Framework::Utilitarianism]);
+        let mut rng = ExperimentConfig::quick().rng();
+        let result = exp.simulate_taxonomy(
+            "Test",
+            &[Framework::Deontology, Framework::Utilitarianism],
+            &mut rng,
+        );
 
         assert_eq!(result.taxonomy, "Test");
         assert!(!result.framework_distribution.is_empty());

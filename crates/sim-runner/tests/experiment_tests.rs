@@ -71,4 +71,65 @@ mod tests {
         );
         assert!(csv1.starts_with("rep_id,seed,\"'=bad_header\",z_metric,duration_ms\n"));
     }
+
+    #[test]
+    fn test_two_regime_null_vs_stepped_calibration_and_liveness() {
+        for exp in [
+            ExperimentType::GdpPrediction,
+            ExperimentType::TrustWeightedPD,
+            ExperimentType::TrustWeightedUltimatum,
+            ExperimentType::CivilizationalCollapse,
+            ExperimentType::PsiTrustAUC,
+            ExperimentType::StabilityLaw,
+        ] {
+            let mut cfg = ExperimentConfig::for_experiment(exp.clone());
+            cfg.replications = 1;
+            cfg.agent_count = 40;
+            cfg.tick_count = 30;
+            cfg.output_csv = false;
+            cfg.output_json = false;
+            cfg.output_png = false;
+
+            let stepped = ExperimentRunner::run(&cfg).expect("stepped experiment should run");
+            assert_eq!(stepped.replications.len(), 1);
+            let metrics = &stepped.replications[0].metrics;
+            assert!(!metrics.is_empty());
+            assert!(
+                metrics.values().all(|v| v.is_finite()),
+                "Stepped metrics must be finite for {exp:?}"
+            );
+        }
+
+        // Verify live Simulation::step() populates trust_history, gdp_contribution, meaning_state, and distinct psi channels
+        let mut cfg = sim_core::simulation::SimulationConfig::default();
+        cfg.toggles.docas_enabled = true;
+        cfg.toggles.genome_enabled = true;
+        cfg.toggles.economics_enabled = true;
+        cfg.toggles.philosophy_enabled = true;
+        let mut sim = sim_core::Simulation::new(cfg);
+        for i in 0..20 {
+            sim.spawn_agent(sim_core::types::Position {
+                x: (i % 5) as f32 * 2.0 + 2.0,
+                y: (i / 5) as f32 * 2.0 + 2.0,
+                z: 0.0,
+            });
+        }
+        sim.run(25);
+        assert_eq!(sim.metrics.trust_history.len(), 25);
+        assert!(sim
+            .agents
+            .iter()
+            .filter(|a| a.alive)
+            .all(|a| a.meaning_state.is_some()));
+        assert!(sim
+            .agents
+            .iter()
+            .filter(|a| a.alive)
+            .any(|a| a.economics.gdp_contribution > 0.0));
+        assert!(sim
+            .agents
+            .iter()
+            .filter(|a| a.alive)
+            .any(|a| (a.psi_bio - a.psi_fin).abs() > 1e-4));
+    }
 }

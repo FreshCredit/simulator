@@ -46,15 +46,14 @@ impl ExperimentRunner {
     }
 
     fn collect_metric_names(replications: &[ReplicationResult]) -> Vec<String> {
-        let mut metric_names: Vec<String> = Vec::new();
+        let mut metric_names: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for rep in replications {
             for name in rep.metrics.keys() {
-                if !metric_names.contains(name) {
-                    metric_names.push(name.clone());
-                }
+                metric_names.insert(name.clone());
             }
         }
-        metric_names
+        metric_names.into_iter().collect()
     }
 
     fn compute_single_metric_stats(

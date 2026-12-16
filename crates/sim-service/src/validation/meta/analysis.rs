@@ -98,7 +98,11 @@ impl MetaAnalyzer {
         tau_squared: f64,
         k: usize,
     ) -> Option<(f64, f64)> {
-        if matches!(self.config.model, MetaAnalysisModel::RandomEffects) && k >= 3 {
+        if matches!(
+            self.config.model,
+            MetaAnalysisModel::RandomEffects | MetaAnalysisModel::Mixed
+        ) && k >= 3
+        {
             let pi_se = (pooled_se.powi(2) + tau_squared).sqrt();
             let df = (k - 2) as f64;
             let t_critical =

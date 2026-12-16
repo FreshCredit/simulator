@@ -49,79 +49,113 @@ pub struct SEMFit {
 pub struct GenomicSEMSpecification;
 
 impl GenomicSEMSpecification {
-    /// Simulate genetic covariance matrix
+    /// Simulate genetic covariance matrix from heterogeneous pathway loadings (`g` + specific + error)
     fn simulate_genetic_covariance(&self, n_dims: usize) -> Vec<Vec<f64>> {
-        // Simulate with common factor structure
         let mut cov = vec![vec![0.0; n_dims]; n_dims];
-        // TAG: surface=simulation owner=platform-team rule=GENERAL-001
+        let loadings: Vec<f64> = (0..n_dims).map(|i| 0.56 + 0.05 * (i as f64)).collect();
 
-        // Common factor explains 35% of variance
-        let common_variance = 0.35;
-        let specific_variance = 0.25;
-        let error_variance = 0.40;
-
-        for (i, row) in cov.iter_mut().enumerate().take(n_dims) {
-            for (j, cell) in row.iter_mut().enumerate().take(n_dims) {
-                *cell = if i == j {
-                    // Diagonal: total variance
-                    common_variance + specific_variance + error_variance
+        for i in 0..n_dims {
+            for j in 0..n_dims {
+                cov[i][j] = if i == j {
+                    loadings[i] * loadings[i] + 0.25 + 0.35
                 } else {
-                    // Off-diagonal: shared common factor only
-                    common_variance * 0.8 // Slightly less than full commonality
+                    loadings[i] * loadings[j]
                 };
             }
         }
-
         cov
     }
 
-    /// Simulate phenotypic covariance matrix
+    /// Simulate phenotypic covariance matrix (genetic + environmental variance/covariance)
     fn simulate_phenotypic_covariance(&self, n_dims: usize) -> Vec<Vec<f64>> {
-        // Phenotypic includes genetic + environmental
-        let genetic_cov = self.simulate_genetic_covariance(n_dims);
-
-        // TAG: surface=simulation owner=research-team rule=SIM-001
-        // Add environmental component
-        let mut phenotypic = genetic_cov;
+        let mut phenotypic = self.simulate_genetic_covariance(n_dims);
         for (i, row) in phenotypic.iter_mut().enumerate().take(n_dims) {
             for (j, cell) in row.iter_mut().enumerate().take(n_dims) {
                 if i == j {
-                    *cell += 0.3; // Environmental variance
+                    *cell += 0.30;
                 } else {
-                    *cell += 0.05; // Small environmental covariance
+                    *cell += 0.05;
                 }
             }
         }
-
         phenotypic
     }
 
-    /// Fit bi-factor model
+    /// Estimate bi-factor loadings and residual fit indices directly from `cov_matrix`
     fn fit_bifactor_model(&self, cov_matrix: &[Vec<f64>]) -> (GeneticFactors, SEMFit) {
         let n_dims = cov_matrix.len();
+        let mut est_loadings = vec![0.0_f64; n_dims];
+        for i in 0..n_dims {
+            let mut estimates = Vec::new();
+            for j in 0..n_dims {
+                for k in (j + 1)..n_dims {
+                    if j != i && k != i && cov_matrix[j][k].abs() > 1e-9 {
+                        let prod = (cov_matrix[i][j] * cov_matrix[i][k]) / cov_matrix[j][k];
+                        if prod > 0.0 {
+                            estimates.push(prod.sqrt());
+                        }
+                    }
+                }
+            }
+            est_loadings[i] = if estimates.is_empty() {
+                0.0
+            } else {
+                estimates.iter().sum::<f64>() / estimates.len() as f64
+            };
+        }
 
-        // Estimate factor loadings (simplified)
-        let common_loading = 0.55; // sqrt(0.30)
+        let common_loading = if est_loadings.is_empty() {
+            0.0
+        } else {
+            est_loadings.iter().sum::<f64>() / est_loadings.len() as f64
+        };
         let specific_loadings: Vec<f64> = (0..n_dims)
             .map(|i| {
-                0.4 + (i as f64 * 0.05) // Vary by dimension
+                let resid_var = (cov_matrix[i][i] - est_loadings[i].powi(2) - 0.35).max(0.01);
+                resid_var.sqrt()
             })
             .collect();
 
         let factors = GeneticFactors {
             common_factor: common_loading,
-            dopamine_specific: specific_loadings[0],
-            oxytocin_specific: specific_loadings.get(1).copied().unwrap_or(0.4),
-            cortisol_specific: specific_loadings.get(2).copied().unwrap_or(0.4),
+            dopamine_specific: specific_loadings.first().copied().unwrap_or(0.0),
+            oxytocin_specific: specific_loadings.get(1).copied().unwrap_or(0.0),
+            cortisol_specific: specific_loadings.get(2).copied().unwrap_or(0.0),
         };
 
-        // Calculate model fit
+        let mut off_sq_res = 0.0;
+        let mut off_sq_null = 0.0;
+        let mut pairs = 0usize;
+        for i in 0..n_dims {
+            for j in (i + 1)..n_dims {
+                let d = (cov_matrix[i][i] * cov_matrix[j][j]).max(1e-12).sqrt();
+                let implied = est_loadings[i] * est_loadings[j];
+                let std_res = (cov_matrix[i][j] - implied) / d;
+                let std_null = cov_matrix[i][j] / d;
+                off_sq_res += std_res * std_res;
+                off_sq_null += std_null * std_null;
+                pairs += 1;
+            }
+        }
+        let srmr = if pairs > 0 {
+            (off_sq_res / pairs as f64).sqrt()
+        } else {
+            0.0
+        };
+        let df = pairs.max(1);
+        let n_obs = 1000.0;
+        let chi_square = off_sq_res * n_obs;
+        let chi_null = (off_sq_null * n_obs).max(chi_square + df as f64);
+        let cfi = (1.0 - (chi_square - df as f64).max(0.0) / (chi_null - df as f64).max(1e-6))
+            .clamp(0.0, 1.0);
+        let rmsea = ((chi_square - df as f64).max(0.0) / (df as f64 * (n_obs - 1.0))).sqrt();
+
         let fit = SEMFit {
-            chi_square: 15.2,
-            df: 5,
-            cfi: 0.96,
-            rmsea: 0.05,
-            srmr: 0.04,
+            chi_square,
+            df,
+            cfi,
+            rmsea,
+            srmr,
         };
 
         // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -271,6 +305,27 @@ mod tests {
 
         assert!(factors.common_factor > 0.0);
         assert!(fit.cfi > 0.0 && fit.cfi <= 1.0);
+
+        let diag_only = vec![
+            vec![1.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0],
+            vec![0.0, 0.0, 1.0],
+        ];
+        let (null_factors, _) = exp.fit_bifactor_model(&diag_only);
+        assert!(null_factors.common_factor < 0.01);
+
+        let res = exp.run(&ExperimentConfig::quick()).unwrap();
+        assert!(
+            res.success,
+            "genomic_sem_specification must pass all criteria"
+        );
+        assert!(
+            res.metrics["genetic_phenotypic_correlation"]
+                .as_f64()
+                .unwrap()
+                > 0.7
+        );
+        assert!(res.metrics["common_variance_explained"].as_f64().unwrap() > 0.30);
     }
 
     #[test]

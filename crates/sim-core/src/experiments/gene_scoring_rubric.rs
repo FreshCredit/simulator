@@ -10,6 +10,7 @@
 
 use crate::experiments::{Experiment, ExperimentConfig, ExperimentResult};
 use anyhow::Result;
+use rand::Rng;
 use serde_json::json;
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -97,7 +98,7 @@ pub struct GeneScoringRubric;
 
 impl GeneScoringRubric {
     /// Generate individual with genotype and phenotype
-    fn generate_individual(&self, id: usize) -> Individual {
+    fn generate_individual(&self, id: usize, rng: &mut impl Rng) -> Individual {
         // Simulate polygenic score (sum of variant effects)
         let mut dopamine_pgs = 0.0;
         let mut oxytocin_pgs = 0.0;
@@ -105,7 +106,7 @@ impl GeneScoringRubric {
 
         for variant in GENE_VARIANTS {
             // Each variant contributes 0, 1, or 2 copies
-            let copies = rand::random::<u8>() % 3;
+            let copies = rng.gen_range(0..=2u8);
             dopamine_pgs += variant.effect_on_dopamine * copies as f64;
             oxytocin_pgs += variant.effect_on_oxytocin * copies as f64;
             cortisol_pgs += variant.effect_on_cortisol * copies as f64;
@@ -117,7 +118,7 @@ impl GeneScoringRubric {
         cortisol_pgs = cortisol_pgs.tanh();
 
         // Phenotype = genetic + environment
-        let env_noise = || (rand::random::<f64>() - 0.5) * 0.5;
+        let mut env_noise = || (rng.gen::<f64>() - 0.5) * 0.5;
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
         let dopamine_pheno = (dopamine_pgs * 0.3 + env_noise()).clamp(-1.0, 1.0);
         let oxytocin_pheno = (oxytocin_pgs * 0.35 + env_noise()).clamp(-1.0, 1.0);
@@ -174,10 +175,11 @@ impl Experiment for GeneScoringRubric {
     }
 
     fn run(&self, config: &ExperimentConfig) -> Result<ExperimentResult> {
+        let mut rng = config.rng();
         let mut individuals: Vec<Individual> = Vec::new();
 
         for i in 0..config.n_agents {
-            individuals.push(self.generate_individual(i));
+            individuals.push(self.generate_individual(i, &mut rng));
         }
 
         // Extract data
@@ -253,7 +255,8 @@ mod tests {
     #[test]
     fn test_individual_generation() {
         let exp = GeneScoringRubric;
-        let ind = exp.generate_individual(1);
+        let mut rng = ExperimentConfig::quick().rng();
+        let ind = exp.generate_individual(1, &mut rng);
 
         assert!(ind.genetic_scores.0 >= -1.0 && ind.genetic_scores.0 <= 1.0);
         assert!(ind.docas_phenotypes.0 >= -1.0 && ind.docas_phenotypes.0 <= 1.0);

@@ -15,19 +15,7 @@ impl ExperimentRunner {
         let mut metrics = HashMap::new();
         match exp_type {
             ExperimentType::TwinHeritability { .. } => {
-                let genetic_trust: Vec<(f32, f32)> = sim
-                    .agents
-                    .iter()
-                    .map(|a| (a.genome.pde4b_level(), a.docas.compute_tau()))
-                    .collect();
-                let r_genetic = compute_correlation(&genetic_trust);
-                // TAG: surface=simulation owner=research-team rule=SIM-001
-                let h2 = (r_genetic * r_genetic).clamp(0.0, 1.0);
-                let r_mz = r_genetic.abs().clamp(0.0, 1.0);
-                let r_dz = (r_mz - 0.5 * h2).clamp(0.0, 1.0);
-                metrics.insert("heritability".to_string(), h2 as f64);
-                metrics.insert("r_mz".to_string(), r_mz as f64);
-                metrics.insert("r_dz".to_string(), r_dz as f64);
+                Self::extract_twin_heritability_metrics(sim, &mut metrics);
             }
             ExperimentType::CriticalitySigma => {
                 let mut sizes = Vec::new();
@@ -111,8 +99,69 @@ impl ExperimentRunner {
         metrics.insert("terminal_trust".to_string(), final_trust as f64);
     }
 
+    fn extract_twin_heritability_metrics(sim: &Simulation, metrics: &mut HashMap<String, f64>) {
+        if sim.agents.len() < 2 {
+            metrics.insert("heritability".to_string(), 0.0);
+            metrics.insert("r_mz".to_string(), 0.0);
+            metrics.insert("r_dz".to_string(), 0.0);
+            return;
+        }
+        let by_id: HashMap<u64, &sim_core::agent::Agent> =
+            sim.agents.iter().map(|a| (a.id, a)).collect();
+        let mut parent_offspring: Vec<(f32, f32)> = Vec::new();
+        let mut by_parents: std::collections::BTreeMap<(u64, u64), Vec<f32>> =
+            std::collections::BTreeMap::new();
+        for agent in &sim.agents {
+            if let Some(node) = sim.lineage.get_node(agent.id) {
+                let tau_off = agent.docas.compute_tau();
+                if let Some(p1) = node.parent1_id {
+                    if let Some(parent) = by_id.get(&p1) {
+                        parent_offspring.push((parent.docas.compute_tau(), tau_off));
+                    }
+                    if let Some(p2) = node.parent2_id {
+                        let key = if p1 <= p2 { (p1, p2) } else { (p2, p1) };
+                        by_parents.entry(key).or_default().push(tau_off);
+                    }
+                }
+            }
+        }
+        let sib_pairs: Vec<(f32, f32)> = by_parents
+            .values()
+            .filter(|sibs| sibs.len() >= 2)
+            .map(|sibs| (sibs[0], sibs[1]))
+            .collect();
+        let r_po = compute_correlation(&parent_offspring);
+        let r_dz = compute_correlation(&sib_pairs);
+        let polygenic_tau: Vec<(f32, f32)> = sim
+            .agents
+            .iter()
+            .map(|a| {
+                let alpha = a.genome.docas_alpha().iter().sum::<f32>() / 5.0;
+                let beta = a.genome.docas_beta().iter().sum::<f32>() / 5.0;
+                let g = (alpha + beta + a.genome.pde4b_level()) / 3.0;
+                (g, a.docas.compute_tau())
+            })
+            .collect();
+        let r_geno = compute_correlation(&polygenic_tau);
+        let h2 = if parent_offspring.len() >= 3 {
+            (2.0 * r_po).clamp(0.0, 1.0)
+        } else {
+            (r_geno * r_geno).clamp(0.0, 1.0)
+        };
+        let r_mz = r_geno.clamp(-1.0, 1.0);
+        metrics.insert("heritability".to_string(), h2 as f64);
+        metrics.insert("r_mz".to_string(), r_mz as f64);
+        metrics.insert("r_dz".to_string(), r_dz as f64);
+    }
+
     fn extract_opto_vulnerability(sim: &Simulation, metrics: &mut HashMap<String, f64>) {
         let kappas: Vec<f32> = sim.agents.iter().map(|a| a.cognitive_bandwidth).collect();
+        if kappas.is_empty() {
+            metrics.insert("stress_relative_risk".to_string(), 0.0);
+            metrics.insert("uptake_control".to_string(), 0.0);
+            metrics.insert("uptake_stressed".to_string(), 0.0);
+            return;
+        }
         let predatory = &sim.config.visual_cloaking;
         let eval_control =
             sim_core::visual_cloaking::DecileVulnerabilityGradient::evaluate_population(
@@ -134,7 +183,11 @@ impl ExperimentRunner {
             );
         let p_control = eval_control.decile_uptake_rates.iter().sum::<f32>() / 10.0;
         let p_stressed = eval_stressed.decile_uptake_rates.iter().sum::<f32>() / 10.0;
-        let rr = (p_stressed / (p_control + 1e-5)).max(1.0);
+        let rr = if p_control > 1e-9 {
+            p_stressed / p_control
+        } else {
+            0.0
+        };
         metrics.insert("stress_relative_risk".to_string(), rr as f64);
         metrics.insert("uptake_control".to_string(), p_control as f64);
         metrics.insert("uptake_stressed".to_string(), p_stressed as f64);

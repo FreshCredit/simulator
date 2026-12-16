@@ -9,7 +9,6 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
@@ -97,50 +96,99 @@ impl Default for DocasStreamState {
     }
 }
 
-/// Get current DOCAS snapshot for all agents
-pub async fn get_docas_snapshot() -> Json<Vec<DocasSnapshot>> {
-    // In production, this would fetch from live simulation state
-    // For now, return sample data structure
-    let snapshots = vec![DocasSnapshot {
-        agent_id: 1,
-        dopamine: 0.5,
-        oxytocin: 0.6,
-        cortisol: 0.3,
-        adrenaline: 0.4,
-        serotonin: 0.7,
-        timestamp: chrono::Utc::now().timestamp_millis() as u64,
-    }];
-
+/// Get current DOCAS snapshot for all live agents (empty when simulation has not produced a frame)
+pub async fn get_docas_snapshot(
+    State(live_state): State<crate::live::LiveSimulationState>,
+) -> Json<Vec<DocasSnapshot>> {
+    let frame = live_state.current_frame.read();
+    let Some(ref current) = *frame else {
+        return Json(Vec::new());
+    };
+    let ts = chrono::Utc::now().timestamp_millis() as u64;
+    let snapshots = current
+        .agents
+        .iter()
+        .filter(|a| a.alive)
+        .map(|a| DocasSnapshot {
+            agent_id: a.agent_id,
+            dopamine: a.docas[0],
+            oxytocin: a.docas[1],
+            cortisol: a.docas[2],
+            adrenaline: a.docas[3],
+            serotonin: a.docas[4],
+            timestamp: ts,
+        })
+        .collect();
     Json(snapshots)
 }
 
-// TAG: surface=simulation owner=research-team rule=SIM-001
-/// Get population-level DOCAS statistics
-pub async fn get_docas_stats() -> Json<DocasPopulationStats> {
-    // In production, compute from live simulation
-    let stats = DocasPopulationStats {
-        tick: 0,
-        agent_count: 100,
-        dopamine_mean: 0.5,
-        oxytocin_mean: 0.55,
-        cortisol_mean: 0.35,
-        adrenaline_mean: 0.45,
-        serotonin_mean: 0.6,
-        trust_index: 0.52,
-    };
-
-    Json(stats)
+fn compute_docas_population_stats(frame: &crate::live::SimulationFrame) -> DocasPopulationStats {
+    let living: Vec<&crate::live::AgentSnapshot> =
+        frame.agents.iter().filter(|a| a.alive).collect();
+    if living.is_empty() {
+        return DocasPopulationStats {
+            tick: frame.tick,
+            agent_count: 0,
+            dopamine_mean: 0.0,
+            oxytocin_mean: 0.0,
+            cortisol_mean: 0.0,
+            adrenaline_mean: 0.0,
+            serotonin_mean: 0.0,
+            trust_index: 0.0,
+        };
+    }
+    let n = living.len() as f32;
+    let mut sum = [0.0_f32; 5];
+    let mut trust_sum = 0.0_f32;
+    for a in &living {
+        for (idx, acc) in sum.iter_mut().enumerate() {
+            *acc += a.docas[idx];
+        }
+        trust_sum += a.tau;
+    }
+    DocasPopulationStats {
+        tick: frame.tick,
+        agent_count: living.len(),
+        dopamine_mean: sum[0] / n,
+        oxytocin_mean: sum[1] / n,
+        cortisol_mean: sum[2] / n,
+        adrenaline_mean: sum[3] / n,
+        serotonin_mean: sum[4] / n,
+        trust_index: trust_sum / n,
+    }
 }
 
-/// Stream DOCAS statistics via SSE
+// TAG: surface=simulation owner=research-team rule=SIM-001
+/// Get population-level DOCAS statistics from live simulation state
+pub async fn get_docas_stats(
+    State(live_state): State<crate::live::LiveSimulationState>,
+) -> Json<DocasPopulationStats> {
+    let frame = live_state.current_frame.read();
+    let Some(ref current) = *frame else {
+        return Json(DocasPopulationStats {
+            tick: 0,
+            agent_count: 0,
+            dopamine_mean: 0.0,
+            oxytocin_mean: 0.0,
+            cortisol_mean: 0.0,
+            adrenaline_mean: 0.0,
+            serotonin_mean: 0.0,
+            trust_index: 0.0,
+        });
+    };
+    Json(compute_docas_population_stats(current))
+}
+
+/// Stream live DOCAS population statistics via SSE from `LiveSimulationState`
 pub async fn stream_docas_stats(
-    State(state): State<Arc<DocasStreamState>>,
+    State(live_state): State<crate::live::LiveSimulationState>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, std::convert::Infallible>>> {
-    let rx = state.tx.subscribe();
+    let rx = live_state.sender.subscribe();
     let stream = BroadcastStream::new(rx);
 
     let sse_stream = stream.map(|result| match result {
-        Ok(stats) => {
+        Ok(frame) => {
+            let stats = compute_docas_population_stats(&frame);
             let json = serde_json::to_string(&stats).unwrap_or_default();
             Ok(Event::default().data(json))
         }
@@ -151,12 +199,31 @@ pub async fn stream_docas_stats(
 }
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
-/// Get DOCAS history for an agent
-pub async fn get_agent_docas_history(Path(agent_id): Path<u64>) -> Json<Vec<DocasSnapshot>> {
-    // In production, fetch from time-series database
-    // For now, return empty history structure
-    let _ = agent_id;
-    Json(vec![])
+/// Get current live DOCAS snapshot entry for a specific agent
+pub async fn get_agent_docas_history(
+    State(live_state): State<crate::live::LiveSimulationState>,
+    Path(agent_id): Path<u64>,
+) -> Json<Vec<DocasSnapshot>> {
+    let frame = live_state.current_frame.read();
+    let Some(ref current) = *frame else {
+        return Json(Vec::new());
+    };
+    let ts = chrono::Utc::now().timestamp_millis() as u64;
+    let matches = current
+        .agents
+        .iter()
+        .filter(|a| a.agent_id == agent_id)
+        .map(|a| DocasSnapshot {
+            agent_id: a.agent_id,
+            dopamine: a.docas[0],
+            oxytocin: a.docas[1],
+            cortisol: a.docas[2],
+            adrenaline: a.docas[3],
+            serotonin: a.docas[4],
+            timestamp: ts,
+        })
+        .collect();
+    Json(matches)
 }
 
 /// DOCAS visualization HTML endpoint
@@ -183,15 +250,78 @@ mod tests {
     use axum::response::IntoResponse;
 
     #[tokio::test]
-    async fn test_get_docas_snapshot() {
-        let response = get_docas_snapshot().await;
-        assert_eq!(response.0.len(), 1);
-        assert_eq!(response.0[0].agent_id, 1);
-        assert_eq!(response.0[0].dopamine, 0.5);
-        assert_eq!(response.0[0].oxytocin, 0.6);
-        assert_eq!(response.0[0].cortisol, 0.3);
-        assert_eq!(response.0[0].adrenaline, 0.4);
-        assert_eq!(response.0[0].serotonin, 0.7);
+    async fn test_get_docas_snapshot_empty_and_live() {
+        let live_state = crate::live::LiveSimulationState::with_default_channel();
+        let empty = get_docas_snapshot(State(live_state.clone())).await;
+        assert!(
+            empty.0.is_empty(),
+            "Idle live state must return empty DOCAS snapshot"
+        );
+
+        let mut frame = crate::live::SimulationFrame {
+            tick: 7,
+            agents: vec![crate::live::AgentSnapshot {
+                agent_id: 42,
+                x: 1.0,
+                y: 2.0,
+                z: 0.0,
+                energy: 50.0,
+                docas: [0.8, 0.7, 0.1, 0.2, 0.9],
+                genome_gains: [1.0; 5],
+                alive: true,
+                has_verified_id: true,
+                has_identity: true,
+                group_id: None,
+                age: 5,
+                sex: sim_core::Sex::Female,
+                tau: 1.6,
+                reputation: 0.85,
+                generation: 0,
+                parent1_id: None,
+                parent2_id: None,
+                children_count: 0,
+                grandchildren_count: 0,
+                last_dx: 0.0,
+                last_dy: 0.0,
+                lexicon: None,
+                biomarkers: None,
+                financial: None,
+            }],
+            stats: crate::live::FrameStats {
+                total_agents: 1,
+                alive_agents: 1,
+                verified_agents: 1,
+                groups: 0,
+            },
+            trust_edges: vec![],
+            resources: None,
+            weather: None,
+            terrain: None,
+            game_events: vec![],
+            encounter_events: vec![],
+            status: None,
+            max_ticks: None,
+            grid_dimensions: None,
+            v4_telemetry: None,
+        };
+        {
+            let mut guard = live_state.current_frame.write();
+            *guard = Some(frame.clone());
+        }
+        let populated = get_docas_snapshot(State(live_state.clone())).await;
+        assert_eq!(populated.0.len(), 1);
+        assert_eq!(populated.0[0].agent_id, 42);
+        assert_eq!(populated.0[0].dopamine, 0.8);
+
+        let stats = get_docas_stats(State(live_state.clone())).await;
+        assert_eq!(stats.0.tick, 7);
+        assert_eq!(stats.0.agent_count, 1);
+        assert_eq!(stats.0.trust_index, 1.6);
+
+        let hist = get_agent_docas_history(State(live_state), Path(42u64)).await;
+        assert_eq!(hist.0.len(), 1);
+        assert_eq!(hist.0[0].agent_id, 42);
+        frame.tick = 8;
     }
 
     #[tokio::test]
@@ -214,21 +344,18 @@ mod tests {
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
     #[tokio::test]
-    async fn test_get_docas_stats() {
-        let response = get_docas_stats().await;
+    async fn test_get_docas_stats_idle_returns_zero() {
+        let live_state = crate::live::LiveSimulationState::with_default_channel();
+        let response = get_docas_stats(State(live_state)).await;
         assert_eq!(response.0.tick, 0);
-        assert_eq!(response.0.agent_count, 100);
-        assert_eq!(response.0.dopamine_mean, 0.5);
-        assert_eq!(response.0.oxytocin_mean, 0.55);
-        assert_eq!(response.0.cortisol_mean, 0.35);
-        assert_eq!(response.0.adrenaline_mean, 0.45);
-        assert_eq!(response.0.serotonin_mean, 0.6);
-        assert_eq!(response.0.trust_index, 0.52);
+        assert_eq!(response.0.agent_count, 0);
+        assert_eq!(response.0.trust_index, 0.0);
     }
 
     #[tokio::test]
     async fn test_get_agent_docas_history_empty() {
-        let response = get_agent_docas_history(Path(1u64)).await;
+        let live_state = crate::live::LiveSimulationState::with_default_channel();
+        let response = get_agent_docas_history(State(live_state), Path(1u64)).await;
         assert!(response.0.is_empty());
     }
 

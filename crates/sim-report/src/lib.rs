@@ -604,7 +604,7 @@ mod tests {
     fn test_generate_pom_report() {
         let generator = ReportGenerator::new(ReportConfig::default());
         let suite = PomValidationSuite {
-            categories: std::collections::HashMap::new(),
+            categories: std::collections::BTreeMap::new(),
             overall_score: 85.0,
             passed_count: 8,
             total_count: 10,

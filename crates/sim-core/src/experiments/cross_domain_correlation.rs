@@ -74,7 +74,7 @@ impl CrossDomainCorrelationExperiment {
             .collect()
     }
 
-    /// Calculate Pearson correlation
+    /// Calculate Pearson correlation and exact two-tailed Student-t p-value
     fn pearson_correlation(&self, x: &[f64], y: &[f64]) -> (f64, f64) {
         let n = x.len() as f64;
         if n < 3.0 {
@@ -84,8 +84,9 @@ impl CrossDomainCorrelationExperiment {
         // TAG: surface=simulation owner=research-team rule=SIM-001
         let r = crate::stats::pearson_correlation_f64(x, y);
         let denom_t = (1.0 - r.powi(2)).max(1e-12);
-        let t_stat = r.abs() * ((n - 2.0).max(1.0) / denom_t).sqrt();
-        let p_value = if t_stat > 2.0 { 0.05 } else { 0.2 };
+        let df = (n - 2.0).max(1.0);
+        let t_stat = r.abs() * (df / denom_t).sqrt();
+        let p_value = crate::stats::student_t_two_tailed_p_value(t_stat, df);
 
         (r, p_value)
     }
@@ -252,8 +253,11 @@ mod tests {
         let x = vec![1.0, 2.0, 3.0, 4.0, 5.0];
         let y = vec![1.1, 2.0, 2.9, 4.2, 5.1];
 
-        let (r, _) = exp.pearson_correlation(&x, &y);
+        let (r, p) = exp.pearson_correlation(&x, &y);
         assert!(r > 0.95); // Should be highly correlated
+        assert!(p > 0.0 && p < 0.01, "exact continuous p={p}");
+        let (_, p_null) = exp.pearson_correlation(&[1.0, 2.0, 3.0, 4.0], &[1.0, 4.0, 1.0, 4.0]);
+        assert!(p_null > p, "p_null={p_null} must exceed p={p}");
     }
 
     #[test]

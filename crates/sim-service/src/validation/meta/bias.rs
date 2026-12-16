@@ -86,6 +86,15 @@ pub fn egger_test(studies: &[Study]) -> BiasTestResult {
         .zip(y.iter())
         .map(|(xi, yi)| (xi - mean_x) * (yi - mean_y))
         .sum();
+    if !y.iter().chain(x.iter()).all(|v| v.is_finite()) || !ss_xy.is_finite() {
+        return BiasTestResult {
+            test: "Egger's regression test".to_string(),
+            statistic: 0.0,
+            p_value: 1.0,
+            interpretation: "Non-finite precision ratios for regression test".to_string(),
+            adjusted_estimate: None,
+        };
+    }
     let ss_xx: f64 = x.iter().map(|xi| (xi - mean_x).powi(2)).sum();
     let xx_floor = (mean_x * f64::EPSILON * 64.0)
         .powi(2)
@@ -328,83 +337,255 @@ fn count_wilcoxon_signed_rank_sums(dev_pairs: &[(usize, f64, f64)]) -> (f64, f64
     (rank_sum_pos, rank_sum_neg)
 }
 
-fn compute_trimmed_and_imputed(
-    studies: &[Study],
-    initial_mean: f64,
-    trim_right: bool,
-    k0: usize,
-) -> (f64, Vec<f64>, Vec<f64>) {
-    let mut sorted: Vec<&Study> = studies.iter().collect();
-    if trim_right {
-        sorted.sort_by(|a, b| {
-            let diff_a = a.effect_size - initial_mean;
-            let diff_b = b.effect_size - initial_mean;
-            diff_b
-                .is_finite()
-                .cmp(&diff_a.is_finite())
-                .then_with(|| diff_b.total_cmp(&diff_a))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-    } else {
-        sorted.sort_by(|a, b| {
-            let diff_a = a.effect_size - initial_mean;
-            let diff_b = b.effect_size - initial_mean;
-            diff_a
-                .is_finite()
-                .cmp(&diff_b.is_finite())
-                .reverse()
-                .then_with(|| diff_a.total_cmp(&diff_b))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-    }
-
-    let trimmed = &sorted[k0..];
-    let trimmed_weights: Vec<f64> = trimmed
-        .iter()
-        .map(|s| 1.0 / s.standard_error.powi(2))
-        .collect();
-    let trimmed_sum_w: f64 = trimmed_weights.iter().sum();
-    let trimmed_mean = if trimmed_sum_w > 0.0 && trimmed_sum_w.is_finite() {
-        trimmed
-            .iter()
-            .zip(trimmed_weights.iter())
-            .map(|(s, w)| s.effect_size * w)
-            .sum::<f64>()
-            / trimmed_sum_w
-    } else {
-        initial_mean
-    };
-
-    let mut all_effects: Vec<f64> = studies.iter().map(|s| s.effect_size).collect();
-    let mut all_variances: Vec<f64> = studies.iter().map(|s| s.standard_error.powi(2)).collect();
-
-    for study in sorted.iter().take(k0) {
-        let imputed_effect = 2.0 * trimmed_mean - study.effect_size;
-        let imputed_var = study.standard_error.powi(2);
-        all_effects.push(imputed_effect);
-        all_variances.push(imputed_var);
-    }
-
-    (trimmed_mean, all_effects, all_variances)
+/// Full Duval & Tweedie (2000) trim-and-fill result shared across bias diagnostics and funnel plots.
+#[derive(Debug, Clone)]
+pub struct TrimAndFillOutcome {
+    /// Summary bias test output
+    pub bias_result: BiasTestResult,
+    /// True if imputed studies belong on the right (positive) side of the funnel
+    pub side_right: bool,
+    /// Number of trimmed/imputed studies
+    pub k0: usize,
+    /// Final trimmed-data pooled center (unscaled)
+    pub center: f64,
+    /// Imputed (effect_size, standard_error) pairs (unscaled)
+    pub imputed_points: Vec<(f64, f64)>,
 }
 
-/// Duval & Tweedie (2000) non-parametric Trim-and-Fill estimator for publication bias
-#[must_use]
-pub fn trim_and_fill(config: &MetaAnalysisConfig, studies: &[Study]) -> BiasTestResult {
-    let raw_valid_studies = filter_valid_studies(studies);
-    let k = raw_valid_studies.len();
-    if k < 3 {
-        return BiasTestResult {
-            test: "Trim-and-fill".to_string(),
+fn pooled_center_for_model(config: &MetaAnalysisConfig, subset: &[Study]) -> f64 {
+    let variances: Vec<f64> = subset
+        .iter()
+        .map(|s| {
+            (s.standard_error * s.standard_error).max(super::heterogeneity::RELATIVE_VARIANCE_FLOOR)
+        })
+        .collect();
+    let tau_sq = match config.model {
+        MetaAnalysisModel::FixedEffect => 0.0,
+        MetaAnalysisModel::RandomEffects | MetaAnalysisModel::Mixed => {
+            estimate_tau_squared(config, subset, &variances)
+        }
+    };
+    let weights: Vec<f64> = variances
+        .iter()
+        .map(|&v| 1.0 / (v + tau_sq).max(super::heterogeneity::RELATIVE_VARIANCE_FLOOR))
+        .collect();
+    let sum_w: f64 = weights.iter().sum();
+    if sum_w > 0.0 && sum_w.is_finite() {
+        subset
+            .iter()
+            .zip(weights.iter())
+            .map(|(s, &w)| s.effect_size * w)
+            .sum::<f64>()
+            / sum_w
+    } else {
+        0.0
+    }
+}
+
+fn detect_trimfill_side_right(config: &MetaAnalysisConfig, norm_studies: &[Study]) -> bool {
+    let variances: Vec<f64> = norm_studies
+        .iter()
+        .map(|s| {
+            (s.standard_error * s.standard_error).max(super::heterogeneity::RELATIVE_VARIANCE_FLOOR)
+        })
+        .collect();
+    let tau_sq = match config.model {
+        MetaAnalysisModel::FixedEffect => 0.0,
+        MetaAnalysisModel::RandomEffects | MetaAnalysisModel::Mixed => {
+            estimate_tau_squared(config, norm_studies, &variances)
+        }
+    };
+    let weights: Vec<f64> = variances
+        .iter()
+        .map(|&v| 1.0 / (v + tau_sq).max(super::heterogeneity::RELATIVE_VARIANCE_FLOOR))
+        .collect();
+    let sum_w: f64 = weights.iter().sum();
+    if !(sum_w > 0.0 && sum_w.is_finite()) {
+        return false;
+    }
+    let mean_se = norm_studies
+        .iter()
+        .zip(weights.iter())
+        .map(|(s, &w)| s.standard_error * w)
+        .sum::<f64>()
+        / sum_w;
+    let mean_y = norm_studies
+        .iter()
+        .zip(weights.iter())
+        .map(|(s, &w)| s.effect_size * w)
+        .sum::<f64>()
+        / sum_w;
+    let sxx: f64 = norm_studies
+        .iter()
+        .zip(weights.iter())
+        .map(|(s, &w)| w * (s.standard_error - mean_se).powi(2))
+        .sum();
+    let sxy: f64 = norm_studies
+        .iter()
+        .zip(weights.iter())
+        .map(|(s, &w)| w * (s.standard_error - mean_se) * (s.effect_size - mean_y))
+        .sum();
+    if sxx > 0.0 && sxx.is_finite() && sxy.is_finite() {
+        (sxy / sxx) < 0.0
+    } else {
+        false
+    }
+}
+
+/// Exact Duval & Tweedie (2000a, eq. 5) `SE(L0)` with non-negative `k0` clamping.
+fn duval_tweedie_l0_se(k_f: f64, l0_est: f64) -> f64 {
+    let k0 = l0_est.max(0.0);
+    let var_sr =
+        (k_f * (k_f + 1.0) * (2.0 * k_f + 1.0) + 10.0 * k0.powi(3) + 27.0 * k0.powi(2) + 17.0 * k0
+            - 18.0 * k_f * k0.powi(2)
+            - 18.0 * k_f * k0
+            + 6.0 * k_f.powi(2) * k0)
+            / 24.0;
+    let denom = (2.0 * k_f - 1.0).max(1.0);
+    (4.0 * var_sr.max(0.0).sqrt()) / denom
+}
+
+fn iterate_trim_and_fill_l0(
+    config: &MetaAnalysisConfig,
+    sorted_work: &[Study],
+) -> (usize, f64, f64, f64) {
+    let k = sorted_work.len();
+    let k_f = k as f64;
+    let mut k0 = 0_usize;
+    let mut k0_prev = usize::MAX;
+    let mut l0_raw = 0.0_f64;
+
+    // Duval & Tweedie (2000) iterative L0 estimator with metafor parity
+    for _iter in 0..100 {
+        if k0 == k0_prev {
+            break;
+        }
+        k0_prev = k0;
+        let kept = k.saturating_sub(k0).max(1);
+        let current_center = pooled_center_for_model(config, &sorted_work[..kept]);
+
+        let mut dev_pairs: Vec<(usize, f64, f64)> = sorted_work
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let dev = s.effect_size - current_center;
+                (i, dev, dev.abs())
+            })
+            .collect();
+        dev_pairs.sort_by(|a, b| a.2.total_cmp(&b.2));
+
+        let (rank_sum_pos, _) = count_wilcoxon_signed_rank_sums(&dev_pairs);
+        l0_raw = (4.0 * rank_sum_pos - k_f * (k_f + 1.0)) / (2.0 * k_f - 1.0).max(1.0);
+        k0 = (l0_raw.round() as isize).clamp(0, k.saturating_sub(1) as isize) as usize;
+    }
+    let kept = k.saturating_sub(k0).max(1);
+    let current_center = pooled_center_for_model(config, &sorted_work[..kept]);
+    (k0, l0_raw, duval_tweedie_l0_se(k_f, l0_raw), current_center)
+}
+
+fn build_zero_trim_outcome(
+    side_right: bool,
+    beta_orig: f64,
+    initial_estimate: f64,
+    se_scale: f64,
+) -> TrimAndFillOutcome {
+    TrimAndFillOutcome {
+        bias_result: BiasTestResult {
+            test: "Trim-and-fill (Duval & Tweedie)".to_string(),
             statistic: 0.0,
             p_value: 1.0,
-            interpretation: "Insufficient studies for trim-and-fill (k < 3)".to_string(),
-            adjusted_estimate: None,
+            interpretation: "Funnel plot is symmetric (0 missing studies estimated)".to_string(),
+            adjusted_estimate: Some(initial_estimate),
+        },
+        side_right,
+        k0: 0,
+        center: beta_orig * se_scale,
+        imputed_points: Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_trim_and_fill(
+    config: &MetaAnalysisConfig,
+    mut filled_studies: Vec<Study>,
+    sorted_work: &[Study],
+    side_right: bool,
+    k0: usize,
+    l0_raw: f64,
+    se_l0: f64,
+    beta_orig: f64,
+    initial_estimate: f64,
+    se_scale: f64,
+) -> TrimAndFillOutcome {
+    let k = sorted_work.len();
+    let mut imputed_points = Vec::with_capacity(k0);
+    for s in sorted_work.iter().skip(k - k0) {
+        let orig_eff = if side_right {
+            -s.effect_size
+        } else {
+            s.effect_size
+        };
+        let imp_eff = 2.0 * beta_orig - orig_eff;
+        imputed_points.push((imp_eff * se_scale, s.standard_error * se_scale));
+        filled_studies.push(Study {
+            id: format!("imputed_{}", imputed_points.len() - 1),
+            name: String::new(),
+            effect_size: imp_eff,
+            standard_error: s.standard_error,
+            sample_size: 1,
+            confidence_interval: None,
+            year: None,
+            source: StudySource::Simulation,
+            metadata: std::collections::HashMap::new(),
+        });
+    }
+    let adjusted_estimate = pooled_center_for_model(config, &filled_studies) * se_scale;
+    let se_l0_null = duval_tweedie_l0_se(k as f64, 0.0);
+    let z_l0 = if se_l0_null > 0.0 {
+        l0_raw / se_l0_null
+    } else {
+        0.0
+    };
+    let p_value = 2.0 * (1.0 - normal_cdf(z_l0.abs()));
+
+    TrimAndFillOutcome {
+        bias_result: BiasTestResult {
+            test: "Trim-and-fill (Duval & Tweedie)".to_string(),
+            statistic: k0 as f64,
+            p_value,
+            interpretation: format!(
+                "Estimated {k0} missing studies imputed (SE = {se_l0:.4}; adjusted estimate: {adjusted_estimate:.3} vs unadjusted: {initial_estimate:.3})"
+            ),
+            adjusted_estimate: Some(adjusted_estimate),
+        },
+        side_right,
+        k0,
+        center: beta_orig * se_scale,
+        imputed_points,
+    }
+}
+
+/// Compute Duval & Tweedie (2000) trim-and-fill outcome with `metafor` parity.
+#[must_use]
+pub fn trim_and_fill_outcome(config: &MetaAnalysisConfig, studies: &[Study]) -> TrimAndFillOutcome {
+    let raw_valid_studies = filter_valid_studies(studies);
+    if raw_valid_studies.len() < 3 {
+        return TrimAndFillOutcome {
+            bias_result: BiasTestResult {
+                test: "Trim-and-fill".to_string(),
+                statistic: 0.0,
+                p_value: 1.0,
+                interpretation: "Insufficient studies for trim-and-fill (k < 3)".to_string(),
+                adjusted_estimate: None,
+            },
+            side_right: false,
+            k0: 0,
+            center: 0.0,
+            imputed_points: Vec::new(),
         };
     }
-
     let se_scale = median_positive_se(&raw_valid_studies);
-    let valid_studies: Vec<Study> = raw_valid_studies
+    let norm_studies: Vec<Study> = raw_valid_studies
         .iter()
         .map(|s| Study {
             effect_size: s.effect_size / se_scale,
@@ -412,133 +593,52 @@ pub fn trim_and_fill(config: &MetaAnalysisConfig, studies: &[Study]) -> BiasTest
             ..s.clone()
         })
         .collect();
-
-    let fixed_weights: Vec<f64> = valid_studies
+    let side_right = detect_trimfill_side_right(config, &norm_studies);
+    let mut sorted_work: Vec<Study> = norm_studies
         .iter()
-        .map(|s| {
-            1.0 / (s.standard_error * s.standard_error)
-                .max(super::heterogeneity::RELATIVE_VARIANCE_FLOOR)
+        .map(|s| Study {
+            effect_size: if side_right {
+                -s.effect_size
+            } else {
+                s.effect_size
+            },
+            ..s.clone()
         })
         .collect();
-    let sum_w: f64 = fixed_weights.iter().sum();
-    let initial_mean = if sum_w > 0.0 && sum_w.is_finite() {
-        valid_studies
-            .iter()
-            .zip(fixed_weights.iter())
-            .map(|(s, w)| s.effect_size * w)
-            .sum::<f64>()
-            / sum_w
+    sorted_work.sort_by(|a, b| {
+        a.effect_size
+            .total_cmp(&b.effect_size)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let initial_norm = pooled_center_for_model(config, &sorted_work);
+    let (k0, l0_raw, se_l0, beta_work) = iterate_trim_and_fill_l0(config, &sorted_work);
+    let beta_orig = if side_right { -beta_work } else { beta_work };
+    let initial_estimate = (if side_right {
+        -initial_norm
     } else {
-        0.0
-    };
-
-    // Duval & Tweedie (2000) iterative L0 estimator until k0 stabilizes (at most k iterations)
-    let k_f = k as f64;
-    let mut current_mean = initial_mean;
-    let mut k0 = 0_usize;
-    let mut trim_right = true;
-    let mut l0_raw = 0.0_f64;
-
-    for iter in 0..k.max(1) {
-        let mut dev_pairs: Vec<(usize, f64, f64)> = valid_studies
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let dev = s.effect_size - current_mean;
-                (i, dev, dev.abs())
-            })
-            .collect();
-
-        dev_pairs.sort_by(|a, b| a.2.total_cmp(&b.2));
-
-        let (rank_sum_pos, rank_sum_neg) = count_wilcoxon_signed_rank_sums(&dev_pairs);
-        let (dir_right, t_stat) = if rank_sum_pos >= rank_sum_neg {
-            (true, rank_sum_pos)
-        } else {
-            (false, rank_sum_neg)
-        };
-        trim_right = dir_right;
-        l0_raw = (4.0 * t_stat - k_f * (k_f + 1.0)) / (2.0 * k_f - 1.0).max(1.0);
-        let new_k0 = (l0_raw.round() as isize).clamp(0, (k / 2) as isize) as usize;
-        if iter > 0 && new_k0 == k0 {
-            break;
-        }
-        k0 = new_k0;
-        if k0 == 0 {
-            break;
-        }
-        let (next_mean, _, _) =
-            compute_trimmed_and_imputed(&valid_studies, current_mean, trim_right, k0);
-        if (next_mean - current_mean).abs() == 0.0 {
-            break;
-        }
-        current_mean = next_mean;
-    }
-
+        initial_norm
+    }) * se_scale;
     if k0 == 0 {
-        return BiasTestResult {
-            test: "Trim-and-fill (Duval & Tweedie)".to_string(),
-            statistic: 0.0,
-            p_value: 1.0,
-            interpretation: "Funnel plot is symmetric (0 missing studies estimated)".to_string(),
-            adjusted_estimate: Some(initial_mean * se_scale),
-        };
+        return build_zero_trim_outcome(side_right, beta_orig, initial_estimate, se_scale);
     }
+    finalize_trim_and_fill(
+        config,
+        norm_studies,
+        &sorted_work,
+        side_right,
+        k0,
+        l0_raw,
+        se_l0,
+        beta_orig,
+        initial_estimate,
+        se_scale,
+    )
+}
 
-    let (trimmed_mean, all_effects, all_variances) =
-        compute_trimmed_and_imputed(&valid_studies, current_mean, trim_right, k0);
-
-    let tau_adj = match config.model {
-        MetaAnalysisModel::FixedEffect => 0.0,
-        MetaAnalysisModel::RandomEffects | MetaAnalysisModel::Mixed => {
-            let pseudo_studies: Vec<Study> = all_effects
-                .iter()
-                .zip(all_variances.iter())
-                .map(|(&eff, &v)| Study {
-                    id: String::new(),
-                    name: String::new(),
-                    effect_size: eff,
-                    standard_error: v.sqrt(),
-                    sample_size: 1,
-                    confidence_interval: None,
-                    year: None,
-                    source: StudySource::Simulation,
-                    metadata: std::collections::HashMap::new(),
-                })
-                .collect();
-            estimate_tau_squared(config, &pseudo_studies, &all_variances)
-        }
-    };
-
-    let final_weights: Vec<f64> = all_variances.iter().map(|&v| 1.0 / (v + tau_adj)).collect();
-    let total_adjusted_w: f64 = final_weights.iter().sum();
-    let adjusted_estimate_norm = if total_adjusted_w > 0.0 {
-        all_effects
-            .iter()
-            .zip(final_weights.iter())
-            .map(|(eff, w)| eff * w)
-            .sum::<f64>()
-            / total_adjusted_w
-    } else {
-        trimmed_mean
-    };
-    let adjusted_estimate = adjusted_estimate_norm * se_scale;
-    let initial_estimate = initial_mean * se_scale;
-
-    let se_l0 = ((k_f * (k_f + 1.0) * (2.0 * k_f + 1.0)) / 24.0).sqrt() / (k_f - 0.5).max(1.0);
-    let z_l0 = if se_l0 > 0.0 { l0_raw / se_l0 } else { 0.0 };
-    let p_value = 2.0 * (1.0 - normal_cdf(z_l0.abs()));
-
-    BiasTestResult {
-        test: "Trim-and-fill (Duval & Tweedie)".to_string(),
-        statistic: k0 as f64,
-        p_value,
-        interpretation: format!(
-            "Estimated {} missing studies imputed (adjusted estimate: {:.3} vs unadjusted: {:.3})",
-            k0, adjusted_estimate, initial_estimate
-        ),
-        adjusted_estimate: Some(adjusted_estimate),
-    }
+/// Duval & Tweedie (2000) non-parametric Trim-and-Fill estimator for publication bias
+#[must_use]
+pub fn trim_and_fill(config: &MetaAnalysisConfig, studies: &[Study]) -> BiasTestResult {
+    trim_and_fill_outcome(config, studies).bias_result
 }
 
 #[cfg(test)]
@@ -727,5 +827,90 @@ mod tests {
                 "Trim-and-fill scale {c} drifted"
             );
         }
+    }
+
+    #[test]
+    fn test_trim_and_fill_matches_metafor_colditz_dat_bcg_benchmark() {
+        // Colditz et al. (1994) dat.bcg (k = 13) canonical benchmark from wviechtb/metafor::trimfill
+        let yi: [f64; 13] = [
+            -0.88931133,
+            -1.58538866,
+            -1.34807315,
+            -1.44155119,
+            -0.21754732,
+            -0.78611559,
+            -1.62089822,
+            0.01195233,
+            -0.46941765,
+            -1.37134480,
+            -0.33935883,
+            0.44591340,
+            -0.01731395,
+        ];
+        let vi: [f64; 13] = [
+            0.325584765,
+            0.194581121,
+            0.415367965,
+            0.020010032,
+            0.051210172,
+            0.006905618,
+            0.223017248,
+            0.003961579,
+            0.056434210,
+            0.073024794,
+            0.012412214,
+            0.532505845,
+            0.071404660,
+        ];
+        let studies: Vec<Study> = yi
+            .iter()
+            .zip(vi.iter())
+            .enumerate()
+            .map(|(i, (&y, &v))| Study {
+                id: format!("bcg_{i}"),
+                name: format!("BCG {i}"),
+                effect_size: y,
+                standard_error: v.sqrt(),
+                sample_size: 100,
+                confidence_interval: None,
+                year: None,
+                source: StudySource::Empirical,
+                metadata: std::collections::HashMap::new(),
+            })
+            .collect();
+
+        let ee_cfg = MetaAnalysisConfig {
+            model: MetaAnalysisModel::FixedEffect,
+            ..Default::default()
+        };
+        let outcome = trim_and_fill_outcome(&ee_cfg, &studies);
+        assert!(
+            outcome.side_right,
+            "dat.bcg missing studies lie on the right"
+        );
+        assert_eq!(outcome.k0, 4, "metafor Equal-Effects L0 gives k0 = 4");
+        assert!(
+            (outcome.bias_result.adjusted_estimate.unwrap() - (-0.2910)).abs() < 5e-4,
+            "est={:?}",
+            outcome.bias_result.adjusted_estimate
+        );
+        assert!(
+            outcome.bias_result.interpretation.contains("SE = 2.38"),
+            "expected SE ~ 2.3853 in {}",
+            outcome.bias_result.interpretation
+        );
+
+        let reml_cfg = MetaAnalysisConfig {
+            model: MetaAnalysisModel::RandomEffects,
+            heterogeneity_method: HeterogeneityMethod::REML,
+            ..Default::default()
+        };
+        let reml_out = trim_and_fill_outcome(&reml_cfg, &studies);
+        assert_eq!(reml_out.k0, 1, "metafor REML L0 gives k0 = 1");
+        assert!(
+            (reml_out.bias_result.adjusted_estimate.unwrap() - (-0.6571)).abs() < 5e-3,
+            "reml est={:?}",
+            reml_out.bias_result.adjusted_estimate
+        );
     }
 }

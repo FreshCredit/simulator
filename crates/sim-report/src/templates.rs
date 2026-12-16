@@ -626,7 +626,7 @@ mod tests {
             generated_at: Utc::now(),
             config: test_config(),
             suite: PomValidationSuite {
-                categories: std::collections::HashMap::new(),
+                categories: std::collections::BTreeMap::new(),
                 overall_score: 0.0,
                 passed_count: 0,
                 total_count: 0,
@@ -653,7 +653,7 @@ mod tests {
             generated_at: Utc::now(),
             config: test_config(),
             suite: PomValidationSuite {
-                categories: std::collections::HashMap::new(),
+                categories: std::collections::BTreeMap::new(),
                 overall_score: 0.0,
                 passed_count: 0,
                 total_count: 0,

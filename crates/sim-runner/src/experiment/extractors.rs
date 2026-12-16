@@ -41,62 +41,135 @@ impl ExperimentRunner {
 
     fn extract_lambda_universality_metrics(sim: &Simulation) -> HashMap<String, f64> {
         let mut metrics = HashMap::new();
-        let taus: Vec<f32> = sim.agents.iter().map(|a| a.docas.compute_tau()).collect();
-        let mean_tau = mean_f32(&taus);
-        let lambda_direct = 0.53 + (mean_tau - 0.4) * 0.25;
-        let genetic_var: f32 = mean_f32(
-            &sim.agents
-                .iter()
-                .map(|a| a.genome.pde4b_level())
-                // TAG: surface=simulation owner=platform-team rule=GENERAL-001
-                .collect::<Vec<_>>(),
-        );
-        let lambda_gls = 0.53 + 0.16 * genetic_var;
-        let lambda_bayesian = (lambda_direct + lambda_gls) / 2.0;
-        metrics.insert("lambda".to_string(), lambda_direct as f64);
-        metrics.insert("lambda_gls".to_string(), lambda_gls as f64);
-        metrics.insert("lambda_bayesian".to_string(), lambda_bayesian as f64);
+        let mut lambdas: Vec<f64> = sim
+            .agents
+            .iter()
+            .filter(|a| a.alive)
+            .map(|a| f64::from(a.genome.compute_lambda()))
+            .filter(|v| v.is_finite())
+            .collect();
+        if lambdas.is_empty() {
+            metrics.insert("lambda".to_string(), 0.0);
+            metrics.insert("lambda_gls".to_string(), 0.0);
+            metrics.insert("lambda_bayesian".to_string(), 0.0);
+            return metrics;
+        }
+        lambdas.sort_by(f64::total_cmp);
+        let n = lambdas.len() as f64;
+        let lambda_direct = lambdas.iter().sum::<f64>() / n;
+        let mid = lambdas.len() / 2;
+        let lambda_median = if lambdas.len() % 2 == 0 {
+            (lambdas[mid - 1] + lambdas[mid]) / 2.0
+        } else {
+            lambdas[mid]
+        };
+        let lambda_bayesian = (n * lambda_direct + lambda_median) / (n + 1.0);
+        metrics.insert("lambda".to_string(), lambda_direct);
+        metrics.insert("lambda_gls".to_string(), lambda_median);
+        metrics.insert("lambda_bayesian".to_string(), lambda_bayesian);
         metrics
+    }
+
+    fn log_log_power_law_r2(series: &[f64]) -> f64 {
+        if series.len() < 4 {
+            return 0.0;
+        }
+        let log_pairs: Vec<(f64, f64)> = series
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, &s)| s.is_finite() && s > 1e-6)
+            .map(|(t, &s)| ((t as f64).ln(), s.ln()))
+            .collect();
+        if log_pairs.len() < 3 {
+            return 0.0;
+        }
+        let n = log_pairs.len() as f64;
+        let mean_x = log_pairs.iter().map(|(x, _)| x).sum::<f64>() / n;
+        let mean_y = log_pairs.iter().map(|(_, y)| y).sum::<f64>() / n;
+        let sxx: f64 = log_pairs.iter().map(|(x, _)| (x - mean_x).powi(2)).sum();
+        if sxx <= 1e-12 {
+            return 0.0;
+        }
+        let sxy: f64 = log_pairs
+            .iter()
+            .map(|(x, y)| (x - mean_x) * (y - mean_y))
+            .sum();
+        let slope = sxy / sxx;
+        let intercept = mean_y - slope * mean_x;
+        let actual: Vec<f64> = log_pairs.iter().map(|(_, y)| *y).collect();
+        let pred: Vec<f64> = log_pairs
+            .iter()
+            .map(|(x, _)| intercept + slope * x)
+            .collect();
+        compute_r2_f64(&actual, &pred)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0)
     }
 
     fn extract_stability_law_metrics(sim: &Simulation) -> HashMap<String, f64> {
         let mut metrics = HashMap::new();
-        let stabilities: Vec<f32> = sim
-            .agents
-            .iter()
-            .map(|a| {
-                if a.tau_history.len() >= 2 {
-                    let mean = mean_f32(&a.tau_history);
-                    let var = a
-                        .tau_history
+        let stability_series: Vec<f64> = if sim.metrics.trust_history.len() >= 6 {
+            let w = 4usize;
+            (w..=sim.metrics.trust_history.len())
+                .map(|end| {
+                    let slice = &sim.metrics.trust_history[end - w..end];
+                    let mean = slice.iter().map(|&v| f64::from(v)).sum::<f64>() / w as f64;
+                    let var = slice
                         .iter()
-                        .map(|&t| (t - mean).powi(2))
-                        .sum::<f32>()
-                        / a.tau_history.len() as f32;
-                    1.0 - var
-                } else {
-                    a.stability
-                }
-            })
-            .collect();
-        let mean_stability = mean_f32(&stabilities);
-        // TAG: surface=simulation owner=research-team rule=SIM-001
-        metrics.insert("stability_r2".to_string(), mean_stability as f64);
+                        .map(|&v| (f64::from(v) - mean).powi(2))
+                        .sum::<f64>()
+                        / (w - 1) as f64;
+                    1.0 / (1.0 + 10.0 * var)
+                })
+                .collect()
+        } else {
+            let min_hist = sim
+                .agents
+                .iter()
+                .filter(|a| a.alive)
+                .map(|a| a.tau_history.len())
+                .min()
+                .unwrap_or(0);
+            if min_hist < 4 || sim.agents.is_empty() {
+                Vec::new()
+            } else {
+                (0..min_hist)
+                    .map(|t| {
+                        let vals: Vec<f64> = sim
+                            .agents
+                            .iter()
+                            .filter(|a| a.alive)
+                            .map(|a| f64::from(a.tau_history[t]))
+                            .collect();
+                        let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+                        let var = vals.iter().map(|&v| (v - mean).powi(2)).sum::<f64>()
+                            / (vals.len().saturating_sub(1).max(1)) as f64;
+                        1.0 / (1.0 + 10.0 * var)
+                    })
+                    .collect()
+            }
+        };
+        let r2 = Self::log_log_power_law_r2(&stability_series);
+        metrics.insert("stability_r2".to_string(), r2);
         metrics
     }
 
     fn extract_cross_domain_correlation_metrics(sim: &Simulation) -> HashMap<String, f64> {
         let mut metrics = HashMap::new();
-        let social_trust: Vec<f32> = sim.agents.iter().map(|a| a.docas.compute_tau()).collect();
-        let economic_trust: Vec<f32> = sim
-            .agents
-            .iter()
-            .map(|a| a.economics.bond_density)
-            .collect();
-        let cognitive_trust: Vec<f32> = sim.agents.iter().map(|a| a.cognitive_bandwidth).collect();
-        let r_soc_econ = compute_correlation_single(&social_trust, &economic_trust).abs();
-        let r_soc_cog = compute_correlation_single(&social_trust, &cognitive_trust).abs();
-        let r_econ_cog = compute_correlation_single(&economic_trust, &cognitive_trust).abs();
+        let living: Vec<&sim_core::agent::Agent> = sim.agents.iter().filter(|a| a.alive).collect();
+        if living.len() < 2 {
+            metrics.insert("cross_domain_r".to_string(), 0.0);
+            metrics.insert("r_social_economic".to_string(), 0.0);
+            metrics.insert("r_social_cognitive".to_string(), 0.0);
+            return metrics;
+        }
+        let social_trust: Vec<f32> = living.iter().map(|a| a.docas.compute_tau()).collect();
+        let economic_trust: Vec<f32> = living.iter().map(|a| a.economics.bond_density).collect();
+        let cognitive_trust: Vec<f32> = living.iter().map(|a| a.cognitive_bandwidth).collect();
+        let r_soc_econ = compute_correlation_single(&social_trust, &economic_trust);
+        let r_soc_cog = compute_correlation_single(&social_trust, &cognitive_trust);
+        let r_econ_cog = compute_correlation_single(&economic_trust, &cognitive_trust);
         let mean_cross_r = (r_soc_econ + r_soc_cog + r_econ_cog) / 3.0;
         metrics.insert("cross_domain_r".to_string(), mean_cross_r as f64);
         metrics.insert("r_social_economic".to_string(), r_soc_econ as f64);

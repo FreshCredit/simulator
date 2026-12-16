@@ -178,30 +178,13 @@ pub fn gini_coefficient(values: &[f64]) -> f64 {
     (rank_sum / (n_f * sum)).clamp(0.0, 1.0)
 }
 
-/// Exact two-sided 95% Student-t critical value t_{0.975, df} with smooth Cornish-Fisher tail.
+/// Exact two-sided 95% Student-t critical value `t_{0.975, df}` backed by `sim_core::stats`.
 #[must_use]
 pub(crate) fn student_t_975_crit(df: usize) -> f64 {
-    match df {
-        0 => 1.959_963_984_540_054,
-        1 => 12.706_204_736_432_095,
-        2 => 4.302_652_729_911_275,
-        3 => 3.182_446_305_284_263,
-        4 => 2.776_445_105_197_798_7,
-        5 => 2.570_581_836_614_739_5,
-        6 => 2.446_911_848_791_680_6,
-        7 => 2.364_624_251_010_299_3,
-        8 => 2.306_004_135_033_370_4,
-        9 => 2.262_157_162_740_991_5,
-        10 => 2.228_138_851_964_938_5,
-        _ => {
-            // Cornish-Fisher expansion (exact to < 1e-5 for all df >= 11)
-            let nu = df as f64;
-            let z = 1.959_963_984_540_054_f64;
-            let z3 = z.powi(3);
-            let z5 = z.powi(5);
-            z + (z3 + z) / (4.0 * nu) + (5.0 * z5 + 16.0 * z3 + 3.0 * z) / (96.0 * nu * nu)
-        }
+    if df == 0 {
+        return 1.959_963_984_540_054;
     }
+    sim_core::stats::student_t_two_tailed_critical(0.95, df as f64)
 }
 
 /// Cohen's d effect size with 95% confidence interval
@@ -935,7 +918,7 @@ mod tests {
         let tied1 = vec![2.0, 2.0, 4.0];
         let tied2 = vec![2.0, 3.0, 5.0];
         let (u_tied, p_tied) = mann_whitney_u(&tied1, &tied2);
-        assert!((0.0..=9.0).contains(&u_tied));
+        assert!(u_tied >= 0.0 && u_tied <= 9.0);
         assert!(p_tied <= 1.0);
 
         // Scale invariance down to 1e-18

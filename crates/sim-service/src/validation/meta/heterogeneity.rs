@@ -279,38 +279,68 @@ pub fn der_simonian_laird(studies: &[Study], variances: &[f64]) -> f64 {
     norm_der_simonian_laird(&norm_effects, &norm_vars) * var_scale
 }
 
-/// Hedges estimator
+fn l_inf_joint_scale(studies: &[Study], variances: &[f64]) -> f64 {
+    let count = studies.len().min(variances.len());
+    let mut scale = 0.0_f64;
+    for (s, &v) in studies.iter().zip(variances.iter()).take(count) {
+        if s.effect_size.is_finite() {
+            scale = scale.max(s.effect_size.abs());
+        }
+        if v.is_finite() && v > 0.0 {
+            scale = scale.max(v.sqrt());
+        }
+    }
+    if scale.is_finite() && scale > f64::MIN_POSITIVE {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Hedges estimator (L_inf joint-equilibrated without floor bias)
 #[must_use]
 pub fn hedges_estimator(studies: &[Study], variances: &[f64]) -> f64 {
     let count = studies.len().min(variances.len());
     if count < 2 {
         return 0.0;
     }
+    let scale = l_inf_joint_scale(studies, variances);
     let k = count as f64;
 
-    let mean_unweighted: f64 = studies
+    let norm_effects: Vec<f64> = studies
         .iter()
         .take(count)
-        .map(|s| s.effect_size)
-        .sum::<f64>()
-        / k;
-    let ssq: f64 = studies
+        .map(|s| s.effect_size / scale)
+        .collect();
+    let norm_vars: Vec<f64> = variances
         .iter()
         .take(count)
-        .map(|s| (s.effect_size - mean_unweighted).powi(2))
+        .map(|&v| {
+            if v.is_finite() && v > 0.0 {
+                (v / scale) / scale
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    let mean_unweighted: f64 = norm_effects.iter().sum::<f64>() / k;
+    let ssq: f64 = norm_effects
+        .iter()
+        .map(|&y| (y - mean_unweighted).powi(2))
         .sum();
-    let expected_var: f64 = variances.iter().take(count).sum::<f64>() / k;
+    let expected_var: f64 = norm_vars.iter().sum::<f64>() / k;
 
     let denom = (k - 1.0).max(1.0);
     let numerator = ssq - denom * expected_var;
     if numerator > 0.0 {
-        numerator / denom
+        (numerator / denom) * scale * scale
     } else {
         0.0
     }
 }
 
-/// Hunter-Schmidt estimator (sample-size weighted)
+/// Hunter-Schmidt estimator (L_inf joint-equilibrated & probability-normalized sample weights)
 #[must_use]
 pub fn hunter_schmidt(studies: &[Study], variances: &[f64]) -> f64 {
     let count = studies.len().min(variances.len());
@@ -322,34 +352,51 @@ pub fn hunter_schmidt(studies: &[Study], variances: &[f64]) -> f64 {
         .take(count)
         .map(|s| s.sample_size.max(1) as f64)
         .sum();
-    if total_n <= 0.0 {
+    if total_n <= 0.0 || !total_n.is_finite() {
         return 0.0;
     }
 
-    let mean_es: f64 = studies
+    let scale = l_inf_joint_scale(studies, variances);
+    let probs: Vec<f64> = studies
         .iter()
         .take(count)
-        .map(|s| s.effect_size * (s.sample_size.max(1) as f64))
-        .sum::<f64>()
-        / total_n;
+        .map(|s| (s.sample_size.max(1) as f64) / total_n)
+        .collect();
+    let norm_effects: Vec<f64> = studies
+        .iter()
+        .take(count)
+        .map(|s| s.effect_size / scale)
+        .collect();
+    let norm_vars: Vec<f64> = variances
+        .iter()
+        .take(count)
+        .map(|&v| {
+            if v.is_finite() && v > 0.0 {
+                (v / scale) / scale
+            } else {
+                0.0
+            }
+        })
+        .collect();
 
-    let var_observed: f64 = studies
+    let mean_es: f64 = norm_effects
         .iter()
-        .take(count)
-        .map(|s| (s.sample_size.max(1) as f64) * (s.effect_size - mean_es).powi(2))
-        .sum::<f64>()
-        / total_n;
-
-    let avg_var: f64 = studies
+        .zip(probs.iter())
+        .map(|(&y, &p)| y * p)
+        .sum();
+    let var_observed: f64 = norm_effects
         .iter()
-        .take(count)
-        .zip(variances.iter())
-        .map(|(s, v)| (s.sample_size.max(1) as f64) * v.max(0.0))
-        .sum::<f64>()
-        / total_n;
+        .zip(probs.iter())
+        .map(|(&y, &p)| p * (y - mean_es).powi(2))
+        .sum();
+    let avg_var: f64 = norm_vars
+        .iter()
+        .zip(probs.iter())
+        .map(|(&v, &p)| p * v)
+        .sum();
 
     if var_observed > avg_var {
-        var_observed - avg_var
+        (var_observed - avg_var) * scale * scale
     } else {
         0.0
     }
@@ -673,5 +720,38 @@ mod tests {
             (fit_reml.log_likelihood.unwrap() - fit.log_likelihood.unwrap()).abs() > 0.1,
             "REML log-likelihood must include restricted contrast determinant"
         );
+    }
+
+    #[test]
+    fn test_hedges_and_hunter_schmidt_l_inf_equilibration_zero_variance_no_overflow() {
+        let big_studies = vec![
+            Study {
+                id: "1".to_string(),
+                name: "Big 1".to_string(),
+                effect_size: -1.0e150,
+                standard_error: 0.0,
+                sample_size: 10_000_000_000,
+                confidence_interval: None,
+                year: None,
+                source: StudySource::Empirical,
+                metadata: std::collections::HashMap::new(),
+            },
+            Study {
+                id: "2".to_string(),
+                name: "Big 2".to_string(),
+                effect_size: 1.0e150,
+                standard_error: 0.0,
+                sample_size: 10_000_000_000,
+                confidence_interval: None,
+                year: None,
+                source: StudySource::Empirical,
+                metadata: std::collections::HashMap::new(),
+            },
+        ];
+        let zero_vars = vec![0.0, 0.0];
+        let tau_h = hedges_estimator(&big_studies, &zero_vars);
+        let tau_hs = hunter_schmidt(&big_studies, &zero_vars);
+        assert!(tau_h.is_finite() && tau_h > 0.0);
+        assert!(tau_hs.is_finite() && tau_hs > 0.0);
     }
 }

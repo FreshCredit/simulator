@@ -187,6 +187,29 @@ mod tests {
         assert_eq!(drift.get("drift_r2").copied(), Some(0.0));
         let weather = ExperimentRunner::extract_metrics(&sim, &ExperimentType::SimD17WeatherGating);
         assert_eq!(weather.get("winter_erosion_pct").copied(), Some(0.0));
+        let lam = ExperimentRunner::extract_metrics(&sim, &ExperimentType::LambdaUniversality);
+        assert_eq!(lam.get("lambda").copied(), Some(0.0));
+        let stab = ExperimentRunner::extract_metrics(&sim, &ExperimentType::StabilityLaw);
+        assert_eq!(stab.get("stability_r2").copied(), Some(0.0));
+        let cult = ExperimentRunner::extract_metrics(&sim, &ExperimentType::CulturalQuadrants);
+        assert_eq!(cult.get("quadrant_r2").copied(), Some(0.0));
+        let hof = ExperimentRunner::extract_metrics(&sim, &ExperimentType::HofstedePrediction);
+        assert_eq!(hof.get("hofstede_r2").copied(), Some(0.0));
+        let ent = ExperimentRunner::extract_metrics(&sim, &ExperimentType::EntropyReduction);
+        assert_eq!(ent.get("entropy").copied(), Some(0.0));
+        let spec = ExperimentRunner::extract_metrics(&sim, &ExperimentType::SpectralCoherence);
+        assert_eq!(spec.get("spectral_coherence").copied(), Some(0.0));
+        assert!(ExperimentRunner::binary_entropy_bits(0.0).is_finite());
+        assert_eq!(ExperimentRunner::binary_entropy_bits(0.0), 0.0);
+        assert_eq!(ExperimentRunner::binary_entropy_bits(1.0), 0.0);
+        let gdp = ExperimentRunner::extract_metrics(&sim, &ExperimentType::GdpPrediction);
+        assert_eq!(gdp.get("gdp_r2").copied(), Some(0.0));
+        let pd = ExperimentRunner::extract_metrics(&sim, &ExperimentType::TrustWeightedPD);
+        assert_eq!(pd.get("trust_eu_correlation").copied(), Some(0.0));
+        let ult = ExperimentRunner::extract_metrics(&sim, &ExperimentType::TrustWeightedUltimatum);
+        assert_eq!(ult.get("trust_offer_correlation").copied(), Some(0.0));
+        let col = ExperimentRunner::extract_metrics(&sim, &ExperimentType::CivilizationalCollapse);
+        assert_eq!(col.get("collapse_accuracy").copied(), Some(0.0));
     }
 
     #[test]
@@ -222,5 +245,40 @@ mod tests {
         let expected_half = t_3 * expected_std / 2.0;
         assert!((lo - (2.5 - expected_half)).abs() < 1e-12);
         assert!((hi - (2.5 + expected_half)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_pharmacology_null_tick_zero_and_signed_anova() {
+        let mut sim = Simulation::new_default();
+        for i in 0..10 {
+            sim.spawn_agent(sim_core::types::Position {
+                x: 2.0 + i as f32,
+                y: 2.0,
+                z: 0.0,
+            });
+        }
+        // Unstepped simulation (tick == 0): must report exact 0.0 (no fabricated +0.20 lift).
+        let pde0 = ExperimentRunner::extract_metrics(&sim, &ExperimentType::Pde4bPharmacology);
+        assert_eq!(pde0.get("pharm_effect_size").copied(), Some(0.0));
+        let emo0 = ExperimentRunner::extract_metrics(&sim, &ExperimentType::EmotionPharmacology);
+        assert_eq!(emo0.get("emotion_pharm_r2").copied(), Some(0.0));
+
+        // Negative trust drop must produce negative signed Glass's delta (never masked by .abs()).
+        sim.tick = 5;
+        for agent in &mut sim.agents {
+            agent.docas.levels = [0.05, 0.05, 0.90, 0.90, 0.05];
+        }
+        let pde_neg = ExperimentRunner::extract_metrics(&sim, &ExperimentType::Pde4bPharmacology);
+        assert!(
+            pde_neg["pharm_effect_size"] < 0.0,
+            "Negative trust shift must yield negative pharm_effect_size, got {}",
+            pde_neg["pharm_effect_size"]
+        );
+        let emo_neg = ExperimentRunner::extract_metrics(&sim, &ExperimentType::EmotionPharmacology);
+        assert!(
+            emo_neg["emotion_pharm_r2"] > 0.0 && emo_neg["emotion_pharm_r2"] <= 1.0,
+            "Bounded ANOVA eta^2 expected in (0, 1], got {}",
+            emo_neg["emotion_pharm_r2"]
+        );
     }
 }

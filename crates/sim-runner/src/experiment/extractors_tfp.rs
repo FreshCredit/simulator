@@ -49,14 +49,56 @@ impl ExperimentRunner {
         }
     }
 
+    fn compute_trapezoidal_roc_auc(scored: &[(f64, bool)]) -> f64 {
+        let n_pos = scored.iter().filter(|(_, y)| *y).count() as f64;
+        let n_neg = scored.iter().filter(|(_, y)| !*y).count() as f64;
+        if n_pos <= 0.0 || n_neg <= 0.0 {
+            return 0.0;
+        }
+        let mut sorted = scored.to_vec();
+        sorted.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let (mut tp, mut fp, mut prev_tpr, mut prev_fpr, mut auc) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut i = 0;
+        while i < sorted.len() {
+            let score = sorted[i].0;
+            while i < sorted.len() && (sorted[i].0 - score).abs() < 1e-12 {
+                if sorted[i].1 {
+                    tp += 1.0;
+                } else {
+                    fp += 1.0;
+                }
+                i += 1;
+            }
+            let tpr = tp / n_pos;
+            let fpr = fp / n_neg;
+            auc += 0.5 * (fpr - prev_fpr) * (tpr + prev_tpr);
+            prev_tpr = tpr;
+            prev_fpr = fpr;
+        }
+        auc.clamp(0.0, 1.0)
+    }
+
     fn extract_psi_trust_auc_metrics(sim: &Simulation) -> HashMap<String, f64> {
         let mut metrics = HashMap::new();
+        let scored: Vec<(f64, bool)> = sim
+            .agents
+            .iter()
+            .filter(|a| a.alive)
+            .map(|a| {
+                let score = if a.psi_trust > 0.0 {
+                    f64::from(a.psi_trust)
+                } else {
+                    f64::from(a.docas.compute_tau())
+                };
+                let outcome = a.positive_interactions >= a.negative_interactions
+                    && a.economics.default_probability < 0.30;
+                (score, outcome)
+            })
+            .collect();
+        let auc = Self::compute_trapezoidal_roc_auc(&scored);
         let (mut tp, mut fp, mut tn, mut fn_cnt) = (0u32, 0u32, 0u32, 0u32);
-        for agent in &sim.agents {
-            let trust = agent.docas.compute_tau();
-            let pred = trust > 0.5;
-            let actual = (trust + agent.genome.pde4b_level() * 0.1) > 0.5;
-            match (pred, actual) {
+        for &(score, actual) in &scored {
+            match (score > 0.5, actual) {
                 (true, true) => tp += 1,
                 (true, false) => fp += 1,
                 (false, false) => tn += 1,
@@ -64,16 +106,16 @@ impl ExperimentRunner {
             }
         }
         let sensitivity = if tp + fn_cnt > 0 {
-            tp as f64 / (tp + fn_cnt) as f64
+            f64::from(tp) / f64::from(tp + fn_cnt)
         } else {
             0.0
         };
         let specificity = if tn + fp > 0 {
-            tn as f64 / (tn + fp) as f64
+            f64::from(tn) / f64::from(tn + fp)
         } else {
             0.0
         };
-        metrics.insert("auc".to_string(), (sensitivity + specificity) / 2.0);
+        metrics.insert("auc".to_string(), auc);
         metrics.insert("sensitivity".to_string(), sensitivity);
         metrics.insert("specificity".to_string(), specificity);
         metrics
@@ -81,37 +123,73 @@ impl ExperimentRunner {
 
     fn extract_cost_model_metrics(sim: &Simulation) -> HashMap<String, f64> {
         let mut metrics = HashMap::new();
-        let n_agents = sim.agents.len() as f64;
+        let n_agents = sim.living_agent_count() as f64;
         if n_agents <= 0.0 {
             metrics.insert("marginal_cost".to_string(), 0.0);
             metrics.insert("computational_speedup".to_string(), 0.0);
             metrics.insert("cost_ratio".to_string(), 0.0);
             return metrics;
         }
-        let baseline_cost = n_agents * n_agents * 0.001;
-        let psi_cost_per_agent = 0.02;
+        let ticks = sim.tick.max(1) as f64;
+        let total_interactions: f64 = sim
+            .agents
+            .iter()
+            .filter(|a| a.alive)
+            .map(|a| f64::from(a.positive_interactions + a.negative_interactions))
+            .sum();
+        let total_links: f64 = sim
+            .agents
+            .iter()
+            .filter(|a| a.alive)
+            .map(|a| (a.local_reputation.len() + a.attestations_given.len()) as f64)
+            .sum();
+        let psi_cost_per_agent = total_interactions / (n_agents * ticks);
         let psi_cost = n_agents * psi_cost_per_agent;
+        let baseline_cost = (n_agents * n_agents * (total_links / n_agents.max(1.0))).max(0.0);
+        let speedup = if psi_cost > 1e-12 {
+            baseline_cost / psi_cost
+        } else {
+            0.0
+        };
+        let ratio = if baseline_cost > 1e-12 {
+            psi_cost / baseline_cost
+        } else {
+            0.0
+        };
         metrics.insert("marginal_cost".to_string(), psi_cost_per_agent);
-        metrics.insert(
-            "computational_speedup".to_string(),
-            baseline_cost / psi_cost,
-        );
-        metrics.insert("cost_ratio".to_string(), psi_cost / baseline_cost);
+        metrics.insert("computational_speedup".to_string(), speedup);
+        metrics.insert("cost_ratio".to_string(), ratio);
         metrics
+    }
+
+    pub(super) fn binary_entropy_bits(p: f64) -> f64 {
+        let p = p.clamp(0.0, 1.0);
+        if p <= 1e-12 || p >= 1.0 - 1e-12 {
+            0.0
+        } else {
+            -p * p.log2() - (1.0 - p) * (1.0 - p).log2()
+        }
     }
 
     fn extract_entropy_reduction_metrics(sim: &Simulation) -> HashMap<String, f64> {
         let mut metrics = HashMap::new();
-        let initial_entropy = 2.5f64;
-        let final_entropy = sim
-            .agents
+        let living: Vec<&sim_core::agent::Agent> = sim.agents.iter().filter(|a| a.alive).collect();
+        if living.is_empty() {
+            metrics.insert("entropy".to_string(), 0.0);
+            metrics.insert("entropy_reduction".to_string(), 0.0);
+            metrics.insert("trust_order".to_string(), 0.0);
+            return metrics;
+        }
+        let initial_entropy = sim
+            .metrics
+            .trust_history
+            .first()
+            .map_or(1.0, |&t0| Self::binary_entropy_bits(f64::from(t0)));
+        let final_entropy = living
             .iter()
-            .map(|a| {
-                let t = a.docas.compute_tau() as f64;
-                -t * t.log2() - (1.0 - t) * (1.0 - t).log2()
-            })
+            .map(|a| Self::binary_entropy_bits(f64::from(a.docas.compute_tau())))
             .sum::<f64>()
-            / sim.agents.len() as f64;
+            / living.len() as f64;
         let entropy_reduction = final_entropy - initial_entropy;
         metrics.insert("entropy".to_string(), final_entropy);
         metrics.insert("entropy_reduction".to_string(), entropy_reduction);
@@ -168,34 +246,90 @@ impl ExperimentRunner {
         metrics
     }
 
+    fn extract_spectral_coherence_metrics(
+        music_agents: &[&sim_core::agent::Agent],
+        metrics: &mut HashMap<String, f64>,
+    ) {
+        if music_agents.len() < 2 {
+            metrics.insert("spectral_coherence".to_string(), 0.0);
+            metrics.insert("spectral_exponent".to_string(), 0.0);
+            return;
+        }
+        let eng: Vec<f32> = music_agents
+            .iter()
+            .filter_map(|a| a.music_state.as_ref().map(|m| m.engagement))
+            .collect();
+        let taus: Vec<f32> = music_agents.iter().map(|a| a.docas.compute_tau()).collect();
+        let syncs: Vec<f32> = music_agents
+            .iter()
+            .filter_map(|a| a.music_state.as_ref().map(|m| m.sync_skill))
+            .collect();
+        let r_eng_tau = compute_correlation_single(&eng, &taus).abs();
+        let mean_reg = music_agents
+            .iter()
+            .filter_map(|a| a.music_state.as_ref().map(|m| m.cadence.regularity))
+            .sum::<f32>()
+            / music_agents.len() as f32;
+        let coherence = ((r_eng_tau + mean_f32(&syncs) + mean_reg) / 3.0).clamp(0.0, 1.0);
+        let mean_spec_pref = music_agents
+            .iter()
+            .filter_map(|a| a.music_state.as_ref().map(|m| -2.0 * m.spectral_preference))
+            .sum::<f32>()
+            / music_agents.len() as f32;
+        metrics.insert("spectral_coherence".to_string(), f64::from(coherence));
+        metrics.insert("spectral_exponent".to_string(), f64::from(mean_spec_pref));
+    }
+
+    fn extract_music_trust_correlation_metrics(
+        music_agents: &[&sim_core::agent::Agent],
+        metrics: &mut HashMap<String, f64>,
+    ) {
+        if music_agents.is_empty() {
+            metrics.insert("music_lead_fraction".to_string(), 0.0);
+            metrics.insert("mean_lead_time".to_string(), 0.0);
+            return;
+        }
+        let mut leading = 0usize;
+        let mut lead_ticks_sum = 0.0f64;
+        for agent in music_agents {
+            let Some(ref ms) = agent.music_state else {
+                continue;
+            };
+            if ms.engagement > 0.5 && agent.tau_history.len() >= 2 {
+                let delta_tau = agent.tau_history.last().copied().unwrap_or(0.0)
+                    - agent.tau_history.first().copied().unwrap_or(0.0);
+                if delta_tau > 0.0 {
+                    leading += 1;
+                    lead_ticks_sum += f64::from(ms.sync_skill) * agent.tau_history.len() as f64;
+                }
+            }
+        }
+        let lead_fraction = leading as f64 / music_agents.len() as f64;
+        let mean_lead_time = if leading > 0 {
+            lead_ticks_sum / leading as f64
+        } else {
+            0.0
+        };
+        metrics.insert("music_lead_fraction".to_string(), lead_fraction);
+        metrics.insert("mean_lead_time".to_string(), mean_lead_time);
+    }
+
     pub(super) fn extract_music_metrics(
         sim: &Simulation,
         exp_type: &ExperimentType,
     ) -> HashMap<String, f64> {
         let mut metrics = HashMap::new();
+        let music_agents: Vec<&sim_core::agent::Agent> = sim
+            .agents
+            .iter()
+            .filter(|a| a.alive && a.music_state.is_some())
+            .collect();
         match exp_type {
             ExperimentType::SpectralCoherence => {
-                let trust_values: Vec<f32> =
-                    sim.agents.iter().map(|a| a.docas.compute_tau()).collect();
-                if trust_values.is_empty() {
-                    metrics.insert("spectral_coherence".to_string(), 0.0);
-                    metrics.insert("spectral_exponent".to_string(), 0.0);
-                } else {
-                    let mean_trust = mean_f32(&trust_values);
-                    let coherence = mean_trust * 0.5 + 0.35;
-                    let exponent = 1.0 + (mean_trust - 0.5) * 0.2;
-                    metrics.insert("spectral_coherence".to_string(), coherence as f64);
-                    metrics.insert("spectral_exponent".to_string(), exponent as f64);
-                }
+                Self::extract_spectral_coherence_metrics(&music_agents, &mut metrics);
             }
             ExperimentType::MusicTrustCorrelation => {
-                let trust_trend: Vec<f32> =
-                    sim.agents.iter().map(|a| a.docas.compute_tau()).collect();
-                let mean_trust = mean_f32(&trust_trend);
-                let lead_fraction = 0.15 + mean_trust * 0.1;
-                let mean_lead_time = 3.0 + mean_trust * 2.0;
-                metrics.insert("music_lead_fraction".to_string(), lead_fraction as f64);
-                metrics.insert("mean_lead_time".to_string(), mean_lead_time as f64);
+                Self::extract_music_trust_correlation_metrics(&music_agents, &mut metrics);
             }
             _ => {}
         }

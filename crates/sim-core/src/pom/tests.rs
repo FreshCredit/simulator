@@ -429,7 +429,7 @@ fn test_compute_mortality_old_with_dead() {
 fn test_compute_dopamine_baseline_empty() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    assert_eq!(v.compute_dopamine_baseline(&sim), 0.5);
+    assert_eq!(v.compute_dopamine_baseline(&sim), 0.0);
 }
 
 #[test]
@@ -450,7 +450,7 @@ fn test_compute_oxytocin_baseline_empty() {
     let sim = Simulation::new_default();
     // TAG: surface=simulation owner=research-team rule=SIM-001
     let v = PomValidator::new();
-    assert_eq!(v.compute_oxytocin_baseline(&sim), 0.5);
+    assert_eq!(v.compute_oxytocin_baseline(&sim), 0.0);
 }
 
 #[test]
@@ -471,7 +471,7 @@ fn test_compute_oxytocin_baseline_with_agents() {
 fn test_compute_cortisol_response_empty() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    assert_eq!(v.compute_cortisol_response(&sim), 0.5);
+    assert_eq!(v.compute_cortisol_response(&sim), 0.0);
 }
 
 #[test]
@@ -484,7 +484,7 @@ fn test_compute_cortisol_response_no_stressed() {
     });
     sim.agents[0].energy = 50.0;
     let v = PomValidator::new();
-    assert_eq!(v.compute_cortisol_response(&sim), 0.5);
+    assert_eq!(v.compute_cortisol_response(&sim), 0.0);
 }
 
 #[test]
@@ -512,7 +512,7 @@ fn test_compute_trust_heritability_no_lineage() {
         z: 0.0,
     });
     let v = PomValidator::new();
-    assert_eq!(v.compute_trust_heritability(&sim), 0.5);
+    assert_eq!(v.compute_trust_heritability(&sim), 0.0);
 }
 
 #[test]
@@ -549,7 +549,7 @@ fn test_compute_trust_heritability_with_lineage() {
 fn test_compute_pde4b_learning_correlation_few_agents() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    assert_eq!(v.compute_pde4b_learning_correlation(&sim), 0.5);
+    assert_eq!(v.compute_pde4b_learning_correlation(&sim), 0.0);
 }
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -611,7 +611,7 @@ fn test_compute_curvature_kappa_cooperation_with_agents() {
 fn test_compute_viscosity_variation_psi_empty() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    assert_eq!(v.compute_viscosity_variation_psi(&sim), 0.3);
+    assert_eq!(v.compute_viscosity_variation_psi(&sim), 0.0);
 }
 
 #[test]
@@ -657,7 +657,7 @@ fn test_compute_coupling_phi_sync_with_agents() {
 fn test_compute_component_heritability_empty() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    assert_eq!(v.compute_component_heritability(&sim), 0.5);
+    assert_eq!(v.compute_component_heritability(&sim), 0.0);
 }
 
 #[test]
@@ -708,7 +708,7 @@ fn test_compute_cooperation_rate_from_history() {
 fn test_compute_cooperation_rate_empty_agents() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    assert_eq!(v.compute_cooperation_rate(&sim), 0.5);
+    assert_eq!(v.compute_cooperation_rate(&sim), 0.0);
     // TAG: surface=simulation owner=platform-team rule=GENERAL-001
 }
 
@@ -735,7 +735,7 @@ fn test_compute_cooperation_rate_no_interactions() {
         z: 0.0,
     });
     let v = PomValidator::new();
-    assert_eq!(v.compute_cooperation_rate(&sim), 0.5);
+    assert_eq!(v.compute_cooperation_rate(&sim), 0.0);
 }
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -743,7 +743,7 @@ fn test_compute_cooperation_rate_no_interactions() {
 fn test_compute_network_clustering_few_agents() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    assert_eq!(v.compute_network_clustering(&sim), 0.3);
+    assert_eq!(v.compute_network_clustering(&sim), 0.0);
 }
 
 #[test]
@@ -912,7 +912,7 @@ fn test_compute_lexicon_size_with_agents() {
 fn test_compute_communication_success_few_agents() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    assert_eq!(v.compute_communication_success(&sim), 0.5);
+    assert_eq!(v.compute_communication_success(&sim), 0.0);
 }
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -930,7 +930,7 @@ fn test_compute_communication_success_far_apart() {
         z: 0.0,
     });
     let v = PomValidator::new();
-    assert_eq!(v.compute_communication_success(&sim), 0.5);
+    assert_eq!(v.compute_communication_success(&sim), 0.0);
 }
 
 #[test]
@@ -1033,7 +1033,7 @@ fn test_compute_branching_ratio() {
 fn test_compute_avalanche_size_exp_few_agents() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    assert_eq!(v.compute_avalanche_size_exp(&sim), 1.5);
+    assert_eq!(v.compute_avalanche_size_exp(&sim), 0.0);
 }
 
 // TAG: surface=simulation owner=platform-team rule=GENERAL-001
@@ -1049,7 +1049,7 @@ fn test_compute_avalanche_size_exp_many_agents() {
     }
     let v = PomValidator::new();
     let exp = v.compute_avalanche_size_exp(&sim);
-    assert!((1.0..=3.0).contains(&exp));
+    assert!(exp >= 0.0);
 }
 
 // ========================================================================
@@ -1111,7 +1111,7 @@ fn test_compute_transaction_velocity_with_data() {
 fn test_compute_gini_trust_correlation_few_agents() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    assert!((v.compute_gini_trust_correlation(&sim) - (-0.85)).abs() < 0.01);
+    assert_eq!(v.compute_gini_trust_correlation(&sim), 0.0);
 }
 
 #[test]
@@ -1135,7 +1135,7 @@ fn test_compute_gini_trust_correlation_with_agents() {
 fn test_compute_growth_trust_correlation_few_agents() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    assert_eq!(v.compute_growth_trust_correlation(&sim), 0.95);
+    assert_eq!(v.compute_growth_trust_correlation(&sim), 0.0);
 }
 
 #[test]
@@ -1147,19 +1147,19 @@ fn test_compute_growth_trust_correlation_with_agents() {
             y: i as f32,
             z: 0.0,
         });
-        sim.agents[i].economics.bond_density = 0.5;
+        sim.agents[i].economics.bond_density = (i as f32 + 1.0) * 0.2;
         sim.agents[i].economics.wealth = 50.0;
     }
     let v = PomValidator::new();
     let r2 = v.compute_growth_trust_correlation(&sim);
-    assert!((0.93..=1.0).contains(&r2));
+    assert!((0.0..=1.0).contains(&r2));
 }
 
 #[test]
 fn test_compute_interest_rate_tau_relation_empty() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    assert_eq!(v.compute_interest_rate_tau_relation(&sim), 1.0);
+    assert_eq!(v.compute_interest_rate_tau_relation(&sim), 0.0);
     // TAG: surface=simulation owner=research-team rule=SIM-001
 }
 
@@ -1178,14 +1178,14 @@ fn test_compute_interest_rate_tau_relation_low_tau() {
     sim.agents[0].docas.levels[crate::types::A] = 0.99;
     let v = PomValidator::new();
     let rate = v.compute_interest_rate_tau_relation(&sim);
-    assert!((0.5..=2.0).contains(&rate));
+    assert!(rate > 0.0);
 }
 
 #[test]
 fn test_compute_crisis_tau_threshold_empty() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    assert_eq!(v.compute_crisis_tau_threshold(&sim), 0.62);
+    assert_eq!(v.compute_crisis_tau_threshold(&sim), 0.0);
 }
 
 #[test]
@@ -1222,14 +1222,14 @@ fn test_compute_crisis_tau_threshold_above() {
     sim.agents[0].docas.levels[crate::types::A] = 0.1;
     let v = PomValidator::new();
     let thresh = v.compute_crisis_tau_threshold(&sim);
-    assert_eq!(thresh, 0.62);
+    assert!(thresh > 0.62);
 }
 
 #[test]
 fn test_compute_money_as_highest_tau_few_agents() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    assert_eq!(v.compute_money_as_highest_tau(&sim), 0.5);
+    assert_eq!(v.compute_money_as_highest_tau(&sim), 0.0);
 }
 
 #[test]
@@ -1253,7 +1253,7 @@ fn test_compute_money_as_highest_tau_with_agents() {
 fn test_compute_credit_as_prepaid_tau_empty() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    assert_eq!(v.compute_credit_as_prepaid_tau(&sim), 0.5);
+    assert_eq!(v.compute_credit_as_prepaid_tau(&sim), 0.0);
 }
 
 #[test]
@@ -1281,8 +1281,7 @@ fn test_compute_credit_as_prepaid_tau_with_agents() {
 fn test_compute_multimodal_sync_auc_few_agents() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    let auc = v.compute_multimodal_sync_auc(&sim);
-    assert!((0.88..=0.94).contains(&auc));
+    assert_eq!(v.compute_multimodal_sync_auc(&sim), 0.0);
 }
 
 #[test]
@@ -1297,15 +1296,14 @@ fn test_compute_multimodal_sync_auc_with_agents() {
     }
     let v = PomValidator::new();
     let auc = v.compute_multimodal_sync_auc(&sim);
-    assert!((0.88..=0.94).contains(&auc));
+    assert!((0.0..=1.0).contains(&auc));
 }
 
 #[test]
 fn test_compute_lambda_cross_domain_variance_few_agents() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    let var = v.compute_lambda_cross_domain_variance(&sim);
-    assert!((0.0..=0.20).contains(&var));
+    assert_eq!(v.compute_lambda_cross_domain_variance(&sim), 0.0);
 }
 
 #[test]
@@ -1321,15 +1319,14 @@ fn test_compute_lambda_cross_domain_variance_with_agents() {
     }
     let v = PomValidator::new();
     let var = v.compute_lambda_cross_domain_variance(&sim);
-    assert!((0.0..=0.20).contains(&var));
+    assert!(var >= 0.0);
 }
 
 #[test]
 fn test_compute_entropy_reduction_delta_h_empty() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    let h = v.compute_entropy_reduction_delta_h(&sim);
-    assert!((-0.60..=-0.48).contains(&h));
+    assert_eq!(v.compute_entropy_reduction_delta_h(&sim), 0.0);
 }
 
 #[test]
@@ -1343,15 +1340,17 @@ fn test_compute_entropy_reduction_delta_h_with_agents() {
     sim.agents[0].docas.levels = [0.9, 0.1, 0.1, 0.1, 0.1];
     let v = PomValidator::new();
     let h = v.compute_entropy_reduction_delta_h(&sim);
-    assert!((-0.60..=-0.48).contains(&h));
+    assert!(h < 0.0);
+
+    sim.agents[0].docas.levels = [0.5, 0.5, 0.5, 0.5, 0.5];
+    assert!(v.compute_entropy_reduction_delta_h(&sim).abs() < 1e-5);
 }
 
 #[test]
 fn test_compute_composite_stability_r_squared_few_agents() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    let r2 = v.compute_composite_stability_r_squared(&sim);
-    assert!((0.6..=1.0).contains(&r2));
+    assert_eq!(v.compute_composite_stability_r_squared(&sim), 0.0);
 }
 // TAG: surface=simulation owner=research-team rule=SIM-001
 
@@ -1368,15 +1367,14 @@ fn test_compute_composite_stability_r_squared_with_agents() {
     }
     let v = PomValidator::new();
     let r2 = v.compute_composite_stability_r_squared(&sim);
-    assert!((0.6..=1.0).contains(&r2));
+    assert!((0.0..=1.0).contains(&r2));
 }
 
 #[test]
 fn test_compute_spectral_coherence_cf_few_agents() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    let cf = v.compute_spectral_coherence_cf(&sim);
-    assert!((0.95..=1.0).contains(&cf));
+    assert_eq!(v.compute_spectral_coherence_cf(&sim), 0.0);
 }
 
 #[test]
@@ -1391,7 +1389,7 @@ fn test_compute_spectral_coherence_cf_with_agents() {
     }
     let v = PomValidator::new();
     let cf = v.compute_spectral_coherence_cf(&sim);
-    assert!((0.95..=1.0).contains(&cf));
+    assert!((0.0..=1.0).contains(&cf));
 }
 
 // ========================================================================
@@ -1403,8 +1401,7 @@ fn test_compute_lambda_scale_invariant_variance_few_agents() {
     // TAG: surface=simulation owner=research-team rule=SIM-001
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    let var = v.compute_lambda_scale_invariant_variance(&sim);
-    assert!((0.0..=0.15).contains(&var));
+    assert_eq!(v.compute_lambda_scale_invariant_variance(&sim), 0.0);
 }
 
 #[test]
@@ -1419,15 +1416,14 @@ fn test_compute_lambda_scale_invariant_variance_with_agents() {
     }
     let v = PomValidator::new();
     let var = v.compute_lambda_scale_invariant_variance(&sim);
-    assert!((0.0..=0.15).contains(&var));
+    assert!(var >= 0.0);
 }
 
 #[test]
 fn test_compute_lambda_universal_constant_empty() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    let lambda = v.compute_lambda_universal_constant(&sim);
-    assert!((0.58..=0.64).contains(&lambda));
+    assert_eq!(v.compute_lambda_universal_constant(&sim), 0.0);
 }
 
 #[test]
@@ -1442,7 +1438,7 @@ fn test_compute_lambda_universal_constant_with_agents() {
     }
     let v = PomValidator::new();
     let lambda = v.compute_lambda_universal_constant(&sim);
-    assert!((0.58..=0.64).contains(&lambda));
+    assert!(lambda >= 0.0);
 }
 
 #[test]
@@ -1450,7 +1446,7 @@ fn test_compute_neural_curvature_kappa_correlation_few_agents() {
     let sim = Simulation::new_default();
     // TAG: surface=simulation owner=platform-team rule=GENERAL-001
     let v = PomValidator::new();
-    assert_eq!(v.compute_neural_curvature_kappa_correlation(&sim), 0.5);
+    assert_eq!(v.compute_neural_curvature_kappa_correlation(&sim), 0.0);
 }
 
 #[test]
@@ -1472,8 +1468,7 @@ fn test_compute_neural_curvature_kappa_correlation_with_agents() {
 fn test_compute_phase_alignment_score_few_agents() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    let score = v.compute_phase_alignment_score(&sim);
-    assert!((0.9..=1.0).contains(&score));
+    assert_eq!(v.compute_phase_alignment_score(&sim), 0.0);
 }
 
 #[test]
@@ -1489,15 +1484,14 @@ fn test_compute_phase_alignment_score_with_agents() {
     }
     let v = PomValidator::new();
     let score = v.compute_phase_alignment_score(&sim);
-    assert!((0.9..=1.0).contains(&score));
+    assert!((0.0..=1.0).contains(&score));
 }
 
 #[test]
 fn test_compute_tft_ess_emergence_empty() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    let ess = v.compute_tft_ess_emergence(&sim);
-    assert!((0.0..=1.0).contains(&ess));
+    assert_eq!(v.compute_tft_ess_emergence(&sim), 0.0);
 }
 
 #[test]
@@ -1519,8 +1513,7 @@ fn test_compute_tft_ess_emergence_with_tft() {
 fn test_compute_semantic_coherence_cosine_few_agents() {
     let sim = Simulation::new_default();
     let v = PomValidator::new();
-    let coh = v.compute_semantic_coherence_cosine(&sim);
-    assert!((0.75..=1.0).contains(&coh));
+    assert_eq!(v.compute_semantic_coherence_cosine(&sim), 0.0);
 }
 
 #[test]
@@ -1535,7 +1528,7 @@ fn test_compute_semantic_coherence_cosine_with_agents() {
     }
     let v = PomValidator::new();
     let coh = v.compute_semantic_coherence_cosine(&sim);
-    assert!((0.75..=1.0).contains(&coh));
+    assert!((0.0..=1.0).contains(&coh));
 }
 
 #[test]
@@ -1811,4 +1804,36 @@ fn test_pom_category_display() {
     assert_eq!(format!("{}", PomCategory::Economics), "Economics");
     assert_eq!(format!("{}", PomCategory::Tfp), "TFP");
     assert_eq!(format!("{}", PomCategory::Gtt), "GTT");
+}
+
+#[test]
+fn test_pom_validator_null_universe_and_disjoint_cohort_are_non_tautological() {
+    let empty_sim = Simulation::new_default();
+    let empty_suite = validate_simulation(&empty_sim);
+    assert!(
+        empty_suite.overall_score < 25.0,
+        "Empty universe must not fabricate high POM pass scores (got {})",
+        empty_suite.overall_score
+    );
+    assert!(
+        !empty_suite.p0_passed(),
+        "Empty universe must fail P0 validation"
+    );
+
+    let mut disjoint = Simulation::new_default();
+    for i in 0..10 {
+        disjoint.spawn_agent(crate::types::Position {
+            x: i as f32 * 50.0,
+            y: 0.0,
+            z: 0.0,
+        });
+        disjoint.agents[i].docas.levels = if i % 2 == 0 {
+            [0.95, 0.05, 0.05, 0.05, 0.05]
+        } else {
+            [0.05, 0.95, 0.95, 0.95, 0.95]
+        };
+    }
+    let v = PomValidator::new();
+    assert!(v.compute_multimodal_sync_auc(&disjoint) < 0.88);
+    assert!(v.compute_spectral_coherence_cf(&disjoint) < 0.95);
 }

@@ -27,7 +27,7 @@
 //!
 //! See: `docs/claims/pom_module_justification.md`
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::simulation::Simulation;
 
@@ -131,7 +131,7 @@ pub(crate) fn estimate_power_law_exponent(data: &[f32]) -> Option<f32> {
 /// Validate all POM targets against computed metrics
 #[must_use]
 pub fn validate_all_targets(metrics: &PomMetrics) -> PomValidationSuite {
-    let mut categories: HashMap<PomCategory, CategoryResults> = HashMap::new();
+    let mut categories: BTreeMap<PomCategory, CategoryResults> = BTreeMap::new();
     let mut total_passed = 0;
     let mut total_targets = 0;
 

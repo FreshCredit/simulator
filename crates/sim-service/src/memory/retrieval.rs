@@ -503,7 +503,7 @@ mod tests {
         assert_eq!(sim_opposing, 0.0);
 
         let overall_sim = retriever.calculate_similarity(&mem_pos, &mem_neg);
-        assert!((0.0..=1.0).contains(&overall_sim));
+        assert!(overall_sim >= 0.0 && overall_sim <= 1.0);
 
         let mut mem_pos2 = create_test_episodic("pos2", "Event", 100);
         mem_pos2.emotional_valence = 1.0;

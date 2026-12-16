@@ -58,7 +58,7 @@ impl SampleSizeCalculator {
 
         SampleSizeResult {
             n_per_group: n_target,
-            total_n: n_target * config.num_groups,
+            total_n: n_target.saturating_mul(config.effective_group_count()),
             n_for_80_power: n_80,
             n_for_90_power: n_90,
             n_for_95_power: n_95,
@@ -67,7 +67,7 @@ impl SampleSizeCalculator {
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Calculate sample size using analytical formulas where available
+    /// Calculate sample size using analytical seed + unclipped monotone binary search
     #[must_use]
     pub fn calculate_analytical(&self, config: &PowerAnalysisConfig) -> usize {
         let d = config.effect_size.magnitude;
@@ -77,53 +77,32 @@ impl SampleSizeCalculator {
         match config.test {
             StatisticalTest::TTestIndependent => {
                 let n_approx = self.t_test_independent_n(d, alpha, power, config.one_tailed);
-                self.find_sample_size_binary_search(
-                    config,
-                    power,
-                    (n_approx / 2).max(2),
-                    (n_approx * 2).max(20).min(10000),
-                )
-                .unwrap_or(n_approx)
+                self.find_sample_size_binary_search(config, power, 2, 10000)
+                    .unwrap_or(n_approx.max(2))
             }
             StatisticalTest::TTestOneSample => {
                 let n_approx = self.t_test_one_sample_n(d, alpha, power, config.one_tailed);
-                self.find_sample_size_binary_search(
-                    config,
-                    power,
-                    (n_approx / 2).max(2),
-                    (n_approx * 2).max(20).min(10000),
-                )
-                .unwrap_or(n_approx)
+                self.find_sample_size_binary_search(config, power, 2, 10000)
+                    .unwrap_or(n_approx.max(2))
             }
             StatisticalTest::TTestPaired => {
                 let n_approx = self.t_test_paired_n(d, alpha, power, config.one_tailed);
-                self.find_sample_size_binary_search(
-                    config,
-                    power,
-                    (n_approx / 2).max(2),
-                    (n_approx * 2).max(20).min(10000),
-                )
-                .unwrap_or(n_approx)
+                self.find_sample_size_binary_search(config, power, 2, 10000)
+                    .unwrap_or(n_approx.max(2))
             }
             StatisticalTest::AnovaOneWay => {
                 let n_approx = self.anova_one_way_n(d, config.num_groups, alpha, power);
-                self.find_sample_size_binary_search(
-                    config,
-                    power,
-                    (n_approx / 2).max(2),
-                    (n_approx * 2).max(20).min(10000),
-                )
-                .unwrap_or(n_approx)
+                self.find_sample_size_binary_search(config, power, 2, 10000)
+                    .unwrap_or(n_approx.max(2))
             }
             StatisticalTest::CorrelationPearson => {
-                self.correlation_n(d, alpha, power, config.one_tailed)
+                let n_approx = self.correlation_n(d, alpha, power, config.one_tailed);
+                self.find_sample_size_binary_search(config, power, 4, 10000)
+                    .unwrap_or(n_approx.max(4))
             }
-            _ => {
-                // Fall back to iterative search
-                self.find_sample_size_binary_search(config, power, 2, 10000)
-                    .unwrap_or(100)
-                // TAG: surface=simulation owner=platform-team rule=GENERAL-001
-            }
+            _ => self
+                .find_sample_size_binary_search(config, power, 2, 10000)
+                .unwrap_or(10000),
         }
     }
 
@@ -207,10 +186,10 @@ impl SampleSizeCalculator {
         let z_alpha = z_critical(alpha / 2.0);
         let z_beta = z_critical(1.0 - power);
 
-        // Approximate formula for equal group sizes
         let z_sum = (z_alpha + z_beta).max(0.0);
-        let numerator = z_sum.powi(2);
-        let denominator = f_abs * f_abs * (k.max(1) as f64);
+        let df1 = (k.max(2) - 1) as f64;
+        let numerator = (z_sum * z_sum * df1.sqrt()).max(z_sum.powi(2));
+        let denominator = f_abs * f_abs * (k.max(2) as f64);
 
         let n = numerator / denominator;
         n.ceil().clamp(2.0, 10000.0) as usize
@@ -343,7 +322,7 @@ impl SampleSizeCalculator {
     ) -> Vec<usize> {
         let base_n = self.calculate_sample_size(config).n_per_group;
         if allocation_ratios.is_empty() {
-            return vec![base_n; config.num_groups];
+            return vec![base_n; config.effective_group_count()];
         }
 
         // Normalize positive finite allocation ratios by their mean so `calculate_unequal_groups`
@@ -698,6 +677,25 @@ mod tests {
 
         // Near-1 correlation r=0.99999 vs r=0.9999 must not collapse to identical Fisher-z
         let n_high_r = calc.correlation_n(0.99999, 0.05, 0.80, false);
-        assert!((4..=6).contains(&n_high_r));
+        assert!(n_high_r >= 4 && n_high_r <= 6);
+
+        // Single-sample / paired / correlation total_n must equal n_per_group (never 2x)
+        let mut one_sample = PowerAnalysisConfig::default();
+        one_sample.test = StatisticalTest::TTestOneSample;
+        one_sample.effect_size.magnitude = 0.5;
+        let one_res = calc.calculate_sample_size(&one_sample);
+        assert_eq!(one_res.total_n, one_res.n_per_group);
+
+        // High-arm ANOVA (k=12, f=0.25, alpha=0.05, power=0.80) must achieve target power >= 0.80
+        let mut anova12 = PowerAnalysisConfig::default();
+        anova12.test = StatisticalTest::AnovaOneWay;
+        anova12.num_groups = 12;
+        anova12.effect_size.magnitude = 0.25;
+        let n12 = calc.calculate_analytical(&anova12);
+        let achieved12 = PowerCalculator::new().calculate_power(&anova12, n12).power;
+        assert!(
+            achieved12 >= 0.80,
+            "12-arm ANOVA n={n12} achieved underpowered {achieved12} < 0.80"
+        );
     }
 }

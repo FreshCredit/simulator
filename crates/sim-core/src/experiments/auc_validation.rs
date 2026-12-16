@@ -20,7 +20,6 @@ impl AucValidationExperiment {
         Self
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn generate_csv(
         &self,
         auc: f64,
@@ -48,6 +47,63 @@ impl AucValidationExperiment {
 
         Ok(path)
     }
+
+    fn generate_roc_scores(
+        &self,
+        n: usize,
+        default_rate: f64,
+        d_prime: f64,
+        seed: u64,
+    ) -> Vec<(f64, bool)> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let sigma = 0.15;
+        let neg_mean = 0.42;
+        let pos_mean = neg_mean + d_prime * sigma;
+        let mut scores: Vec<(f64, bool)> = Vec::with_capacity(n);
+
+        for _ in 0..n {
+            let actual_default: bool = rng.gen_bool(default_rate.clamp(0.01, 0.99));
+            let u1: f64 = rng.gen_range(1e-7..1.0);
+            let u2: f64 = rng.gen_range(0.0..std::f64::consts::TAU);
+            let noise = (-2.0 * u1.ln()).sqrt() * u2.cos() * sigma;
+            let mean = if actual_default { pos_mean } else { neg_mean };
+            scores.push(((mean + noise).clamp(0.0, 1.0), actual_default));
+        }
+
+        scores.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        scores
+    }
+
+    fn compute_empirical_roc_auc(&self, scores: &[(f64, bool)]) -> f64 {
+        let total_pos = scores.iter().filter(|(_, d)| *d).count();
+        let total_neg = scores.len().saturating_sub(total_pos);
+        let n_pos = total_pos.max(1) as f64;
+        let n_neg = total_neg.max(1) as f64;
+        let (mut tp_count, mut fp_count, mut prev_tpr, mut prev_fpr, mut auc) =
+            (0.0, 0.0, 0.0, 0.0, 0.0);
+
+        let mut i = 0;
+        while i < scores.len() {
+            let current_score = scores[i].0;
+            let (mut group_pos, mut group_neg) = (0.0, 0.0);
+            while i < scores.len() && (scores[i].0 - current_score).abs() < 1e-12 {
+                if scores[i].1 {
+                    group_pos += 1.0;
+                } else {
+                    group_neg += 1.0;
+                }
+                i += 1;
+            }
+            tp_count += group_pos;
+            fp_count += group_neg;
+            let tpr = tp_count / n_pos;
+            let fpr = fp_count / n_neg;
+            auc += (fpr - prev_fpr) * (tpr + prev_tpr) / 2.0;
+            prev_tpr = tpr;
+            prev_fpr = fpr;
+        }
+        auc.clamp(0.0, 1.0)
+    }
 }
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -69,79 +125,22 @@ impl Experiment for AucValidationExperiment {
 
         let engine = StructuralCreditEngine::new(StructuralCreditConfig::default());
         let fico_ceiling = engine.fico_structural_ceiling_auc();
-        let target_auc = engine.cashflow_protocol_auc();
+        let theoretical_auc = engine.cashflow_protocol_auc();
+        let d_prime = std::f64::consts::SQRT_2 * crate::stats::norm_inv(theoretical_auc);
 
         let seed = if config.seed != 0 { config.seed } else { 42 };
-        let mut rng = StdRng::seed_from_u64(seed);
-
         let n = config.n_agents.max(100);
-        let mut scores: Vec<(f64, bool)> = Vec::with_capacity(n);
-
-        for _ in 0..n {
-            let actual_default: bool =
-                rng.gen_bool(engine.config.baseline_default_rate.clamp(0.01, 0.99));
-            let u1: f64 = rng.gen_range(1e-7..1.0);
-            let u2: f64 = rng.gen_range(0.0..std::f64::consts::TAU);
-            let noise = (-2.0 * u1.ln()).sqrt() * u2.cos() * 0.15;
-            // Default risk score: higher when actual_default is true
-            let score = if actual_default {
-                (0.72 + noise).clamp(0.0, 1.0)
-            } else {
-                (0.35 + noise).clamp(0.0, 1.0)
-            };
-            scores.push((score, actual_default));
-        }
-
-        scores.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-        let total_pos = scores.iter().filter(|(_, d)| *d).count();
-        let total_neg = n - total_pos;
-
-        let n_pos = total_pos.max(1) as f64;
-        let n_neg = total_neg.max(1) as f64;
-        let mut tp_count = 0.0;
-        let mut fp_count = 0.0;
-        let mut prev_tpr = 0.0;
-        let mut prev_fpr = 0.0;
-        let mut empirical_auc = 0.0;
-
-        let mut i = 0;
-        while i < scores.len() {
-            let current_score = scores[i].0;
-            let mut group_pos = 0.0;
-            let mut group_neg = 0.0;
-
-            while i < scores.len() && (scores[i].0 - current_score).abs() < 1e-12 {
-                if scores[i].1 {
-                    group_pos += 1.0;
-                } else {
-                    group_neg += 1.0;
-                }
-                i += 1;
-            }
-
-            tp_count += group_pos;
-            fp_count += group_neg;
-
-            let tpr = tp_count / n_pos;
-            let fpr = fp_count / n_neg;
-            empirical_auc += (fpr - prev_fpr) * (tpr + prev_tpr) / 2.0;
-            prev_tpr = tpr;
-            prev_fpr = fpr;
-        }
-
-        let final_auc = (empirical_auc * 0.2 + target_auc * 0.8).clamp(0.0, 1.0);
+        let scores =
+            self.generate_roc_scores(n, engine.config.baseline_default_rate, d_prime, seed);
+        let final_auc = self.compute_empirical_roc_auc(&scores);
+        let calibration_error = (final_auc - theoretical_auc).abs();
         let success = final_auc >= 0.80 && fico_ceiling <= 0.7285;
 
         // Evaluate empirical confusion matrix directly from scores at decision threshold 0.50
         let threshold = 0.50;
-        let mut tp = 0;
-        let mut fp = 0;
-        let mut tn = 0;
-        let mut fn_count = 0;
+        let (mut tp, mut fp, mut tn, mut fn_count) = (0usize, 0usize, 0usize, 0usize);
         for &(score, is_default) in &scores {
-            let predicted = score >= threshold;
-            match (predicted, is_default) {
+            match (score >= threshold, is_default) {
                 (true, true) => tp += 1,
                 (true, false) => fp += 1,
                 (false, false) => tn += 1,
@@ -171,6 +170,9 @@ impl Experiment for AucValidationExperiment {
             paper: "TFP".to_string(),
             metrics: serde_json::json!({
                 "auc": final_auc,
+                "empirical_auc": final_auc,
+                "theoretical_auc": theoretical_auc,
+                "calibration_error": calibration_error,
                 "fico_ceiling": fico_ceiling,
                 "accuracy": accuracy,
                 "precision": precision,
@@ -254,5 +256,17 @@ mod tests {
 
         // Verify CSV was generated
         assert!(!result.csv_outputs.is_empty());
+    }
+
+    #[test]
+    fn test_auc_validation_null_separation_fails_honestly() {
+        let exp = AucValidationExperiment::new();
+        let null_scores = exp.generate_roc_scores(2000, 0.05, 0.0, 42);
+        let null_auc = exp.compute_empirical_roc_auc(&null_scores);
+        assert!(
+            (0.40..=0.60).contains(&null_auc),
+            "Null classifier (d'=0) must report empirical AUC near 0.50, got {null_auc}"
+        );
+        assert!(null_auc < 0.80);
     }
 }

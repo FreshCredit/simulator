@@ -629,4 +629,33 @@ mod tests {
             assert!(experiments.contains(&key), "Missing key experiment: {key}");
         }
     }
+
+    #[test]
+    fn test_all_registered_experiments_seed_42_byte_identical_determinism() {
+        let orchestrator = ExperimentOrchestrator::new();
+        let mut names: Vec<String> = orchestrator
+            .list_experiments()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), 39);
+
+        let mut config = ExperimentConfig::quick();
+        config.seed = 42;
+        config.n_agents = 150;
+        config.n_timesteps = 30;
+        config.n_replications = 5;
+
+        for name in &names {
+            let r1 = orchestrator.run_one(name, &config).unwrap();
+            let r2 = orchestrator.run_one(name, &config).unwrap();
+            let j1 = serde_json::to_string(&r1.metrics).unwrap();
+            let j2 = serde_json::to_string(&r2.metrics).unwrap();
+            assert_eq!(
+                j1, j2,
+                "Experiment '{name}' must be byte-identical across runs with seed=42"
+            );
+        }
+    }
 }

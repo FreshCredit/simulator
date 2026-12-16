@@ -122,7 +122,7 @@ impl GttHypothesisRunner {
         Ok(result)
     }
 
-    /// Run a single condition and collect trust metrics
+    /// Run a single condition and collect signed population trust metrics
     fn run_condition(
         &self,
         n_runs: u32,
@@ -135,17 +135,17 @@ impl GttHypothesisRunner {
         let mut config = self.base_config.clone();
         config.simulation.verification_mode = mode;
         config.simulation.seed = seed;
+        config.toggles.docas_enabled = true;
+        config.toggles.protocol_enabled = true;
 
         let runner = BatchRunner::new(config);
         let batch_result = runner.run(n_runs)?;
 
-        // Extract trust metrics from batch results
-        // Using avg_docas_magnitude as a proxy for trust (tau)
-        // DOCAS magnitude correlates with trust state per simulation-plan.md
+        // Extract signed trust tau = (D + O + S) / (1 + C + A), not unsigned ||DOCAS||_2
         let trust_values: Vec<f32> = batch_result
             .individual_results
             .iter()
-            .map(|run| run.avg_docas_magnitude as f32)
+            .map(|run| run.avg_trust as f32)
             .collect();
         // TAG: surface=simulation owner=research-team rule=SIM-001
 
@@ -173,11 +173,18 @@ impl GttHypothesisRunner {
         // Effect size (Cohen's d)
         let (cohens_d, d_ci_lower, d_ci_upper) = cohens_d_with_ci(&protocol_on, &protocol_off);
 
-        // Statistical significance (Welch's t-test)
-        let (t_stat, p_value) = welch_t_test(&protocol_on, &protocol_off);
+        // Directional one-sided Welch's t-test for H₁: μ_on > μ_off
+        let (t_stat, two_sided_p) = welch_t_test(&protocol_on, &protocol_off);
+        let p_value = if !t_stat.is_finite() || !two_sided_p.is_finite() {
+            1.0
+        } else if t_stat > 0.0 {
+            (two_sided_p * 0.5).clamp(0.0, 1.0)
+        } else {
+            (1.0 - two_sided_p * 0.5).clamp(0.0, 1.0)
+        };
 
         // Determine hypothesis support
-        // H₁ supported if: d >= 0.15, p < 0.05, CI excludes 0
+        // H₁ supported if: d >= 0.15, one-sided p < 0.05, CI excludes 0
         let hypothesis_supported = cohens_d >= 0.15 && p_value < 0.05 && d_ci_lower > 0.0;
 
         // Effect size interpretation
@@ -467,5 +474,31 @@ mod tests {
         };
 
         assert!(!result.is_research_grade());
+    }
+
+    #[test]
+    fn test_two_regime_null_and_signed_trust_directional_welch() {
+        let mut cfg = RunConfig::default();
+        cfg.simulation.agent_count = 12;
+        cfg.simulation.max_ticks = 25;
+        cfg.output.dir = String::new();
+        let runner = GttHypothesisRunner::new(cfg);
+
+        // Regime 1 (H0 Null): identical CentralizedOracle arms with matched seed must yield d=0, p>=0.5
+        let null_arm = runner
+            .run_condition(3, 77, VerificationMode::CentralizedOracle, "NullA")
+            .unwrap();
+        let null_res = runner.analyze_results(null_arm.clone(), null_arm, 3, 77);
+        assert_eq!(null_res.effect_size, 0.0);
+        assert!(null_res.p_value >= 0.5);
+        assert!(!null_res.hypothesis_supported);
+
+        // Regime 2: negative t-statistic (mu_on < mu_off) must yield one-sided p_value > 0.5 and reject H1
+        let lower_on = vec![0.40_f32, 0.42, 0.41, 0.43, 0.39];
+        let higher_off = vec![0.80_f32, 0.82, 0.81, 0.83, 0.79];
+        let neg_res = runner.analyze_results(lower_on, higher_off, 5, 77);
+        assert!(neg_res.t_statistic < 0.0);
+        assert!(neg_res.p_value > 0.5);
+        assert!(!neg_res.hypothesis_supported);
     }
 }

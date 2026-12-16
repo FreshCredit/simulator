@@ -54,15 +54,23 @@ pub struct BoundedConfidence {
 
 impl BoundedConfidence {
     #[must_use]
-    /// new.
+    /// new (seeded deterministically with default seed `42`; use `new_with_seed` for custom seeds).
     pub fn new(config: BoundedConfidenceConfig) -> Self {
+        Self::new_with_seed(config, 42)
+    }
+
+    #[must_use]
+    /// Deterministic seeded constructor for `BoundedConfidence`.
+    pub fn new_with_seed(config: BoundedConfidenceConfig, seed: u64) -> Self {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
         let mut opinions = Vec::with_capacity(config.n_agents);
         for i in 0..config.n_agents {
             opinions.push(Opinion {
                 agent_id: i as u64,
-                value: rand::random::<f32>(),
-                confidence: 0.5 + rand::random::<f32>() * 0.5,
-                persuasiveness: 0.3 + rand::random::<f32>() * 0.7,
+                value: rng.gen::<f32>(),
+                confidence: 0.5 + rng.gen::<f32>() * 0.5,
+                persuasiveness: 0.3 + rng.gen::<f32>() * 0.7,
             });
         }
 

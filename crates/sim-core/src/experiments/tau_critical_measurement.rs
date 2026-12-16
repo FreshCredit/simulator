@@ -16,6 +16,7 @@
 
 use crate::experiments::{Experiment, ExperimentConfig, ExperimentResult};
 use anyhow::Result;
+use rand::Rng;
 use serde_json::json;
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -85,7 +86,13 @@ pub struct TauCriticalMeasurement;
 
 impl TauCriticalMeasurement {
     /// Generate random network with trust-dependent connectivity
-    fn generate_network(&self, tau: f64, n_agents: usize, scaling: f64) -> Vec<Vec<usize>> {
+    fn generate_network(
+        &self,
+        tau: f64,
+        n_agents: usize,
+        scaling: f64,
+        rng: &mut impl Rng,
+    ) -> Vec<Vec<usize>> {
         let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); n_agents];
 
         // Connection probability depends on trust
@@ -95,7 +102,7 @@ impl TauCriticalMeasurement {
         for i in 0..n_agents {
             for j in (i + 1)..n_agents {
                 // TAG: surface=simulation owner=platform-team rule=GENERAL-001
-                if rand::random::<f64>() < p_connect {
+                if rng.gen::<f64>() < p_connect {
                     adjacency[i].push(j);
                     adjacency[j].push(i);
                 }
@@ -251,8 +258,13 @@ impl Experiment for TauCriticalMeasurement {
         1000
     }
 
-    fn run(&self, _config: &ExperimentConfig) -> Result<ExperimentResult> {
-        let exp_config = TauCriticalConfig::default();
+    fn run(&self, config: &ExperimentConfig) -> Result<ExperimentResult> {
+        let mut rng = config.rng();
+        let exp_config = TauCriticalConfig {
+            network_size: config.n_agents.clamp(20, 1000),
+            n_replicates: config.n_replications.clamp(5, 100),
+            ..TauCriticalConfig::default()
+        };
         let mut all_metrics: Vec<TauNetworkMetrics> = Vec::new();
 
         // Test across range of τ values
@@ -267,6 +279,7 @@ impl Experiment for TauCriticalMeasurement {
                     tau,
                     exp_config.network_size,
                     exp_config.connection_scaling,
+                    &mut rng,
                 );
                 let metrics = self.calculate_metrics(&network, tau);
                 step_metrics.push(metrics);
@@ -358,7 +371,8 @@ mod tests {
     #[test]
     fn test_network_generation() {
         let exp = TauCriticalMeasurement;
-        let network = exp.generate_network(0.5, 100, 2.0);
+        let mut rng = ExperimentConfig::quick().rng();
+        let network = exp.generate_network(0.5, 100, 2.0, &mut rng);
 
         // Network should have approximately the expected number of edges
         let total_edges: usize = network.iter().map(std::vec::Vec::len).sum();

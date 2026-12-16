@@ -406,11 +406,21 @@ impl Calibrator {
                 .map(|t| t.rise_times[nm])
                 .filter(|&t| t > 0.0 && t.is_finite())
                 .collect();
+            let valid_falls: Vec<f32> = features
+                .temporal_stats
+                .iter()
+                .map(|t| t.fall_times[nm])
+                .filter(|&t| t > 0.0 && t.is_finite())
+                .collect();
 
-            // τ ~ rise time / ln(9) (for 10% to 90%)
+            // τ ~ rise time / ln(9) (10%-90%), or half-decay fall_time / ln(2) when instantaneous onset
             if !valid_rises.is_empty() {
                 let avg_rise: f32 = valid_rises.iter().sum::<f32>() / valid_rises.len() as f32;
-                tau[nm] = (avg_rise / 2.2).clamp(0.01, 1.0);
+                tau[nm] =
+                    (avg_rise / std::f32::consts::LN_2.mul_add(0.0, 9.0_f32.ln())).clamp(0.01, 1.0);
+            } else if !valid_falls.is_empty() {
+                let avg_fall: f32 = valid_falls.iter().sum::<f32>() / valid_falls.len() as f32;
+                tau[nm] = (avg_fall / std::f32::consts::LN_2).clamp(0.01, 1.0);
             } else {
                 tau[nm] = match nm {
                     0 => 0.05, // Dopamine: fast
@@ -512,11 +522,30 @@ impl Calibrator {
             0.0
         };
 
+        let n_obs = features.decay_rates.len();
+        let mean_f_stat = if n_obs > 2 {
+            let df2 = (n_obs - 2) as f32;
+            let sum_f: f32 = r_squared
+                .iter()
+                .map(|&r2| {
+                    let r2_clamped = r2.clamp(0.0, 1.0);
+                    if r2_clamped <= 0.0 {
+                        0.0
+                    } else {
+                        ((r2_clamped * df2) / (1.0 - r2_clamped).max(1e-6)).min(1e6)
+                    }
+                })
+                .sum();
+            sum_f / 5.0
+        } else {
+            0.0
+        };
+
         Ok(FitMetrics {
             r_squared,
             mse,
             cv_score: (1.0 - mse.sqrt()).clamp(0.0, 1.0),
-            f_statistic: (r_squared.iter().sum::<f32>() * 100.0).max(0.0), // Simplified F-stat
+            f_statistic: mean_f_stat,
         })
     }
 }
@@ -535,7 +564,6 @@ struct NeuralFeatures {
 #[derive(Debug, Default)]
 struct TemporalStats {
     rise_times: [f32; 5],
-    #[allow(dead_code)]
     fall_times: [f32; 5],
 }
 
@@ -644,6 +672,8 @@ mod tests {
         let calibrated = result.unwrap();
         assert!(calibrated.fit_metrics.f_statistic >= 0.0);
         assert!(calibrated.fit_metrics.mse >= 0.0);
+        // n_agents == 1 -> df2 == 0 -> F-statistic must be 0.0 rather than 500.0
+        assert_eq!(calibrated.fit_metrics.f_statistic, 0.0);
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001

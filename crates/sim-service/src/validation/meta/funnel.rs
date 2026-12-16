@@ -46,13 +46,14 @@ impl FunnelPlot {
         let pooled = result.pooled_effect;
         let se_values: Vec<f64> = (1..=20).map(|i| (i as f64 / 20.0) * se_upper).collect();
 
+        let z_ci = super::dist::z_critical(result.config.confidence_level);
         let pseudo_ci_lower: Vec<(f64, f64)> = se_values
             .iter()
-            .map(|se| (*se, pooled - 1.96 * se))
+            .map(|se| (*se, pooled - z_ci * se))
             .collect();
         let pseudo_ci_upper: Vec<(f64, f64)> = se_values
             .iter()
-            .map(|se| (*se, pooled + 1.96 * se))
+            .map(|se| (*se, pooled + z_ci * se))
             .collect();
 
         // Asymmetry test result
@@ -95,7 +96,8 @@ impl FunnelPlot {
         data
     }
 
-    /// Calculate trim-and-fill adjusted studies via canonical Duval & Tweedie (2000) L0 estimator.
+    /// Calculate trim-and-fill adjusted studies via [`super::bias::trim_and_fill_outcome`]
+    /// (unified backend for [`super::bias::trim_and_fill`]).
     #[must_use]
     pub fn trim_and_fill(&self, result: &MetaAnalysisResult) -> Vec<FunnelStudy> {
         let original: Vec<FunnelStudy> = result
@@ -129,48 +131,24 @@ impl FunnelPlot {
             })
             .collect();
 
-        let tf = super::bias::trim_and_fill(&result.config, &studies);
-        let k0 = tf.statistic.round().max(0.0) as usize;
-        if k0 == 0 || original.is_empty() {
+        let outcome = super::bias::trim_and_fill_outcome(&result.config, &studies);
+        if outcome.k0 == 0 || original.is_empty() {
             return original;
         }
-        let center = tf.adjusted_estimate.unwrap_or(result.pooled_effect);
-        let right_sum: f64 = original
-            .iter()
-            .filter(|s| s.effect_size > center)
-            .map(|s| s.effect_size - center)
-            .sum();
-        let left_sum: f64 = original
-            .iter()
-            .filter(|s| s.effect_size < center)
-            .map(|s| center - s.effect_size)
-            .sum();
-        let trim_right = right_sum >= left_sum;
-        let mut candidates: Vec<&FunnelStudy> = original
-            .iter()
-            .filter(|s| {
-                if trim_right {
-                    s.effect_size > center
-                } else {
-                    s.effect_size < center
-                }
-            })
-            .collect();
-        candidates.sort_by(|a, b| {
-            let da = (a.effect_size - center).abs();
-            let db = (b.effect_size - center).abs();
-            db.total_cmp(&da).then_with(|| a.id.cmp(&b.id))
-        });
 
-        let imputed_additions: Vec<FunnelStudy> = candidates
+        let imputed_additions: Vec<FunnelStudy> = outcome
+            .imputed_points
             .into_iter()
-            .take(k0)
             .enumerate()
-            .map(|(i, study)| FunnelStudy {
+            .map(|(i, (effect_size, standard_error))| FunnelStudy {
                 id: format!("imputed_{i}"),
-                effect_size: 2.0 * center - study.effect_size,
-                standard_error: study.standard_error,
-                precision: study.precision,
+                effect_size,
+                standard_error,
+                precision: if standard_error <= 0.0 {
+                    0.0
+                } else {
+                    1.0 / standard_error
+                },
             })
             .collect();
         let mut imputed = original;

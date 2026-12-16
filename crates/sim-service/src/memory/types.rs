@@ -567,7 +567,7 @@ mod tests {
         // Very large age ticks (larger than i32::MAX)
         let large_tick = (i32::MAX as u64) + 1_000_000;
         let p = entry.retention_probability(large_tick, &policy);
-        assert!((0.0..=1.0).contains(&p));
+        assert!(p >= 0.0 && p <= 1.0);
         // Should have fully decayed to near 0 (ignoring boost if valence is 0)
         assert!(p < 0.01);
     }

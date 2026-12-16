@@ -642,23 +642,51 @@ pub fn cohens_d_with_ci(group1: &[f32], group2: &[f32]) -> (f32, f32, f32) {
     (d as f32, lower_ci as f32, upper_ci as f32)
 }
 
-fn t_critical_95(df: f64) -> f64 {
-    if !df.is_finite() || df >= 10_000.0 {
-        return norm_inv(0.975);
+/// Exact two-tailed Student-t critical value `t_{1 - (1 - confidence)/2, df}` via bisection over `F(1, df)`.
+#[must_use]
+pub fn student_t_two_tailed_critical(confidence: f64, df: f64) -> f64 {
+    if !confidence.is_finite() || confidence <= 0.0 || confidence >= 1.0 {
+        return 0.0;
+    }
+    if !df.is_finite() || df <= 0.0 {
+        return 0.0;
+    }
+    let alpha = (1.0 - confidence).clamp(1e-12, 1.0 - 1e-12);
+    if df >= 10_000.0 {
+        return norm_inv(1.0 - 0.5 * alpha);
     }
     let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
-    while crate::wetlab_calibration::f_distribution_p_value(hi * hi, 1.0, df) > 0.05 && hi < 1e6 {
+    while crate::wetlab_calibration::f_distribution_p_value(hi * hi, 1.0, df) > alpha && hi < 1e6 {
         hi *= 2.0;
     }
-    for _ in 0..48 {
+    for _ in 0..56 {
         let mid = 0.5 * (lo + hi);
-        if crate::wetlab_calibration::f_distribution_p_value(mid * mid, 1.0, df) > 0.05 {
+        if crate::wetlab_calibration::f_distribution_p_value(mid * mid, 1.0, df) > alpha {
             lo = mid;
         } else {
             hi = mid;
         }
     }
     0.5 * (lo + hi)
+}
+
+fn t_critical_95(df: f64) -> f64 {
+    if !df.is_finite() || df <= 0.0 {
+        return norm_inv(0.975);
+    }
+    student_t_two_tailed_critical(0.95, df)
+}
+
+/// Exact two-tailed Student-t p-value `P(|T_df| >= |t_stat|)` via `T_df^2 ~ F(1, df)`.
+#[must_use]
+pub fn student_t_two_tailed_p_value(t_stat: f64, df: f64) -> f64 {
+    if !t_stat.is_finite() || !df.is_finite() || df <= 0.0 {
+        return 1.0;
+    }
+    if t_stat == 0.0 {
+        return 1.0;
+    }
+    crate::wetlab_calibration::f_distribution_p_value(t_stat * t_stat, 1.0, df)
 }
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -967,6 +995,16 @@ mod tests {
         assert!((norm_inv(0.995) - 2.575_829_303_5).abs() < 1e-7);
         assert!((norm_inv(0.005) + 2.575_829_303_5).abs() < 1e-7);
         assert!((norm_inv(0.975) - 1.959_963_984_5).abs() < 1e-7);
+
+        for (conf, df) in [(0.80, 3.0), (0.95, 1.0), (0.95, 14.0), (0.99, 25.0)] {
+            let crit = student_t_two_tailed_critical(conf, df);
+            let p_rt = student_t_two_tailed_p_value(crit, df);
+            assert!(
+                (p_rt - (1.0 - conf)).abs() < 1e-8,
+                "roundtrip mismatch at conf={conf}, df={df}: crit={crit}, p={p_rt}"
+            );
+        }
+        assert_eq!(student_t_two_tailed_critical(0.95, 0.0), 0.0);
     }
 
     #[test]

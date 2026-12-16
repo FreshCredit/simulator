@@ -189,8 +189,8 @@ impl Experiment for EmotionPharmacologyExperiment {
         ];
 
         let mut all_results = Vec::new();
-        let mut drug_accuracies: std::collections::HashMap<String, Vec<f64>> =
-            std::collections::HashMap::new();
+        let mut drug_accuracies: std::collections::BTreeMap<String, Vec<f64>> =
+            std::collections::BTreeMap::new();
 
         // TAG: surface=simulation owner=research-team rule=SIM-001
         // Run trials for each drug
@@ -225,8 +225,8 @@ impl Experiment for EmotionPharmacologyExperiment {
             }
         }
 
-        // Calculate mean accuracy per drug
-        let mean_accuracies: std::collections::HashMap<String, f64> = drug_accuracies
+        // Calculate mean accuracy per drug (BTreeMap ensures deterministic summation order)
+        let mean_accuracies: std::collections::BTreeMap<String, f64> = drug_accuracies
             .iter()
             .map(|(drug, accs)| {
                 let mean = accs.iter().sum::<f64>() / accs.len() as f64;

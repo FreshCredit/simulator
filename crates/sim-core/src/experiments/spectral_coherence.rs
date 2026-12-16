@@ -24,7 +24,7 @@ use crate::experiments::{Experiment, ExperimentConfig, ExperimentResult};
 use anyhow::Result;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
 /// Spectral coherence experiment for MUSIC-P0-2
@@ -32,7 +32,7 @@ use std::collections::HashMap;
 pub struct SpectralCoherenceExperiment;
 
 /// EEG frequency bands
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum FrequencyBand {
     /// delta.
     Delta, // 0.5-4 Hz
@@ -186,7 +186,7 @@ pub struct InterAgentCoherence {
     /// trust b.
     pub trust_b: f64,
     /// band coherence.
-    pub band_coherence: HashMap<FrequencyBand, CoherenceResult>,
+    pub band_coherence: BTreeMap<FrequencyBand, CoherenceResult>,
     /// mean coherence.
     pub mean_coherence: f64,
 }
@@ -275,16 +275,15 @@ impl SpectralCoherenceExperiment {
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Calculate correlation between trust and coherence
+    /// Calculate correlation between trust and coherence using agent-level effective df
     fn calculate_trust_coherence_correlation(
         // SIM-TRUST-001
         // SIM-TRUST-001: correlation calc
         &self,
         coherences: &[InterAgentCoherence],
+        n_agents: usize,
         band: FrequencyBand,
     ) -> TrustCoherenceCorrelation {
-        let n = coherences.len() as f64;
-
         // Trust difference vs coherence
         let trust_diffs: Vec<f64> = coherences
             .iter()
@@ -299,13 +298,12 @@ impl SpectralCoherenceExperiment {
         let r = crate::stats::pearson_correlation_f64(&trust_diffs, &coherences_band);
         let correlation = -r; // Negative: higher trust diff → lower coherence
 
-        // Approximate p-value (simplified)
-        let p_value = if n > 2.0 {
-            if correlation.abs() > 0.3 && n > 30.0 {
-                0.01
-            } else {
-                0.1
-            }
+        // Avoid dyadic C(N, 2) pseudoreplication: bound effective df by independent agents - 2
+        let p_value = if n_agents > 2 && !coherences.is_empty() {
+            let df = (n_agents as f64 - 2.0).max(1.0);
+            let denom = (1.0 - r.powi(2)).max(1e-12);
+            let t_stat = r.abs() * (df / denom).sqrt();
+            crate::stats::student_t_two_tailed_p_value(t_stat, df)
         } else {
             1.0
         };
@@ -341,10 +339,10 @@ impl Experiment for SpectralCoherenceExperiment {
         let bands = FrequencyBand::all();
 
         // Generate agents with varying trust
-        let agents: Vec<(usize, f64, HashMap<FrequencyBand, SpectralSignal>)> = (0..n_agents)
+        let agents: Vec<(usize, f64, BTreeMap<FrequencyBand, SpectralSignal>)> = (0..n_agents)
             .map(|i| {
                 let trust = rng.gen::<f64>();
-                let signals: HashMap<_, _> = bands
+                let signals: BTreeMap<_, _> = bands
                     .iter()
                     .map(|&band| (band, SpectralSignal::from_trust(trust, band, &mut rng)))
                     .collect();
@@ -359,7 +357,7 @@ impl Experiment for SpectralCoherenceExperiment {
                 let (_, trust_a, signals_a) = &agents[i];
                 let (_, trust_b, signals_b) = &agents[j];
 
-                let mut band_coherence = HashMap::new();
+                let mut band_coherence = BTreeMap::new();
                 for band in &bands {
                     let coh = self.calculate_coherence(&signals_a[band], &signals_b[band], *band);
                     band_coherence.insert(*band, coh);
@@ -383,7 +381,7 @@ impl Experiment for SpectralCoherenceExperiment {
         // Calculate trust-coherence correlations
         let correlations: Vec<_> = bands
             .iter()
-            .map(|&band| self.calculate_trust_coherence_correlation(&coherences, band)) // SIM-TRUST-001
+            .map(|&band| self.calculate_trust_coherence_correlation(&coherences, n_agents, band)) // SIM-TRUST-001
             .collect();
 
         // Validate

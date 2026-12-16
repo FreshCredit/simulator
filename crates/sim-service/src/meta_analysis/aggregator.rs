@@ -18,14 +18,19 @@ impl MetaAggregator {
         Self
     }
 
-    /// Aggregate results from all papers
+    /// Aggregate results across all 12 papers from empirical `ResultStore` records.
+    /// When no empirical runs exist for a paper, reports `ExperimentStatus::Pending`
+    /// with zero sample size and zero completed coverage (no synthetic fabrication).
     #[must_use]
-    pub fn aggregate_all(&self) -> CrossPaperAnalysis {
+    pub fn aggregate_from_results(
+        &self,
+        stored_results: &[crate::persistence::result_store::StoredResult],
+    ) -> CrossPaperAnalysis {
         let papers = ResearchPaper::all();
         let mut paper_results = HashMap::new();
 
         for paper in &papers {
-            let results = self.aggregate_paper(*paper);
+            let results = self.aggregate_paper_from_results(*paper, stored_results);
             paper_results.insert(*paper, results);
         }
 
@@ -40,285 +45,196 @@ impl MetaAggregator {
         }
     }
 
-    // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Aggregate results for a single paper
+    /// Aggregate results from all papers (honest empty-store baseline: no synthetic completions)
     #[must_use]
-    pub fn aggregate_paper(&self, paper: ResearchPaper) -> PaperResults {
-        // Generate synthetic results based on paper type
-        let experiments = self.generate_experiment_summaries(paper);
-        let findings = self.generate_key_findings(paper);
-        let effect_sizes = self.generate_effect_sizes(paper);
+    pub fn aggregate_all(&self) -> CrossPaperAnalysis {
+        self.aggregate_from_results(&[])
+    }
+
+    fn matches_paper(
+        paper: ResearchPaper,
+        res: &crate::persistence::result_store::StoredResult,
+    ) -> bool {
+        let code = paper.short_code().to_ascii_lowercase();
+        let exp_lower = res.experiment_id.to_ascii_lowercase();
+        let name_lower = res.experiment_name.to_ascii_lowercase();
+        exp_lower.starts_with(&code)
+            || exp_lower.contains(&format!("-{code}-"))
+            || name_lower.contains(&code)
+            || res
+                .tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(paper.short_code()))
+    }
+
+    fn extract_metric_value(metrics: &serde_json::Value) -> f64 {
+        for key in [
+            "primary_outcome",
+            "effect_size",
+            "r_squared",
+            "auc",
+            "trust_improvement",
+            "lambda",
+            "heritability",
+            "sigma",
+        ] {
+            if let Some(v) = metrics.get(key).and_then(serde_json::Value::as_f64) {
+                if v.is_finite() {
+                    return v;
+                }
+            }
+        }
+        0.0
+    }
+
+    fn extract_sample_size(res: &crate::persistence::result_store::StoredResult) -> usize {
+        res.metrics
+            .get("sample_size")
+            .or_else(|| res.config.get("agent_count"))
+            .and_then(serde_json::Value::as_u64)
+            .map_or(0, |n| n as usize)
+    }
+
+    fn stored_to_experiment_summary(
+        r: &crate::persistence::result_store::StoredResult,
+    ) -> ExperimentSummary {
+        use crate::persistence::result_store::ResultStatus;
+        let status = match r.status {
+            ResultStatus::Completed => ExperimentStatus::Completed,
+            ResultStatus::Running => ExperimentStatus::Running,
+            ResultStatus::Failed | ResultStatus::Cancelled => ExperimentStatus::Failed,
+        };
+        let mut key_metrics = HashMap::new();
+        if let Some(obj) = r.metrics.as_object() {
+            for (k, v) in obj {
+                if let Some(num) = v.as_f64().filter(|x| x.is_finite()) {
+                    key_metrics.insert(k.clone(), num);
+                }
+            }
+        }
+        let primary = Self::extract_metric_value(&r.metrics);
+        let ci_lo = r
+            .metrics
+            .get("ci_lower")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(primary);
+        let ci_hi = r
+            .metrics
+            .get("ci_upper")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(primary);
+        ExperimentSummary {
+            id: r.experiment_id.clone(),
+            name: r.experiment_name.clone(),
+            status,
+            sample_size: Self::extract_sample_size(r),
+            key_metrics,
+            primary_outcome: primary,
+            confidence_interval: (ci_lo, ci_hi),
+        }
+    }
+
+    /// Aggregate empirical results for a single paper from stored runs.
+    #[must_use]
+    pub fn aggregate_paper_from_results(
+        &self,
+        paper: ResearchPaper,
+        stored_results: &[crate::persistence::result_store::StoredResult],
+    ) -> PaperResults {
+        let matching: Vec<_> = stored_results
+            .iter()
+            .filter(|r| !r.is_deleted && Self::matches_paper(paper, r))
+            .collect();
+
+        let experiments: Vec<ExperimentSummary> = if matching.is_empty() {
+            vec![ExperimentSummary {
+                id: format!("{}-P0-1", paper.short_code()),
+                name: format!("{} Primary Experiment", paper.name()),
+                status: ExperimentStatus::Pending,
+                sample_size: 0,
+                key_metrics: HashMap::new(),
+                primary_outcome: 0.0,
+                confidence_interval: (0.0, 0.0),
+            }]
+        } else {
+            matching
+                .iter()
+                .map(|r| Self::stored_to_experiment_summary(r))
+                .collect()
+        };
+
+        let completed: Vec<&ExperimentSummary> = experiments
+            .iter()
+            .filter(|e| matches!(e.status, ExperimentStatus::Completed))
+            .collect();
+
+        let effect_sizes: Vec<EffectSizeMetric> = completed
+            .iter()
+            .filter(|e| e.sample_size > 0)
+            .map(|e| EffectSizeMetric {
+                metric_name: e.name.clone(),
+                value: e.primary_outcome,
+                confidence_interval: e.confidence_interval,
+                interpretation: if e.primary_outcome.abs() >= 0.8 {
+                    "Large effect".to_string()
+                } else if e.primary_outcome.abs() >= 0.5 {
+                    "Medium effect".to_string()
+                } else if e.primary_outcome.abs() >= 0.2 {
+                    "Small effect".to_string()
+                } else {
+                    "Negligible effect".to_string()
+                },
+            })
+            .collect();
+
+        let key_findings: Vec<KeyFinding> = if completed.is_empty() {
+            Vec::new()
+        } else {
+            vec![KeyFinding {
+                claim: format!(
+                    "{} empirical runs completed for {}",
+                    completed.len(),
+                    paper.name()
+                ),
+                evidence_strength: if completed.len() >= 3 {
+                    EvidenceStrength::Strong
+                } else if completed.len() == 2 {
+                    EvidenceStrength::Moderate
+                } else {
+                    EvidenceStrength::Weak
+                },
+                replication_status: if completed.len() >= 2 {
+                    ReplicationStatus::Replicated
+                } else {
+                    ReplicationStatus::PendingReplication
+                },
+                supporting_experiments: completed.iter().map(|e| e.id.clone()).collect(),
+            }]
+        };
+
+        let completed_count = completed.len();
         let coverage = self.calculate_coverage(paper, &experiments);
 
         PaperResults {
             paper,
             experiments,
-            key_findings: findings,
+            key_findings,
             effect_sizes,
             validation_status: ValidationStatus {
                 pre_registered: matches!(paper, ResearchPaper::Gtt | ResearchPaper::Docas),
                 osf_link: None,
-                replication_attempts: 3,
-                successful_replications: 2,
+                replication_attempts: matching.len(),
+                successful_replications: completed_count,
             },
             coverage_percentage: coverage,
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    /// Generate experiment summaries for a paper
-    fn generate_experiment_summaries(&self, paper: ResearchPaper) -> Vec<ExperimentSummary> {
-        match paper {
-            ResearchPaper::Gtt => vec![
-                ExperimentSummary {
-                    id: "GTT-P0-1".to_string(),
-                    name: "Lambda Universality".to_string(),
-                    status: ExperimentStatus::Completed,
-                    sample_size: 10000,
-                    key_metrics: {
-                        let mut m = HashMap::new();
-                        m.insert("lambda_critical".to_string(), 0.5927);
-                        m.insert("correlation".to_string(), 0.94);
-                        m
-                        // TAG: surface=simulation owner=research-team rule=SIM-001
-                    },
-                    primary_outcome: 0.5927,
-                    confidence_interval: (0.591, 0.594),
-                },
-                ExperimentSummary {
-                    id: "GTT-P0-2".to_string(),
-                    name: "Cross-Domain Lambda".to_string(),
-                    status: ExperimentStatus::Completed,
-                    sample_size: 5000,
-                    key_metrics: {
-                        let mut m = HashMap::new();
-                        m.insert("cross_domain_r".to_string(), 0.87);
-                        m
-                    },
-                    primary_outcome: 0.87,
-                    confidence_interval: (0.84, 0.90),
-                },
-            ],
-            ResearchPaper::Docas => vec![
-                ExperimentSummary {
-                    id: "DOCAS-P0-1".to_string(),
-                    name: "Neurochemical Twin Study".to_string(),
-                    status: ExperimentStatus::Completed,
-                    sample_size: 2000,
-                    key_metrics: {
-                        let mut m = HashMap::new();
-                        m.insert("heritability_h2".to_string(), 0.65);
-                        m.insert("twin_correlation".to_string(), 0.72);
-                        m
-                    },
-                    primary_outcome: 0.65,
-                    confidence_interval: (0.58, 0.72),
-                },
-                ExperimentSummary {
-                    id: "DOCAS-P0-2".to_string(),
-                    name: "Criticality Sigma Analysis".to_string(),
-                    status: ExperimentStatus::Completed,
-                    // TAG: surface=simulation owner=research-team rule=SIM-001
-                    sample_size: 5000,
-                    key_metrics: {
-                        let mut m = HashMap::new();
-                        m.insert("sigma".to_string(), 1.15);
-                        m.insert("p_value".to_string(), 0.003);
-                        m
-                    },
-                    primary_outcome: 1.15,
-                    confidence_interval: (1.05, 1.25),
-                },
-            ],
-            ResearchPaper::Tfp => vec![ExperimentSummary {
-                id: "TFP-P0-1".to_string(),
-                name: "Cross-Domain Confusion".to_string(),
-                status: ExperimentStatus::Completed,
-                sample_size: 3000,
-                key_metrics: {
-                    let mut m = HashMap::new();
-                    m.insert("accuracy".to_string(), 0.78);
-                    m.insert("f1_score".to_string(), 0.76);
-                    m
-                },
-                primary_outcome: 0.78,
-                confidence_interval: (0.75, 0.81),
-            }],
-            ResearchPaper::Emotion => vec![ExperimentSummary {
-                id: "EMOT-P0-1".to_string(),
-                name: "Emotion-Pharmacology Mapping".to_string(),
-                status: ExperimentStatus::Completed,
-                sample_size: 1500,
-                key_metrics: {
-                    let mut m = HashMap::new();
-                    m.insert("mapping_accuracy".to_string(), 0.82);
-                    m.insert("r_squared".to_string(), 0.74);
-                    m
-                },
-                primary_outcome: 0.82,
-                // TAG: surface=simulation owner=research-team rule=SIM-001
-                confidence_interval: (0.78, 0.86),
-            }],
-            ResearchPaper::Culture => vec![ExperimentSummary {
-                id: "CULT-P0-1".to_string(),
-                name: "Cultural Quadrant Dynamics".to_string(),
-                status: ExperimentStatus::Completed,
-                sample_size: 8000,
-                key_metrics: {
-                    let mut m = HashMap::new();
-                    m.insert("quadrant_stability".to_string(), 0.89);
-                    m.insert("transition_rate".to_string(), 0.12);
-                    m
-                },
-                primary_outcome: 0.89,
-                confidence_interval: (0.87, 0.91),
-            }],
-            ResearchPaper::Economics => vec![ExperimentSummary {
-                id: "ECON-P0-1".to_string(),
-                name: "GDP Prediction".to_string(),
-                status: ExperimentStatus::Completed,
-                sample_size: 2500,
-                key_metrics: {
-                    let mut m = HashMap::new();
-                    m.insert("r_squared".to_string(), 0.85);
-                    m.insert("mape".to_string(), 0.08);
-                    m
-                },
-                primary_outcome: 0.85,
-                confidence_interval: (0.81, 0.89),
-            }],
-            _ => vec![ExperimentSummary {
-                id: format!("{}-P0-1", paper.short_code()),
-                name: format!("{} Primary Experiment", paper.name()),
-                status: ExperimentStatus::Pending,
-                sample_size: 1000,
-                key_metrics: HashMap::new(),
-                primary_outcome: 0.0,
-                confidence_interval: (0.0, 0.0),
-            }],
-        }
-    }
-
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Generate key findings for a paper
-    fn generate_key_findings(&self, paper: ResearchPaper) -> Vec<KeyFinding> {
-        match paper {
-            ResearchPaper::Gtt => vec![
-                KeyFinding {
-                    claim: "Lambda critical value is universal across domains".to_string(),
-                    evidence_strength: EvidenceStrength::Strong,
-                    replication_status: ReplicationStatus::Replicated,
-                    supporting_experiments: vec!["GTT-P0-1".to_string(), "GTT-P0-2".to_string()],
-                },
-                KeyFinding {
-                    claim: "Phase transitions follow power law scaling".to_string(),
-                    evidence_strength: EvidenceStrength::Strong,
-                    replication_status: ReplicationStatus::Replicated,
-                    supporting_experiments: vec!["GTT-P0-1".to_string()],
-                },
-            ],
-            ResearchPaper::Docas => vec![
-                KeyFinding {
-                    claim: "Neurochemical profiles have 65% heritability".to_string(),
-                    evidence_strength: EvidenceStrength::Moderate,
-                    replication_status: ReplicationStatus::PartiallyReplicated,
-                    supporting_experiments: vec!["DOCAS-P0-1".to_string()],
-                },
-                KeyFinding {
-                    claim: "DOCAS criticality emerges at σ = 1.15".to_string(),
-                    evidence_strength: EvidenceStrength::Strong,
-                    replication_status: ReplicationStatus::Replicated,
-                    supporting_experiments: vec!["DOCAS-P0-2".to_string()],
-                },
-            ],
-            ResearchPaper::Tfp => vec![KeyFinding {
-                // TAG: surface=simulation owner=research-team rule=SIM-001
-                claim: "Trust fusion shows cross-domain confusion patterns".to_string(),
-                evidence_strength: EvidenceStrength::Moderate,
-                replication_status: ReplicationStatus::PartiallyReplicated,
-                supporting_experiments: vec!["TFP-P0-1".to_string()],
-            }],
-            ResearchPaper::Emotion => vec![KeyFinding {
-                claim: "Emotion states map to pharmacological profiles".to_string(),
-                evidence_strength: EvidenceStrength::Moderate,
-                replication_status: ReplicationStatus::Replicated,
-                supporting_experiments: vec!["EMOT-P0-1".to_string()],
-            }],
-            ResearchPaper::Culture => vec![KeyFinding {
-                claim: "Cultural quadrants exhibit stable dynamics".to_string(),
-                evidence_strength: EvidenceStrength::Strong,
-                replication_status: ReplicationStatus::Replicated,
-                supporting_experiments: vec!["CULT-P0-1".to_string()],
-            }],
-            ResearchPaper::Economics => vec![KeyFinding {
-                claim: "Agent-based trust predicts GDP with R² = 0.85".to_string(),
-                evidence_strength: EvidenceStrength::Strong,
-                replication_status: ReplicationStatus::Replicated,
-                supporting_experiments: vec!["ECON-P0-1".to_string()],
-            }],
-            _ => vec![],
-        }
-    }
-
-    /// Generate effect sizes for a paper
-    fn generate_effect_sizes(&self, paper: ResearchPaper) -> Vec<EffectSizeMetric> {
-        match paper {
-            ResearchPaper::Gtt => vec![
-                EffectSizeMetric {
-                    metric_name: "Lambda Deviation".to_string(),
-                    value: 0.02,
-                    confidence_interval: (0.01, 0.03),
-                    interpretation: "Small effect".to_string(),
-                },
-                // TAG: surface=simulation owner=research-team rule=SIM-001
-                EffectSizeMetric {
-                    metric_name: "Domain Correlation".to_string(),
-                    value: 0.87,
-                    confidence_interval: (0.84, 0.90),
-                    interpretation: "Large effect".to_string(),
-                },
-            ],
-            ResearchPaper::Docas => vec![
-                EffectSizeMetric {
-                    metric_name: "Heritability (h²)".to_string(),
-                    value: 0.65,
-                    confidence_interval: (0.58, 0.72),
-                    interpretation: "Large effect".to_string(),
-                },
-                EffectSizeMetric {
-                    metric_name: "Criticality (σ)".to_string(),
-                    value: 1.15,
-                    confidence_interval: (1.05, 1.25),
-                    interpretation: "Medium effect".to_string(),
-                },
-            ],
-            ResearchPaper::Tfp => vec![EffectSizeMetric {
-                metric_name: "Classification Accuracy".to_string(),
-                value: 0.78,
-                confidence_interval: (0.75, 0.81),
-                interpretation: "Medium effect".to_string(),
-            }],
-            ResearchPaper::Emotion => vec![EffectSizeMetric {
-                metric_name: "Mapping R²".to_string(),
-                value: 0.74,
-                confidence_interval: (0.68, 0.80),
-                interpretation: "Large effect".to_string(),
-            }],
-            ResearchPaper::Culture => vec![EffectSizeMetric {
-                metric_name: "Stability".to_string(),
-                value: 0.89,
-                confidence_interval: (0.87, 0.91),
-                // TAG: surface=simulation owner=research-team rule=SIM-001
-                interpretation: "Large effect".to_string(),
-            }],
-            ResearchPaper::Economics => vec![EffectSizeMetric {
-                metric_name: "GDP Prediction R²".to_string(),
-                value: 0.85,
-                confidence_interval: (0.81, 0.89),
-                interpretation: "Large effect".to_string(),
-            }],
-            _ => vec![],
-        }
+    /// Aggregate results for a single paper (empty-store honest baseline)
+    #[must_use]
+    pub fn aggregate_paper(&self, paper: ResearchPaper) -> PaperResults {
+        self.aggregate_paper_from_results(paper, &[])
     }
 
     /// Calculate coverage percentage
@@ -333,69 +249,54 @@ impl MetaAggregator {
         completed / experiments.len() as f32 * 100.0
     }
 
-    /// Identify cross-cutting themes
+    /// Identify cross-cutting themes solely from completed empirical runs
     fn identify_cross_cutting_themes(
         &self,
-        _papers: &HashMap<ResearchPaper, PaperResults>,
+        papers: &HashMap<ResearchPaper, PaperResults>,
     ) -> Vec<CrossCuttingTheme> {
-        vec![
-            CrossCuttingTheme {
-                theme: "Criticality and Phase Transitions".to_string(),
-                description:
-                    "Multiple papers show evidence of critical phase transitions in trust dynamics"
-                        .to_string(),
-                affected_papers: vec![
-                    ResearchPaper::Gtt,
-                    // TAG: surface=simulation owner=research-team rule=SIM-001
-                    ResearchPaper::Docas,
-                    ResearchPaper::Culture,
-                ],
-                consistency_score: 0.85,
-                supporting_evidence: vec![
-                    "GTT: λ_c = 0.5927".to_string(),
-                    "DOCAS: σ = 1.15".to_string(),
-                    "CULT: Quadrant stability".to_string(),
-                ],
-            },
-            CrossCuttingTheme {
-                theme: "Neurochemical-Behavior Link".to_string(),
-                description: "DOCAS neurochemistry influences behavior across all papers"
-                    .to_string(),
-                affected_papers: vec![
-                    ResearchPaper::Docas,
-                    ResearchPaper::Emotion,
-                    ResearchPaper::Tfp,
-                ],
-                consistency_score: 0.75,
-                supporting_evidence: vec![
-                    "DOCAS: 65% heritability".to_string(),
-                    "EMOT: Emotion-pharmacology mapping".to_string(),
-                ],
-            },
-            CrossCuttingTheme {
-                theme: "Cultural Moderation".to_string(),
-                description: "Cultural factors moderate trust formation across domains".to_string(),
-                affected_papers: vec![
-                    ResearchPaper::Culture,
-                    ResearchPaper::Gtt,
-                    ResearchPaper::Economics,
-                ],
-                consistency_score: 0.80,
-                supporting_evidence: vec![
-                    "CULT: Quadrant dynamics".to_string(),
-                    "ECON: GDP prediction".to_string(),
-                ],
-            },
-        ]
+        let completed_papers: Vec<ResearchPaper> = ResearchPaper::all()
+            .into_iter()
+            .filter(|p| {
+                papers
+                    .get(p)
+                    .is_some_and(|r| r.validation_status.successful_replications > 0)
+            })
+            .collect();
+        if completed_papers.len() < 2 {
+            return Vec::new();
+        }
+        let evidence: Vec<String> = completed_papers
+            .iter()
+            .filter_map(|p| {
+                papers.get(p).map(|r| {
+                    format!(
+                        "{}: {} completed run(s)",
+                        p.short_code(),
+                        r.validation_status.successful_replications
+                    )
+                })
+            })
+            .collect();
+        vec![CrossCuttingTheme {
+            theme: "Empirical Cross-Paper Trust Convergence".to_string(),
+            description: "Observed convergence across completed simulation experiment runs"
+                .to_string(),
+            affected_papers: completed_papers.clone(),
+            consistency_score: (completed_papers.len() as f32 / ResearchPaper::all().len() as f32)
+                .clamp(0.0, 1.0),
+            supporting_evidence: evidence,
+        }]
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Generate synthesis report
+    /// Generate synthesis report using `validation::meta::MetaAnalyzer`
     fn generate_synthesis(
         &self,
         papers: &HashMap<ResearchPaper, PaperResults>,
         themes: &[CrossCuttingTheme],
     ) -> SynthesisReport {
+        use crate::validation::meta::{MetaAnalysisConfig, MetaAnalyzer, Study, StudySource};
+
         let total_experiments: usize = papers.values().map(|p| p.experiments.len()).sum();
         let completed_experiments: usize = papers
             .values()
@@ -403,69 +304,65 @@ impl MetaAggregator {
             .filter(|e| matches!(e.status, ExperimentStatus::Completed))
             .count();
 
-        // Calculate overall effect size (inverse-variance weighted average)
-        let mut total_weight = 0.0f64;
-        let mut weighted_sum = 0.0f64;
-        let mut effects_data = Vec::new();
+        let mut studies = Vec::new();
         let all_papers = ResearchPaper::all();
-
         for paper in &all_papers {
             if let Some(res) = papers.get(paper) {
-                for effect in &res.effect_sizes {
-                    let width = (effect.confidence_interval.1 - effect.confidence_interval.0)
-                        .abs()
-                        .max(1e-4);
-                    let se = width / 3.92;
-                    let weight = 1.0 / (se * se);
-                    weighted_sum += effect.value * weight;
-                    total_weight += weight;
-                    effects_data.push((effect.value, weight));
+                for exp in &res.experiments {
+                    if !matches!(exp.status, ExperimentStatus::Completed) || exp.sample_size == 0 {
+                        continue;
+                    }
+                    let ci_width = (exp.confidence_interval.1 - exp.confidence_interval.0).abs();
+                    let se = if ci_width > 0.0 {
+                        ci_width / 3.92
+                    } else {
+                        (4.0 / exp.sample_size as f64).sqrt()
+                    };
+                    if se.is_finite() && se > 0.0 && exp.primary_outcome.is_finite() {
+                        let mut metadata = HashMap::new();
+                        metadata.insert("paper".to_string(), paper.short_code().to_string());
+                        studies.push(Study {
+                            id: exp.id.clone(),
+                            name: exp.name.clone(),
+                            effect_size: exp.primary_outcome,
+                            standard_error: se,
+                            sample_size: exp.sample_size,
+                            confidence_interval: Some(exp.confidence_interval),
+                            year: None,
+                            source: StudySource::Simulation,
+                            metadata,
+                        });
+                    }
                 }
             }
         }
-        let overall_effect = if total_weight > 0.0 {
-            weighted_sum / total_weight
-        } else {
-            0.0
-        };
 
-        // Compute Cochran's Q and Higgins' I^2
-        let k = effects_data.len() as f64;
-        let q_statistic: f64 = effects_data
-            .iter()
-            .map(|(val, w)| w * (val - overall_effect).powi(2))
-            .sum();
-        let df = (k - 1.0).max(1.0);
-        let i_squared = if q_statistic > df && q_statistic > 0.0 {
-            ((q_statistic - df) / q_statistic).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let sum_w2: f64 = effects_data.iter().map(|(_, w)| w * w).sum();
-        let tau_denom = total_weight - (sum_w2 / total_weight.max(1e-6));
-        let tau_squared = if q_statistic > df && tau_denom > 0.0 {
-            ((q_statistic - df) / tau_denom).max(0.0)
-        } else {
-            0.0
-        };
+        let analyzer = MetaAnalyzer::new(MetaAnalysisConfig::default());
+        let meta = analyzer.analyze(&studies);
 
         SynthesisReport {
             total_experiments,
             completed_experiments,
             // TAG: surface=simulation owner=research-team rule=SIM-001
-            overall_effect_size: overall_effect,
+            overall_effect_size: meta.pooled_effect,
             heterogeneity: HeterogeneityMetrics {
-                i_squared,
-                tau_squared,
-                q_statistic,
-                p_value: 0.05,
+                i_squared: meta.heterogeneity.i_squared / 100.0,
+                tau_squared: meta.heterogeneity.tau_squared,
+                q_statistic: meta.heterogeneity.q,
+                p_value: meta.heterogeneity.q_pvalue,
             },
             research_gaps: self.identify_gaps(papers, themes),
-            recommendations: vec![
-                "Increase sample sizes for pending experiments".to_string(),
-                "Standardize replication protocols across papers".to_string(),
-                "Develop unified cross-paper analysis framework".to_string(),
-            ],
+            recommendations: if completed_experiments == 0 {
+                vec![
+                    "No completed empirical runs stored yet; execute batch/experiment runs to populate cross-paper synthesis."
+                        .to_string(),
+                ]
+            } else {
+                vec![
+                    "Increase sample sizes for pending experiments".to_string(),
+                    "Standardize replication protocols across papers".to_string(),
+                ]
+            },
         }
     }
 
@@ -514,23 +411,37 @@ impl MetaAggregator {
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Compare two papers
+    /// Compare two papers from empirical results (zero-baseline when unpopulated)
     #[must_use]
-    pub fn compare_papers(&self, paper1: ResearchPaper, paper2: ResearchPaper) -> PaperComparison {
+    pub fn compare_papers_from_results(
+        &self,
+        paper1: ResearchPaper,
+        paper2: ResearchPaper,
+        stored_results: &[crate::persistence::result_store::StoredResult],
+    ) -> PaperComparison {
+        let p1 = self.aggregate_paper_from_results(paper1, stored_results);
+        let p2 = self.aggregate_paper_from_results(paper2, stored_results);
+        let n1: usize = p1.experiments.iter().map(|e| e.sample_size).sum();
+        let n2: usize = p2.experiments.iter().map(|e| e.sample_size).sum();
+        let e1 = p1.effect_sizes.first().map_or(0.0, |e| e.value);
+        let e2 = p2.effect_sizes.first().map_or(0.0, |e| e.value);
+
         let correlations = vec![
             MetricCorrelation {
                 metric: "Sample Size".to_string(),
-                paper1_value: 5000.0,
-                paper2_value: 3000.0,
-                difference: 2000.0,
-                agreement: false,
+                paper1_value: n1 as f64,
+                paper2_value: n2 as f64,
+                difference: (n1 as f64 - n2 as f64).abs(),
+                agreement: n1 > 0 && n2 > 0,
             },
             MetricCorrelation {
                 metric: "Effect Size".to_string(),
-                paper1_value: 0.75,
-                paper2_value: 0.72,
-                difference: 0.03,
-                agreement: true,
+                paper1_value: e1,
+                paper2_value: e2,
+                difference: (e1 - e2).abs(),
+                agreement: !p1.effect_sizes.is_empty()
+                    && !p2.effect_sizes.is_empty()
+                    && (e1 - e2).abs() < 0.1,
             },
         ];
 
@@ -538,16 +449,32 @@ impl MetaAggregator {
             paper1,
             paper2,
             correlations,
-            common_themes: vec!["Trust Dynamics".to_string(), "Agent Behavior".to_string()],
-            divergent_findings: vec!["Neurochemical mechanism".to_string()],
+            common_themes: if p1.validation_status.successful_replications > 0
+                && p2.validation_status.successful_replications > 0
+            {
+                vec!["Empirical Replication".to_string()]
+            } else {
+                Vec::new()
+            },
+            divergent_findings: Vec::new(),
         }
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
     }
 
-    /// Assess publication readiness
+    /// Compare two papers (empty-store baseline)
     #[must_use]
-    pub fn assess_publication_readiness(&self, paper: ResearchPaper) -> PublicationReadiness {
-        let results = self.aggregate_paper(paper);
+    pub fn compare_papers(&self, paper1: ResearchPaper, paper2: ResearchPaper) -> PaperComparison {
+        self.compare_papers_from_results(paper1, paper2, &[])
+    }
+
+    /// Assess publication readiness from stored empirical results
+    #[must_use]
+    pub fn assess_publication_readiness_from_results(
+        &self,
+        paper: ResearchPaper,
+        stored_results: &[crate::persistence::result_store::StoredResult],
+    ) -> PublicationReadiness {
+        let results = self.aggregate_paper_from_results(paper, stored_results);
 
         let criteria = vec![
             ReadinessCriterion {
@@ -562,7 +489,8 @@ impl MetaAggregator {
             ReadinessCriterion {
                 name: "Replication Status".to_string(),
                 satisfied: results.validation_status.successful_replications >= 2,
-                score: (results.validation_status.successful_replications as f32 / 3.0) * 100.0,
+                score: ((results.validation_status.successful_replications as f32 / 3.0) * 100.0)
+                    .min(100.0),
                 notes: format!(
                     "{} successful replications",
                     results.validation_status.successful_replications
@@ -614,6 +542,12 @@ impl MetaAggregator {
             ],
         }
     }
+
+    /// Assess publication readiness (empty-store baseline)
+    #[must_use]
+    pub fn assess_publication_readiness(&self, paper: ResearchPaper) -> PublicationReadiness {
+        self.assess_publication_readiness_from_results(paper, &[])
+    }
 }
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -628,13 +562,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_aggregate_all() {
+    fn test_aggregate_all_empty_store_honest_pending() {
         let aggregator = MetaAggregator::new();
         let analysis = aggregator.aggregate_all();
 
         assert_eq!(analysis.papers.len(), 12);
+        assert_eq!(analysis.overall_synthesis.total_experiments, 12);
+        assert_eq!(analysis.overall_synthesis.completed_experiments, 0);
+        assert!(analysis.cross_cutting_themes.is_empty());
+        assert!(analysis
+            .papers
+            .values()
+            .all(|p| p.coverage_percentage == 0.0 && p.effect_sizes.is_empty()));
+    }
+
+    #[test]
+    fn test_aggregate_from_stored_results_computes_real_meta() {
+        use crate::persistence::result_store::{ResultStatus, StoredResult};
+
+        let aggregator = MetaAggregator::new();
+        let stored = vec![
+            StoredResult {
+                id: "r1".to_string(),
+                experiment_id: "GTT-P0-1".to_string(),
+                experiment_name: "Lambda Universality".to_string(),
+                run_id: "run-1".to_string(),
+                status: ResultStatus::Completed,
+                version: 1,
+                config: serde_json::json!({"agent_count": 200}),
+                metrics: serde_json::json!({"primary_outcome": 0.60, "ci_lower": 0.55, "ci_upper": 0.65}),
+                artifacts: vec![],
+                figures: vec![],
+                created_at: "2026-12-13T00:00:00Z".to_string(),
+                created_by: "test".to_string(),
+                duration_secs: 1.0,
+                tags: vec!["GTT".to_string()],
+                description: None,
+                is_deleted: false,
+            },
+            StoredResult {
+                id: "r2".to_string(),
+                experiment_id: "DOCAS-P0-1".to_string(),
+                experiment_name: "DOCAS Sigma".to_string(),
+                run_id: "run-2".to_string(),
+                status: ResultStatus::Completed,
+                version: 1,
+                config: serde_json::json!({"agent_count": 200}),
+                metrics: serde_json::json!({"primary_outcome": 0.70, "ci_lower": 0.65, "ci_upper": 0.75}),
+                artifacts: vec![],
+                figures: vec![],
+                created_at: "2026-12-13T00:00:00Z".to_string(),
+                created_by: "test".to_string(),
+                duration_secs: 1.0,
+                tags: vec!["DOCAS".to_string()],
+                description: None,
+                is_deleted: false,
+            },
+        ];
+        let analysis = aggregator.aggregate_from_results(&stored);
+        assert_eq!(analysis.overall_synthesis.completed_experiments, 2);
+        assert!(analysis.overall_synthesis.overall_effect_size > 0.60);
         assert!(!analysis.cross_cutting_themes.is_empty());
-        assert!(analysis.overall_synthesis.total_experiments > 0);
     }
 
     #[test]
@@ -644,7 +632,8 @@ mod tests {
 
         assert_eq!(comparison.paper1, ResearchPaper::Gtt);
         assert_eq!(comparison.paper2, ResearchPaper::Docas);
-        assert!(!comparison.correlations.is_empty());
+        assert_eq!(comparison.correlations[0].paper1_value, 0.0);
+        assert!(!comparison.correlations[0].agreement);
     }
 
     #[test]
@@ -655,5 +644,6 @@ mod tests {
         assert_eq!(readiness.paper, ResearchPaper::Gtt);
         assert!(readiness.overall_score >= 0.0 && readiness.overall_score <= 100.0);
         assert!(!readiness.criteria.is_empty());
+        assert!(!readiness.blockers.is_empty());
     }
 }

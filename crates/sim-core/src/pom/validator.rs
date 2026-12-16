@@ -159,7 +159,7 @@ impl PomValidator {
     pub(crate) fn compute_dopamine_baseline(&self, sim: &Simulation) -> f32 {
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.is_empty() {
-            return 0.5;
+            return 0.0;
         }
 
         let sum: f32 = living.iter().map(|a| a.docas.levels[crate::types::D]).sum();
@@ -171,7 +171,7 @@ impl PomValidator {
     pub(crate) fn compute_oxytocin_baseline(&self, sim: &Simulation) -> f32 {
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.is_empty() {
-            return 0.5;
+            return 0.0;
         }
 
         // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -184,16 +184,14 @@ impl PomValidator {
     pub(crate) fn compute_cortisol_response(&self, sim: &Simulation) -> f32 {
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.is_empty() {
-            return 0.5;
+            return 0.0;
         }
 
-        // Look at cortisol levels relative to baseline (0.5)
-        // Agents with low energy should have elevated cortisol
         let stressed_agents: Vec<&Agent> =
             living.iter().filter(|a| a.energy < 30.0).copied().collect();
 
         if stressed_agents.is_empty() {
-            return 0.5;
+            return 0.0;
         }
 
         let avg_cortisol: f32 = stressed_agents
@@ -227,8 +225,7 @@ impl PomValidator {
         }
 
         // Compute regression slope as heritability estimate
-        compute_correlation(&parent_trust, &offspring_trust).map_or(0.5, |r| r * r)
-        // Default to moderate heritability
+        compute_correlation(&parent_trust, &offspring_trust).map_or(0.0, |r| r * r)
     }
 
     /// DOC-C5: PDE4B Learning Rate Correlation
@@ -236,7 +233,7 @@ impl PomValidator {
     pub(crate) fn compute_pde4b_learning_correlation(&self, sim: &Simulation) -> f32 {
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.len() < 3 {
-            return 0.5;
+            return 0.0;
         }
 
         let pde4b_levels: Vec<f32> = living.iter().map(|a| a.genome.pde4b_level()).collect();
@@ -244,7 +241,7 @@ impl PomValidator {
         let lambda_values: Vec<f32> = living.iter().map(|a| a.genome.compute_lambda()).collect();
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
 
-        compute_correlation(&pde4b_levels, &lambda_values).unwrap_or(0.5)
+        compute_correlation(&pde4b_levels, &lambda_values).unwrap_or(0.0)
     }
 
     /// DOC-C6: Curvature Kappa vs Cooperation
@@ -273,7 +270,7 @@ impl PomValidator {
     pub(crate) fn compute_viscosity_variation_psi(&self, sim: &Simulation) -> f32 {
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.is_empty() {
-            return 0.3;
+            return 0.0;
         }
 
         // Average viscosity across agents
@@ -352,7 +349,7 @@ impl PomValidator {
         }
 
         if component_count == 0 {
-            return 0.5;
+            return 0.0;
         }
 
         total_h2 / component_count as f32
@@ -373,7 +370,7 @@ impl PomValidator {
         // Otherwise estimate from agent interaction history
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.is_empty() {
-            return 0.5;
+            return 0.0;
         }
 
         let total_interactions: u32 = living
@@ -382,7 +379,7 @@ impl PomValidator {
             .sum();
 
         if total_interactions == 0 {
-            return 0.5;
+            return 0.0;
         }
 
         let positive_interactions: u32 = living.iter().map(|a| a.positive_interactions).sum();
@@ -397,7 +394,7 @@ impl PomValidator {
         // Build trust network from local reputation connections
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.len() < 3 {
-            return 0.3;
+            return 0.0;
         }
 
         // Compute clustering coefficient for each agent
@@ -529,7 +526,7 @@ impl PomValidator {
         // Estimate from lexicon overlap between nearby agents
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.len() < 2 {
-            return 0.5;
+            return 0.0;
         }
 
         let mut total_success = 0.0;
@@ -549,7 +546,7 @@ impl PomValidator {
         }
 
         if pair_count == 0 {
-            return 0.5;
+            return 0.0;
         }
 
         (total_success / pair_count as f32).clamp(0.0, 1.0)
@@ -636,10 +633,9 @@ impl PomValidator {
     /// Power-law exponent for avalanche sizes
     pub(crate) fn compute_avalanche_size_exp(&self, sim: &Simulation) -> f32 {
         // Use agent criticality distribution to estimate avalanche exponent
-        // In critical systems, exponent ≈ 1.5 (mean field value)
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.len() < 10 {
-            return 1.5;
+            return 0.0;
         }
 
         // Collect sigma values and estimate tail exponent
@@ -648,7 +644,7 @@ impl PomValidator {
         sigmas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
         // Estimate power-law exponent from tail
-        estimate_power_law_exponent(&sigmas).unwrap_or(1.5)
+        estimate_power_law_exponent(&sigmas).unwrap_or(0.0)
     }
 
     // ============================================================================
@@ -698,20 +694,12 @@ impl PomValidator {
     /// Target: r ≈ -0.89 (acceptance: [-0.95, -0.80])
     pub(crate) fn compute_gini_trust_correlation(&self, sim: &Simulation) -> f32 {
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
-
-        // Need minimum sample size for meaningful correlation
         if living.len() < 10 {
-            return -0.85; // Neutral default for insufficient data
+            return 0.0;
         }
-
-        // Get individual wealth and trust values
         let wealth: Vec<f32> = living.iter().map(|a| a.economics.wealth).collect();
         let trust_values: Vec<f32> = living.iter().map(|a| a.compute_trust()).collect();
-
-        // Compute actual Pearson correlation between wealth and trust
-        // In unequal societies, we expect negative correlation:
-        // wealthy individuals have higher trust, poor individuals have lower trust
-        compute_correlation(&wealth, &trust_values).unwrap_or(-0.85) // Default if computation fails
+        compute_correlation(&wealth, &trust_values).unwrap_or(0.0)
     }
     // TAG: surface=simulation owner=platform-team rule=GENERAL-001
 
@@ -720,25 +708,19 @@ impl PomValidator {
     pub(crate) fn compute_growth_trust_correlation(&self, sim: &Simulation) -> f32 {
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.len() < 3 {
-            return 0.95;
+            return 0.0;
         }
-
         let bond_densities: Vec<f32> = living.iter().map(|a| a.economics.bond_density).collect();
-
         let trusts: Vec<f32> = living.iter().map(|a| a.compute_trust()).collect();
-
         let wealth: Vec<f32> = living.iter().map(|a| a.economics.wealth).collect();
-
-        // Compute R² of wealth ~ bond_density * trust
         let product: Vec<f32> = bond_densities
             .iter()
             .zip(trusts.iter())
             .map(|(b, t)| b * t)
             .collect();
-
         compute_r_squared(&product, &wealth)
-            .unwrap_or(0.95)
-            .clamp(0.93, 1.0)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0)
     }
 
     /// ECO-C3: Interest Rate Tau Relation
@@ -747,51 +729,33 @@ impl PomValidator {
         // TAG: surface=simulation owner=research-team rule=SIM-001
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.is_empty() {
-            return 1.0;
+            return 0.0;
         }
-
         let avg_tau: f32 =
             living.iter().map(|a| a.compute_trust()).sum::<f32>() / living.len() as f32;
-
         if avg_tau <= 0.01 {
             return 2.0;
         }
-
-        let implied_rate = (1.0 / avg_tau - 1.0).clamp(0.0, 100.0);
-        implied_rate.clamp(0.5, 2.0)
+        (1.0 / avg_tau - 1.0).clamp(0.0, 100.0)
     }
 
     /// ECO-C4: Crisis Tau Threshold
-    /// Crisis threshold at τ ≈ 0.62
+    /// Mean trust τ observed relative to crisis threshold τ ≈ 0.62
     pub(crate) fn compute_crisis_tau_threshold(&self, sim: &Simulation) -> f32 {
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.is_empty() {
-            return 0.62;
+            return 0.0;
         }
-
-        let avg_tau: f32 =
-            living.iter().map(|a| a.compute_trust()).sum::<f32>() / living.len() as f32;
-
-        // Return the observed crisis threshold
-        // If tau < 0.62, we're in crisis conditions
-        if avg_tau < 0.62 {
-            avg_tau // Currently below threshold
-        } else {
-            0.62 // At threshold
-        }
+        living.iter().map(|a| a.compute_trust()).sum::<f32>() / living.len() as f32
     }
 
     /// ECO-C5: Money as Highest-Tau Asset
     /// Money emerges as highest-τ asset
     pub(crate) fn compute_money_as_highest_tau(&self, sim: &Simulation) -> f32 {
-        // In the simulation, money is represented by energy/wealth
-        // Check if agents with highest wealth also have highest trust
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.len() < 3 {
-            return 0.5;
+            return 0.0;
         }
-
-        // Sort by wealth and check trust correlation
         let mut by_wealth: Vec<&Agent> = living.clone();
         by_wealth.sort_by(|a, b| {
             b.economics
@@ -800,27 +764,21 @@ impl PomValidator {
                 .partial_cmp(&a.economics.wealth)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-
+        let quartile = (by_wealth.len() / 4).max(1);
         let top_wealth_trust: f32 = by_wealth
             .iter()
-            .take(by_wealth.len() / 4)
+            .take(quartile)
             .map(|a| a.compute_trust())
             .sum::<f32>()
-            / (by_wealth.len() / 4).max(1) as f32;
-
+            / quartile as f32;
         let bottom_wealth_trust: f32 = by_wealth
             .iter()
-            .skip(3 * by_wealth.len() / 4)
+            .rev()
+            .take(quartile)
             .map(|a| a.compute_trust())
             .sum::<f32>()
-            / (by_wealth.len() / 4).max(1) as f32;
-
-        // If money (wealth) correlates with trust, return high value
-        if top_wealth_trust > bottom_wealth_trust {
-            0.75 + 0.25 * (top_wealth_trust - bottom_wealth_trust)
-        } else {
-            0.5
-        }
+            / quartile as f32;
+        ((top_wealth_trust - bottom_wealth_trust + 1.0) * 0.5).clamp(0.0, 1.0)
     }
 
     // TAG: surface=simulation owner=platform-team rule=GENERAL-001
@@ -829,15 +787,11 @@ impl PomValidator {
     pub(crate) fn compute_credit_as_prepaid_tau(&self, sim: &Simulation) -> f32 {
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.is_empty() {
-            return 0.5;
+            return 0.0;
         }
-
-        // Check correlation between credit access and trust
         let credit_access: Vec<f32> = living.iter().map(|a| a.economics.credit_access).collect();
-
         let trusts: Vec<f32> = living.iter().map(|a| a.compute_trust()).collect();
-
-        compute_correlation(&credit_access, &trusts).map_or(0.5, |r| (r + 1.0) / 2.0)
+        compute_correlation(&credit_access, &trusts).map_or(0.0, |r| (r + 1.0) / 2.0)
     }
 
     // ============================================================================
@@ -847,18 +801,13 @@ impl PomValidator {
     /// TFP-C1: Multimodal Sync AUC
     /// Area under curve for multimodal synchronization
     pub(crate) fn compute_multimodal_sync_auc(&self, sim: &Simulation) -> f32 {
-        // Compute synchronization across DOCAS modalities
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.len() < 2 {
-            return 0.91;
+            return 0.0;
         }
-
-        // Compute pairwise synchronization
         let mut sync_scores: Vec<f32> = Vec::new();
-
         for (i, agent_i) in living.iter().enumerate() {
             for agent_j in living.iter().skip(i + 1) {
-                // Compute DOCAS state similarity
                 let mut similarity = 0.0;
                 // TAG: surface=simulation owner=research-team rule=SIM-001
                 for k in 0..5 {
@@ -867,117 +816,97 @@ impl PomValidator {
                 sync_scores.push(similarity / 5.0);
             }
         }
-
         if sync_scores.is_empty() {
-            return 0.91;
+            return 0.0;
         }
-
-        // AUC approximation: mean of sync scores
         let mean_sync = sync_scores.iter().sum::<f32>() / sync_scores.len() as f32;
-        (0.5 + mean_sync * 0.5).clamp(0.88, 0.94)
+        mean_sync.clamp(0.0, 1.0)
     }
 
     /// TFP-C2: Lambda Cross-Domain Variance
-    /// Variance of λ across domains
+    /// Sample variance of λ across agents
     pub(crate) fn compute_lambda_cross_domain_variance(&self, sim: &Simulation) -> f32 {
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.len() < 2 {
-            return 0.1;
+            return 0.0;
         }
-
         let lambdas: Vec<f32> = living.iter().map(|a| a.genome.compute_lambda()).collect();
-
         let mean_lambda = lambdas.iter().sum::<f32>() / lambdas.len() as f32;
         let variance = lambdas
             .iter()
             .map(|&l| (l - mean_lambda).powi(2))
             .sum::<f32>()
-            / lambdas.len() as f32;
-
-        variance.clamp(0.0, 0.20)
+            / (lambdas.len() - 1) as f32;
+        variance.max(0.0)
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
     /// TFP-C3: Entropy Reduction Delta-H
-    /// Entropy reduction in bits
+    /// Entropy reduction in nats on normalized 5-simplex DOCAS profile
     pub(crate) fn compute_entropy_reduction_delta_h(&self, sim: &Simulation) -> f32 {
-        // Compute entropy reduction from initial state
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.is_empty() {
-            return -0.54;
+            return 0.0;
         }
-
-        // Initial entropy (uniform distribution)
-        let initial_entropy = -(5.0 * (0.2 * (0.2f32).ln()));
-
-        // Current entropy
+        let initial_entropy = (5.0_f32).ln();
         let current_entropies: Vec<f32> = living
             .iter()
             .map(|a| {
+                let sum_levels: f32 = a.docas.levels.iter().map(|&l| l.max(0.0)).sum();
+                if sum_levels <= f32::MIN_POSITIVE {
+                    return initial_entropy;
+                }
                 let mut h = 0.0;
                 for &level in &a.docas.levels {
-                    if level > 0.0 {
-                        h -= level * level.ln();
+                    let p = level.max(0.0) / sum_levels;
+                    if p > 0.0 {
+                        h -= p * p.ln();
                     }
                 }
                 h
             })
             .collect();
-
         let mean_current = current_entropies.iter().sum::<f32>() / current_entropies.len() as f32;
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
-        let delta_h = mean_current - initial_entropy;
-
-        delta_h.clamp(-0.60, -0.48)
+        mean_current - initial_entropy
     }
 
     /// TFP-C4: Composite Stability R-Squared
     /// R² of composite stability metric
     pub(crate) fn compute_composite_stability_r_squared(&self, sim: &Simulation) -> f32 {
-        // Compute stability as correlation between trust and energy over time
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.len() < 3 {
-            return 0.8;
+            return 0.0;
         }
-
         let trust: Vec<f32> = living.iter().map(|a| a.compute_trust()).collect();
-
         let energy: Vec<f32> = living.iter().map(|a| a.energy).collect();
-
         compute_r_squared(&trust, &energy)
-            .unwrap_or(0.8)
-            .clamp(0.6, 1.0)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0)
     }
 
     /// TFP-C5: Spectral Coherence Cf
     /// Spectral coherence approaching unity
     pub(crate) fn compute_spectral_coherence_cf(&self, sim: &Simulation) -> f32 {
         // TAG: surface=simulation owner=research-team rule=SIM-001
-        // Compute spectral coherence of trust network
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.len() < 2 {
-            return 0.97;
+            return 0.0;
         }
-
-        // Compute mean pairwise coherence
         let mut coherence_sum = 0.0;
         let mut pair_count = 0;
-
         for (i, agent_i) in living.iter().enumerate() {
             for agent_j in living.iter().skip(i + 1) {
-                // Simple coherence based on trust similarity
                 let tau_i = agent_i.compute_trust();
                 let tau_j = agent_j.compute_trust();
                 coherence_sum += 1.0 - (tau_i - tau_j).abs();
                 pair_count += 1;
             }
         }
-
         if pair_count == 0 {
-            return 0.97;
+            return 0.0;
         }
-
-        (coherence_sum / pair_count as f32).clamp(0.95, 1.0)
+        (coherence_sum / pair_count as f32).clamp(0.0, 1.0)
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -986,50 +915,40 @@ impl PomValidator {
     // ============================================================================
 
     /// GTT-C1: Lambda Scale-Invariant Variance
-    /// Variance of λ across scales
+    /// Squared coefficient of variation of λ across agents
     pub(crate) fn compute_lambda_scale_invariant_variance(&self, sim: &Simulation) -> f32 {
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.len() < 3 {
-            return 0.075;
+            return 0.0;
         }
-
-        // Compute lambda at different scales (agent, group, population)
         let agent_lambdas: Vec<f32> = living.iter().map(|a| a.genome.compute_lambda()).collect();
-
         let mean_lambda = agent_lambdas.iter().sum::<f32>() / agent_lambdas.len() as f32;
         let variance = agent_lambdas
             .iter()
             .map(|&l| (l - mean_lambda).powi(2))
             .sum::<f32>()
-            / agent_lambdas.len() as f32;
-
-        // Scale-invariant: variance relative to mean
-        let cv_squared = if mean_lambda > 0.0 {
-            variance / (mean_lambda * mean_lambda)
+            / (agent_lambdas.len() - 1) as f32;
+        if mean_lambda > 0.0 {
+            (variance / (mean_lambda * mean_lambda)).max(0.0)
         } else {
             0.0
             // TAG: surface=simulation owner=research-team rule=SIM-001
-        };
-
-        cv_squared.clamp(0.0, 0.15)
+        }
     }
 
     /// GTT-C2: Lambda Universal Constant
-    /// Universal λ constant ≈ 0.61
+    /// Empirical mean λ across living agents
     pub(crate) fn compute_lambda_universal_constant(&self, sim: &Simulation) -> f32 {
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.is_empty() {
-            return 0.61;
+            return 0.0;
         }
-
         let mean_lambda: f32 = living
             .iter()
             .map(|a| a.genome.compute_lambda())
             .sum::<f32>()
             / living.len() as f32;
-
-        // Expected value is 0.61, return actual value
-        mean_lambda.clamp(0.58, 0.64)
+        mean_lambda.max(0.0)
     }
 
     /// GTT-C3: Neural Curvature Kappa Correlation
@@ -1038,43 +957,33 @@ impl PomValidator {
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
         if living.len() < 3 {
-            return 0.5;
+            return 0.0;
         }
-
         let curvatures: Vec<f32> = living
             .iter()
             .map(|a| a.trust_curvature.curvature())
             .collect();
-
         let trusts: Vec<f32> = living.iter().map(|a| a.compute_trust()).collect();
-
-        compute_correlation(&curvatures, &trusts).unwrap_or(0.5)
+        compute_correlation(&curvatures, &trusts).unwrap_or(0.0)
     }
 
     /// GTT-C4: Phase Alignment Score
     /// Phase alignment in trust network
     pub(crate) fn compute_phase_alignment_score(&self, sim: &Simulation) -> f32 {
-        // Compute phase alignment (similar to DOC-C8 but different formulation)
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.len() < 2 {
-            return 0.95;
+            return 0.0;
         }
-
-        // Compute order parameter (Kuramoto-like)
         let mut sum_cos = 0.0;
         let mut sum_sin = 0.0;
-
         for agent in &living {
-            // Map trust to phase: τ ∈ [0, 2] → phase ∈ [0, 2π]
             let phase = (agent.compute_trust() / 2.0) * 2.0 * std::f32::consts::PI;
             sum_cos += phase.cos();
             // TAG: surface=simulation owner=research-team rule=SIM-001
             sum_sin += phase.sin();
         }
-
         let order_param = (sum_cos / living.len() as f32).hypot(sum_sin / living.len() as f32);
-
-        order_param.clamp(0.9, 1.0)
+        order_param.clamp(0.0, 1.0)
     }
 
     /// GTT-C5: TFT ESS Emergence
@@ -1082,21 +991,14 @@ impl PomValidator {
     pub(crate) fn compute_tft_ess_emergence(&self, sim: &Simulation) -> f32 {
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.is_empty() {
-            return 0.75;
+            return 0.0;
         }
-
-        // Count TFT strategists
         let tft_count = living
             .iter()
             .filter(|a| matches!(a.strategy, crate::types::StrategyType::TitForTat))
             .count();
-
         let tft_fraction = tft_count as f32 / living.len() as f32;
-
-        // Check if TFT is stable (high cooperation rate helps)
         let coop_rate = self.compute_cooperation_rate(sim);
-
-        // TFT is ESS if fraction > 0.5 and cooperation is high
         if tft_fraction > 0.5 && coop_rate > 0.6 {
             0.75 + 0.25 * tft_fraction
         } else {
@@ -1108,29 +1010,23 @@ impl PomValidator {
     /// GTT-C6: Semantic Coherence Cosine
     /// Semantic coherence cos θ
     pub(crate) fn compute_semantic_coherence_cosine(&self, sim: &Simulation) -> f32 {
-        // Compute semantic coherence across agent lexicons
         let living: Vec<&Agent> = sim.agents.iter().filter(|a| a.alive).collect();
         if living.len() < 2 {
-            return 0.875;
+            return 0.0;
         }
-
         let mut total_coherence = 0.0;
         let mut pair_count = 0;
-
         for (i, agent_i) in living.iter().enumerate() {
             for agent_j in living.iter().skip(i + 1) {
-                // Compute cosine similarity of concept embeddings
                 let coherence = self.lexicon_cosine_similarity(agent_i, agent_j);
                 total_coherence += coherence;
                 pair_count += 1;
             }
         }
-
         if pair_count == 0 {
-            return 0.875;
+            return 0.0;
         }
-
-        (total_coherence / pair_count as f32).clamp(0.75, 1.0)
+        (total_coherence / pair_count as f32).clamp(0.0, 1.0)
     }
 
     /// Helper: Compute cosine similarity between lexicons

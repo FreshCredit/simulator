@@ -98,6 +98,14 @@ pub struct PopulationState {
     pub avg_payoff: f64,
 }
 
+const ALL_STRATEGIES: [Strategy; 5] = [
+    Strategy::Cooperator,
+    Strategy::Defector,
+    Strategy::TitForTat,
+    Strategy::GrimTrigger,
+    Strategy::TrustBased,
+];
+
 // TAG: surface=simulation owner=research-team rule=SIM-001
 impl EvolutionaryDynamicsExperiment {
     /// Calculate average payoff for each strategy
@@ -107,14 +115,16 @@ impl EvolutionaryDynamicsExperiment {
     ) -> std::collections::HashMap<Strategy, f64> {
         let mut fitness = std::collections::HashMap::new();
 
-        for (&strat, &freq) in frequencies {
+        for &strat in &ALL_STRATEGIES {
+            let freq = frequencies.get(&strat).copied().unwrap_or(0.0);
             if freq < 0.001 {
                 fitness.insert(strat, 0.0);
                 continue;
             }
 
             let mut payoff = 0.0;
-            for (&other, &other_freq) in frequencies {
+            for &other in &ALL_STRATEGIES {
+                let other_freq = frequencies.get(&other).copied().unwrap_or(0.0);
                 payoff += strat.payoff_against(other) * other_freq;
             }
             fitness.insert(strat, payoff);
@@ -131,23 +141,26 @@ impl EvolutionaryDynamicsExperiment {
     ) -> std::collections::HashMap<Strategy, f64> {
         let fitness = self.calculate_fitness(frequencies);
 
-        // Average fitness
-        let avg_fitness: f64 = frequencies
+        // Average fitness (canonical strategy order for bitwise-identical summation)
+        let avg_fitness: f64 = ALL_STRATEGIES
             .iter()
-            // TAG: surface=simulation owner=platform-team rule=GENERAL-001
-            .map(|(s, f)| fitness.get(s).unwrap_or(&0.0) * f)
+            .map(|s| fitness.get(s).unwrap_or(&0.0) * frequencies.get(s).copied().unwrap_or(0.0))
             .sum();
 
         // Replicator equation: dx_i/dt = x_i * (f_i - avg_f)
         let mut new_freq = std::collections::HashMap::new();
-        for (&strat, &freq) in frequencies {
+        for &strat in &ALL_STRATEGIES {
+            let freq = frequencies.get(&strat).copied().unwrap_or(0.0);
             let fit = fitness.get(&strat).unwrap_or(&0.0);
             let change = freq * (fit - avg_fitness) * dt;
             new_freq.insert(strat, (freq + change).max(0.0));
         }
 
-        // Normalize
-        let total: f64 = new_freq.values().sum();
+        // Normalize in canonical strategy order
+        let total: f64 = ALL_STRATEGIES
+            .iter()
+            .map(|s| new_freq.get(s).copied().unwrap_or(0.0))
+            .sum();
         if total > 0.0 {
             new_freq = new_freq.into_iter().map(|(k, v)| (k, v / total)).collect();
         }

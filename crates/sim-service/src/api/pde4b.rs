@@ -153,6 +153,8 @@ pub struct LambdaStats {
 pub struct Pde4bState {
     /// config
     pub config: Arc<RwLock<Pde4bConfig>>,
+    /// Optional handle to live simulation state for empirical population lambda moments
+    pub live_state: Option<crate::live::LiveSimulationState>,
 }
 
 impl Pde4bState {
@@ -161,6 +163,16 @@ impl Pde4bState {
     pub fn new() -> Self {
         Self {
             config: Arc::new(RwLock::new(Pde4bConfig::default())),
+            live_state: None,
+        }
+    }
+
+    #[must_use]
+    /// Construct PDE4B state bound to live simulation frames
+    pub fn with_live_state(live_state: crate::live::LiveSimulationState) -> Self {
+        Self {
+            config: Arc::new(RwLock::new(Pde4bConfig::default())),
+            live_state: Some(live_state),
         }
     }
 }
@@ -251,6 +263,40 @@ pub async fn get_lambda_stats(State(state): State<Pde4bState>) -> impl IntoRespo
     let config = state.config.read().await.clone();
     let lambda_stats = config.lambda_stats();
 
+    let empirical_population = state.live_state.as_ref().and_then(|live| {
+        let frame = live.current_frame.read().clone()?;
+        let lambdas: Vec<f64> = frame
+            .agents
+            .iter()
+            .filter(|a| a.alive)
+            .map(|a| {
+                let mean_gain = a.genome_gains.iter().copied().sum::<f32>() as f64 / 5.0;
+                config.calculate_lambda((1.0 - mean_gain.clamp(0.0, 1.0)).clamp(0.0, 1.0))
+            })
+            .filter(|v| v.is_finite())
+            .collect();
+        if lambdas.is_empty() {
+            return None;
+        }
+        let n = lambdas.len() as f64;
+        let mean = lambdas.iter().sum::<f64>() / n;
+        let var = if lambdas.len() > 1 {
+            lambdas.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)
+        } else {
+            0.0
+        };
+        let min = lambdas.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = lambdas.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        Some(serde_json::json!({
+            "tick": frame.tick,
+            "alive_agents": lambdas.len(),
+            "mean": mean,
+            "std_dev": var.sqrt(),
+            "min": min,
+            "max": max,
+        }))
+    });
+
     info!(
         "Retrieved lambda statistics for variance={}",
         config.variance
@@ -267,6 +313,7 @@ pub async fn get_lambda_stats(State(state): State<Pde4bState>) -> impl IntoRespo
             "max": lambda_stats.max,
             "range": lambda_stats.range,
         },
+        "empirical_population": empirical_population,
         "formula": "λ = 0.61 × (1.5 - 0.5 × pde4b_level)",
     }))
 }
@@ -379,5 +426,64 @@ mod tests {
 
         let high = Pde4bConfig::from_variance("high").unwrap();
         assert_eq!(high.range(), (0.20, 0.80));
+    }
+
+    #[tokio::test]
+    async fn test_get_lambda_stats_includes_live_empirical_population() {
+        let live = crate::live::LiveSimulationState::with_default_channel();
+        *live.current_frame.write() = Some(crate::live::SimulationFrame {
+            tick: 12,
+            agents: vec![crate::live::AgentSnapshot {
+                agent_id: 1,
+                x: 1.0,
+                y: 2.0,
+                z: 0.0,
+                energy: 50.0,
+                docas: [0.5; 5],
+                genome_gains: [0.4, 0.5, 0.6, 0.5, 0.5],
+                alive: true,
+                has_verified_id: false,
+                has_identity: false,
+                group_id: None,
+                age: 12,
+                sex: sim_core::Sex::Male,
+                tau: 0.6,
+                reputation: 0.5,
+                generation: 0,
+                parent1_id: None,
+                parent2_id: None,
+                children_count: 0,
+                grandchildren_count: 0,
+                last_dx: 0.0,
+                last_dy: 0.0,
+                lexicon: None,
+                biomarkers: None,
+                financial: None,
+            }],
+            stats: crate::live::FrameStats {
+                total_agents: 1,
+                alive_agents: 1,
+                verified_agents: 0,
+                groups: 0,
+            },
+            trust_edges: vec![],
+            resources: None,
+            weather: None,
+            terrain: None,
+            game_events: vec![],
+            encounter_events: vec![],
+            status: None,
+            max_ticks: None,
+            grid_dimensions: None,
+            v4_telemetry: None,
+        });
+        let st = Pde4bState::with_live_state(live);
+        let resp = axum::response::IntoResponse::into_response(get_lambda_stats(State(st)).await);
+        let bytes = axum::body::to_bytes(resp.into_body(), 65_536)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["empirical_population"]["tick"], 12);
+        assert_eq!(body["empirical_population"]["alive_agents"], 1);
     }
 }

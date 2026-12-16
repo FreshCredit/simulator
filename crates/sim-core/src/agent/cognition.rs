@@ -482,11 +482,25 @@ impl Agent {
     /// This should be called periodically to sync psi fields with
     /// the current cross-domain trust state
     pub fn update_psi_from_alignment(&mut self, psi_trust: &crate::cross_domain::CrossDomainTrust) {
-        // Map domain scores to psi fields
+        // Map domain scores to distinct psi channels
         self.psi_bio = psi_trust.domain_scores[crate::cross_domain::DOMAIN_DOCAS];
-        self.psi_fin = psi_trust.domain_scores[crate::cross_domain::DOMAIN_DOCAS];
+        self.psi_fin = psi_trust.domain_scores[crate::cross_domain::DOMAIN_EMOTION];
         self.psi_ling = psi_trust.domain_scores[crate::cross_domain::DOMAIN_LANGUAGE];
         self.psi_trust = psi_trust.psi_trust;
+    }
+
+    /// Recompute multi-channel cross-domain trust (`Ψ_trust = 0.35·bio + 0.45·fin + 0.20·ling`)
+    /// from distinct biological, financial, and linguistic agent state streams.
+    pub fn refresh_cross_domain_psi(&mut self) {
+        let bio = self.docas.compute_tau().clamp(0.0, 1.0);
+        let fin = (0.5 * self.economics.market_trust_score
+            + 0.5 * (1.0 - self.economics.default_probability))
+            .clamp(0.0, 1.0);
+        let ling = self.trust_in_meaning.clamp(0.0, 1.0);
+        self.psi_bio = bio;
+        self.psi_fin = fin;
+        self.psi_ling = ling;
+        self.psi_trust = (0.35 * bio + 0.45 * fin + 0.20 * ling).clamp(0.0, 1.0);
     }
 
     // === Philosophy-Based Decision Methods (τ_φ Integration) ===

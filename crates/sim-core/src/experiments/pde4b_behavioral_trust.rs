@@ -14,6 +14,7 @@
 
 use crate::experiments::{Experiment, ExperimentConfig, ExperimentResult};
 use anyhow::Result;
+use rand::Rng;
 use serde_json::json;
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -72,7 +73,7 @@ pub struct PDE4BBehavioralTrust;
 
 impl PDE4BBehavioralTrust {
     /// Simulate participant population
-    fn generate_population(&self, n: usize) -> Vec<Participant> {
+    fn generate_population(&self, n: usize, rng: &mut impl Rng) -> Vec<Participant> {
         // Population genotype frequencies (Hardy-Weinberg)
         // p^2 + 2pq + q^2 = 1, with risk allele freq q = 0.3
         let q = 0.3; // Risk allele frequency
@@ -83,10 +84,10 @@ impl PDE4BBehavioralTrust {
 
         (0..n)
             .map(|id| {
-                let rand: f64 = rand::random();
-                let genotype = if rand < freq_cc {
+                let draw: f64 = rng.gen();
+                let genotype = if draw < freq_cc {
                     PDE4BGenotype::CC
-                } else if rand < freq_cc + freq_ct {
+                } else if draw < freq_cc + freq_ct {
                     PDE4BGenotype::CT
                 } else {
                     PDE4BGenotype::TT
@@ -95,35 +96,38 @@ impl PDE4BBehavioralTrust {
 
                 // Simulate behavioral trust with noise
                 let base_trust = genotype.predicted_trust();
-                let noise = (rand::random::<f64>() - 0.5) * 0.2;
+                let noise = (rng.gen::<f64>() - 0.5) * 0.2;
                 let behavioral_trust = (base_trust + noise).clamp(0.0, 1.0);
 
                 Participant {
                     id,
                     genotype,
                     behavioral_trust,
-                    stated_trust: base_trust + (rand::random::<f64>() - 0.5) * 0.1,
+                    stated_trust: base_trust + (rng.gen::<f64>() - 0.5) * 0.1,
                 }
             })
             .collect()
     }
 
-    /// Calculate Cohen's d
+    /// Calculate Cohen's d with Bessel-corrected sample variances and sample-size weighted pooling
     fn cohens_d(&self, group1: &[f64], group2: &[f64]) -> f64 {
-        if group1.is_empty() || group2.is_empty() {
+        let n1 = group1.len();
+        let n2 = group2.len();
+        if n1 < 2 || n2 < 2 {
             return 0.0;
         }
 
-        let mean1 = group1.iter().sum::<f64>() / group1.len() as f64;
-        let mean2 = group2.iter().sum::<f64>() / group2.len() as f64;
+        let mean1 = group1.iter().sum::<f64>() / n1 as f64;
+        let mean2 = group2.iter().sum::<f64>() / n2 as f64;
 
         // TAG: surface=simulation owner=research-team rule=SIM-001
-        let var1 = group1.iter().map(|x| (x - mean1).powi(2)).sum::<f64>() / group1.len() as f64;
-        let var2 = group2.iter().map(|x| (x - mean2).powi(2)).sum::<f64>() / group2.len() as f64;
+        let ss1: f64 = group1.iter().map(|x| (x - mean1).powi(2)).sum();
+        let ss2: f64 = group2.iter().map(|x| (x - mean2).powi(2)).sum();
+        let df = (n1 + n2 - 2) as f64;
+        let pooled_var = (ss1 + ss2) / df;
+        let pooled_std = pooled_var.sqrt();
 
-        let pooled_std = ((var1 + var2) / 2.0).sqrt();
-
-        if pooled_std == 0.0 {
+        if pooled_std <= f64::MIN_POSITIVE || !pooled_std.is_finite() {
             0.0
         } else {
             (mean1 - mean2) / pooled_std
@@ -151,7 +155,8 @@ impl Experiment for PDE4BBehavioralTrust {
     }
 
     fn run(&self, config: &ExperimentConfig) -> Result<ExperimentResult> {
-        let participants = self.generate_population(config.n_agents);
+        let mut rng = config.rng();
+        let participants = self.generate_population(config.n_agents, &mut rng);
 
         // Extract data by genotype
         let cc_group: Vec<&Participant> = participants
@@ -168,13 +173,17 @@ impl Experiment for PDE4BBehavioralTrust {
             .collect();
 
         // TAG: surface=simulation owner=research-team rule=SIM-001
-        // Calculate means
-        let cc_mean =
-            cc_group.iter().map(|p| p.behavioral_trust).sum::<f64>() / cc_group.len() as f64;
-        let ct_mean =
-            ct_group.iter().map(|p| p.behavioral_trust).sum::<f64>() / ct_group.len() as f64;
-        let tt_mean =
-            tt_group.iter().map(|p| p.behavioral_trust).sum::<f64>() / tt_group.len() as f64;
+        // Calculate means (guard empty genotype cohorts against 0/0 NaN)
+        let safe_mean = |group: &[&Participant]| -> f64 {
+            if group.is_empty() {
+                0.0
+            } else {
+                group.iter().map(|p| p.behavioral_trust).sum::<f64>() / group.len() as f64
+            }
+        };
+        let cc_mean = safe_mean(&cc_group);
+        let ct_mean = safe_mean(&ct_group);
+        let tt_mean = safe_mean(&tt_group);
 
         // Calculate correlations
         let risk_scores: Vec<f64> = participants
@@ -252,7 +261,8 @@ mod tests {
     #[test]
     fn test_population_generation() {
         let exp = PDE4BBehavioralTrust;
-        let pop = exp.generate_population(1000);
+        let mut rng = ExperimentConfig::quick().rng();
+        let pop = exp.generate_population(1000, &mut rng);
 
         assert_eq!(pop.len(), 1000);
 
@@ -270,5 +280,12 @@ mod tests {
 
         let d = exp.cohens_d(&group1, &group2);
         assert!(d > 2.0); // Large effect
+
+        // Imbalanced cohorts (n1=2, n2=5) must use weighted pooled variance with Bessel df = n1 + n2 - 2 = 5
+        let g_small = vec![1.0, 3.0]; // mean=2, ss=2
+        let g_large = vec![0.0, 0.0, 0.0, 0.0, 0.0]; // mean=0, ss=0
+        let d_imb = exp.cohens_d(&g_small, &g_large);
+        let expected = 2.0 / (2.0_f64 / 5.0).sqrt();
+        assert!((d_imb - expected).abs() < 1e-12);
     }
 }

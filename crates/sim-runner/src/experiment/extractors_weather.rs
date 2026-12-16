@@ -31,10 +31,10 @@ impl ExperimentRunner {
         let p_base = eval_base.decile_uptake_rates.iter().sum::<f32>() / 10.0;
         let p_heatwave = eval_heatwave.decile_uptake_rates.iter().sum::<f32>() / 10.0;
         let p_shielded = eval_shielded.decile_uptake_rates.iter().sum::<f32>() / 10.0;
-        let rr_heatwave = if p_base > f32::EPSILON {
-            p_heatwave / p_base
+        let rr_heatwave = if kappas.is_empty() || p_base <= f32::EPSILON {
+            0.0
         } else {
-            1.0
+            p_heatwave / p_base
         };
         let shield_reduction = p_heatwave - p_shielded;
         let delta_c1 = (p_heatwave - p_base).max(0.0);

@@ -19,12 +19,7 @@ impl ForestPlot {
     /// Generate forest plot data from meta-analysis result
     #[must_use]
     pub fn generate(&self, result: &MetaAnalysisResult) -> ForestPlotData {
-        let z_critical = match result.config.confidence_level {
-            c if c >= 0.99 => 2.576,
-            c if c >= 0.95 => 1.96,
-            c if c >= 0.90 => 1.645,
-            _ => 1.96,
-        };
+        let z_critical = super::dist::z_critical(result.config.confidence_level);
 
         // Individual studies
         let studies: Vec<ForestStudy> = result
@@ -170,6 +165,16 @@ mod tests {
         assert_eq!(data.studies.len(), 3);
         assert!(data.pooled_effect.effect_size > 0.0);
         assert_eq!(data.model, "RandomEffects");
+
+        let mut custom = create_test_meta_result();
+        custom.config.confidence_level = 0.80;
+        let data_80 = plot.generate(&custom);
+        let hw_80 = data_80.studies[0].ci_upper - data_80.studies[0].effect_size;
+        let expected_hw_80 = super::super::dist::z_critical(0.80) * 0.1;
+        assert!(
+            (hw_80 - expected_hw_80).abs() < 1e-9,
+            "expected half-width {expected_hw_80}, got {hw_80}"
+        );
     }
 
     #[test]

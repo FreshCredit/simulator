@@ -136,12 +136,12 @@ pub struct SpeedResponse {
 /// POST /api/live/speed - Set simulation speed
 /// Phase 1: UI speed control without affecting simulation logic
 pub async fn set_speed(axum::Json(request): axum::Json<SpeedRequest>) -> axum::Json<SpeedResponse> {
-    // Clamp factor to valid range (0.5x to 5.0x per Master Directive Part 4)
-    let factor = request.factor.clamp(0.5, 5.0);
+    // Sanitize factor to valid finite range (0.5x to 5.0x per Master Directive Part 4)
+    let factor = sanitize_f32(Some(request.factor), 1.0, 0.5, 5.0);
 
     // Convert factor to delay: 100ms / factor
     // factor 0.5 -> 200ms (slower), factor 2.0 -> 50ms (faster)
-    let delay_ms = (100.0 / factor) as u64;
+    let delay_ms = (100.0 / factor).round().max(1.0) as u64;
 
     set_tick_delay(delay_ms);
 
@@ -150,7 +150,7 @@ pub async fn set_speed(axum::Json(request): axum::Json<SpeedRequest>) -> axum::J
 
 /// GET /api/live/speed - Get current simulation speed
 pub async fn get_speed() -> axum::Json<SpeedResponse> {
-    let delay_ms = get_tick_delay();
+    let delay_ms = get_tick_delay().max(1);
     let factor = 100.0 / delay_ms as f32;
 
     axum::Json(SpeedResponse { factor, delay_ms })
@@ -1141,5 +1141,16 @@ mod tests {
         assert_eq!(params.music_metric_hierarchy_tau, Some(0.50));
         assert_eq!(params.language_drift_rate_factor, Some(10.0));
         assert_eq!(params.language_coherence_threshold, Some(0.0));
+    }
+
+    #[tokio::test]
+    async fn test_set_speed_sanitizes_nan_and_bounds() {
+        let nan_resp = set_speed(axum::Json(SpeedRequest { factor: f32::NAN }))
+            .await
+            .0;
+        assert_eq!(nan_resp.factor, 1.0);
+        assert_eq!(nan_resp.delay_ms, 100);
+        let cur = get_speed().await.0;
+        assert!(cur.factor.is_finite() && cur.delay_ms >= 20);
     }
 }

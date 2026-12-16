@@ -14,12 +14,12 @@
 use crate::experiments::{Experiment, ExperimentConfig, ExperimentResult};
 use anyhow::Result;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
 
 /// Music preference domain enum
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MusicDomain {
     /// Classical
     Classical,
@@ -361,8 +361,8 @@ impl MusicAucClaim {
     }
 
     /// Calculate per-genre AUC
-    fn calculate_genre_aucs(&self, data: &[MusicTrustData]) -> HashMap<String, f64> {
-        let mut genre_scores: HashMap<MusicDomain, (Vec<f64>, Vec<f64>)> = HashMap::new();
+    fn calculate_genre_aucs(&self, data: &[MusicTrustData]) -> BTreeMap<String, f64> {
+        let mut genre_scores: BTreeMap<MusicDomain, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
 
         for d in data {
             let entry = genre_scores.entry(d.preferred_genre).or_default();

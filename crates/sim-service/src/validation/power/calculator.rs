@@ -47,7 +47,7 @@ impl PowerCalculator {
                 self.correlation_power(n, effect_size, alpha, config.one_tailed)
             }
             StatisticalTest::ChiSquare => {
-                let total_n = (n_per_group * config.num_groups.max(1)) as f64;
+                let total_n = (n_per_group * config.effective_group_count()) as f64;
                 let df = config.num_groups.saturating_sub(1).max(1);
                 self.chi_square_power(total_n, effect_size, df, alpha)
             }
@@ -59,7 +59,7 @@ impl PowerCalculator {
         };
 
         let power_level = PowerLevel::from_power(power);
-        let total_n = n_per_group * config.num_groups;
+        let total_n = n_per_group.saturating_mul(config.effective_group_count());
 
         let recommendations =
             self.generate_recommendations(power, config.target_power, n_per_group);

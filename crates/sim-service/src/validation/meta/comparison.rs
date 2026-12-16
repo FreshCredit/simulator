@@ -1,7 +1,7 @@
 // TAG: surface=simulation owner=research-team rule=SIM-001
 //! Simulation vs empirical meta-analysis concordance comparison
 
-use super::dist::{normal_cdf, z_critical};
+use super::dist::{normal_cdf, student_t_quantile, z_critical};
 use super::types::*;
 
 #[inline]
@@ -41,10 +41,14 @@ fn check_prediction_interval(
     if let Some((pi_lower, pi_upper)) = sim_meta.prediction_interval {
         emp_effect >= pi_lower && emp_effect <= pi_upper
     } else {
-        let z_crit = z_critical(confidence_level);
+        let crit = if sim_meta.heterogeneity.tau > 0.0 {
+            student_t_quantile(0.5 + confidence_level / 2.0, 1.0)
+        } else {
+            z_critical(confidence_level)
+        };
         let pi_se = sim_meta.pooled_se.hypot(sim_meta.heterogeneity.tau);
-        let pi_lower = sim_meta.pooled_effect - z_crit * pi_se;
-        let pi_upper = sim_meta.pooled_effect + z_crit * pi_se;
+        let pi_lower = sim_meta.pooled_effect - crit * pi_se;
+        let pi_upper = sim_meta.pooled_effect + crit * pi_se;
         emp_effect >= pi_lower && emp_effect <= pi_upper
     }
 }

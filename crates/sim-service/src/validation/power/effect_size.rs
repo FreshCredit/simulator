@@ -68,8 +68,8 @@ impl EffectSize for CohenD {
                 0.0
             }
         } else {
-            let sd1 = data.group1_std.unwrap_or(1.0);
-            let sd2 = data.group2_std.unwrap_or(1.0);
+            let sd1 = data.group1_std.unwrap_or(0.0);
+            let sd2 = data.group2_std.unwrap_or(0.0);
             if !sd1.is_finite() || sd1 <= 0.0 || !sd2.is_finite() || sd2 <= 0.0 {
                 0.0
             } else if data.n1.is_none() && data.n2.is_none() {
@@ -155,7 +155,7 @@ impl EffectSize for GlassDelta {
     fn calculate(&self, data: &EffectSizeData) -> f64 {
         let mean1 = data.group1_mean.unwrap_or(0.0);
         let mean2 = data.group2_mean.unwrap_or(0.0);
-        let control_sd = data.group2_std.unwrap_or(1.0);
+        let control_sd = data.group2_std.unwrap_or(0.0);
 
         if control_sd <= 0.0 || !control_sd.is_finite() {
             0.0
@@ -858,5 +858,13 @@ mod tests {
             EffectSizeConverter::convert(0.5, EffectSizeType::CohensD, EffectSizeType::CohensD),
             0.5
         );
+
+        let missing_sd = EffectSizeData {
+            group1_mean: Some(100.0),
+            group2_mean: Some(90.0),
+            ..Default::default()
+        };
+        assert_eq!(CohenD.calculate(&missing_sd), 0.0);
+        assert_eq!(GlassDelta.calculate(&missing_sd), 0.0);
     }
 }

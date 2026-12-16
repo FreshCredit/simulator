@@ -86,12 +86,21 @@ impl BatchRunner {
         let output_dir = self.setup_output_dir(run_index)?;
         let mut metrics_writer = self.create_metrics_writer(&output_dir)?;
         let mut tick_metrics_vec: Vec<TickMetrics> = Vec::new();
+        let mut tick_trusts: Vec<f64> = Vec::new();
 
         // P10-R4: bounded — exits when sim.tick reaches max_ticks or the agent population empties.
         while sim.tick < self.config.simulation.max_ticks && !sim.agents.is_empty() {
             sim.step();
             let tick_metrics = self.compute_tick_metrics(&sim);
             tick_metrics_vec.push(tick_metrics.clone());
+            let alive_trusts: Vec<f64> = sim
+                .agents
+                .iter()
+                .filter(|a| a.alive)
+                .map(|a| f64::from(a.compute_trust()))
+                .filter(|v| v.is_finite())
+                .collect();
+            tick_trusts.push(mean(&alive_trusts));
 
             if let Some(ref mut writer) = metrics_writer {
                 writer
@@ -110,7 +119,7 @@ impl BatchRunner {
         }
 
         self.write_manifest(&output_dir, seed)?;
-        self.build_run_result(&sim, run_index, &tick_metrics_vec)
+        self.build_run_result(&sim, run_index, &tick_metrics_vec, &tick_trusts)
     }
 
     fn create_simulation(&self, seed: u64) -> Simulation {
@@ -118,6 +127,7 @@ impl BatchRunner {
         let mut sim_config = SimulationConfig {
             seed,
             max_ticks: self.config.simulation.max_ticks,
+            verification_mode: self.config.simulation.verification_mode,
             environment: EnvironmentConfig {
                 width: self.config.simulation.grid_width,
                 height: self.config.simulation.grid_height,
@@ -308,8 +318,34 @@ impl BatchRunner {
         sim: &Simulation,
         run_index: usize,
         tick_metrics_vec: &[TickMetrics],
+        tick_trusts: &[f64],
     ) -> Result<RunResult, BatchError> {
         let final_metrics = tick_metrics_vec.last().cloned();
+        let anchor_cost: f64 = sim
+            .protocol
+            .anchored_claims
+            .values()
+            .map(|c| f64::from(c.anchor_cost))
+            .sum();
+        let verify_records: Vec<&sim_core::protocol::VerificationResult> = sim
+            .protocol
+            .verification_history
+            .values()
+            .flat_map(|v| v.iter())
+            .collect();
+        let verify_cost: f64 = verify_records
+            .iter()
+            .map(|r| f64::from(r.verify_cost))
+            .sum();
+        let verification_latency = if verify_records.is_empty() {
+            0.0
+        } else {
+            verify_records
+                .iter()
+                .map(|r| f64::from(r.latency_ticks))
+                .sum::<f64>()
+                / verify_records.len() as f64
+        };
         Ok(RunResult {
             seed: sim.config.seed,
             run_index,
@@ -323,6 +359,11 @@ impl BatchRunner {
                     .map(|m| m.avg_docas_magnitude)
                     .collect::<Vec<_>>(),
             ),
+            avg_trust: mean(tick_trusts),
+            final_cooperation_rate: final_metrics.as_ref().map_or(0.0, |m| m.cooperation_rate),
+            total_verifications: sim.protocol.total_verifications,
+            verification_cost: anchor_cost + verify_cost,
+            verification_latency,
             verification_rate: final_metrics.as_ref().map_or(0.0, |m| m.verification_rate),
         })
     }
@@ -379,11 +420,21 @@ impl BatchRunner {
         let ginis: Vec<f64> = results.iter().map(|r| r.final_gini).collect();
         let branching_ratios: Vec<f64> = results.iter().map(|r| r.final_branching_ratio).collect();
         let docas_mags: Vec<f64> = results.iter().map(|r| r.avg_docas_magnitude).collect();
+        let trusts: Vec<f64> = results.iter().map(|r| r.avg_trust).collect();
+        let coop_rates: Vec<f64> = results.iter().map(|r| r.final_cooperation_rate).collect();
+        let verif_counts: Vec<f64> = results
+            .iter()
+            .map(|r| r.total_verifications as f64)
+            .collect();
+        let verif_costs: Vec<f64> = results.iter().map(|r| r.verification_cost).collect();
+        let verif_latencies: Vec<f64> = results.iter().map(|r| r.verification_latency).collect();
+        let verif_rates: Vec<f64> = results.iter().map(|r| r.verification_rate).collect();
         let agent_counts: Vec<f64> = results.iter().map(|r| r.final_agent_count as f64).collect();
 
         let (gini_mean, gini_ci_low, gini_ci_high) = mean_with_ci(&ginis);
         let (br_mean, br_ci_low, br_ci_high) = mean_with_ci(&branching_ratios);
         let (docas_mean, docas_ci_low, docas_ci_high) = mean_with_ci(&docas_mags);
+        let (trust_mean, trust_ci_low, trust_ci_high) = mean_with_ci(&trusts);
 
         BatchResult {
             run_count: results.len() as u32,
@@ -395,6 +446,13 @@ impl BatchRunner {
             branching_ratio_ci: (br_ci_low, br_ci_high),
             docas_magnitude_mean: docas_mean,
             docas_magnitude_ci: (docas_ci_low, docas_ci_high),
+            trust_mean,
+            trust_ci: (trust_ci_low, trust_ci_high),
+            cooperation_rate_mean: mean(&coop_rates),
+            total_verifications_mean: mean(&verif_counts),
+            verification_cost_mean: mean(&verif_costs),
+            verification_latency_mean: mean(&verif_latencies),
+            verification_success_rate: mean(&verif_rates),
             mean_final_agents: mean(&agent_counts),
             std_final_agents: std_dev(&agent_counts),
             individual_results: results.to_vec(),
@@ -420,6 +478,16 @@ pub struct RunResult {
     pub final_branching_ratio: f64,
     /// Average DOCAS magnitude across the run
     pub avg_docas_magnitude: f64,
+    /// Mean signed population trust tau = (D + O + S) / (1 + C + A) across the run
+    pub avg_trust: f64,
+    /// Final cooperation rate across living agents
+    pub final_cooperation_rate: f64,
+    /// Total verification operations recorded in protocol state
+    pub total_verifications: u64,
+    /// Cumulative anchor + verification cost recorded in protocol state
+    pub verification_cost: f64,
+    /// Mean verification latency (ticks) recorded in protocol state
+    pub verification_latency: f64,
     /// Fraction of claims that passed verification
     pub verification_rate: f64,
 }
@@ -445,6 +513,20 @@ pub struct BatchResult {
     pub docas_magnitude_mean: f64,
     /// 95% confidence interval for DOCAS magnitude
     pub docas_magnitude_ci: (f64, f64),
+    /// Mean signed trust tau across runs
+    pub trust_mean: f64,
+    /// 95% confidence interval for signed trust tau
+    pub trust_ci: (f64, f64),
+    /// Mean cooperation rate across runs
+    pub cooperation_rate_mean: f64,
+    /// Mean protocol verification count across runs
+    pub total_verifications_mean: f64,
+    /// Mean total protocol cost across runs
+    pub verification_cost_mean: f64,
+    /// Mean protocol verification latency across runs
+    pub verification_latency_mean: f64,
+    /// Mean protocol verification success rate across runs
+    pub verification_success_rate: f64,
     /// Mean final agent count across runs
     pub mean_final_agents: f64,
     /// Standard deviation of final agent count
