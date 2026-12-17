@@ -53,7 +53,11 @@ impl ConstantProductAMM {
 
     /// Create with custom initial price
     pub fn new_with_price(initial_liquidity: f64, initial_price: f64) -> Self {
-        let p = initial_price.clamp(0.001, 0.999);
+        let p = if initial_price.is_finite() {
+            initial_price.clamp(0.001, 0.999)
+        } else {
+            0.5
+        };
         let l = if initial_liquidity.is_finite() && initial_liquidity > 0.0 {
             initial_liquidity
         } else {
@@ -77,7 +81,7 @@ impl ConstantProductAMM {
     /// Get implied probability from reserves
     fn implied_probability(&self) -> f64 {
         let total = self.yes_reserve + self.no_reserve;
-        if total <= 1e-12 {
+        if !total.is_finite() || total <= 1e-12 || !self.no_reserve.is_finite() {
             0.5
         } else {
             (self.no_reserve / total).clamp(0.001, 0.999)
@@ -177,6 +181,10 @@ impl LMSR {
 
     /// Cost function C(q) = b * log(exp(q_yes/b) + exp(q_no/b)) using Log-Sum-Exp
     fn cost(&self) -> f64 {
+        if !self.b.is_finite() || self.b <= 0.0 || !self.q_yes.is_finite() || !self.q_no.is_finite()
+        {
+            return 0.0;
+        }
         let b = self.b.max(1e-10);
         let m = self.q_yes.max(self.q_no) / b;
         let exp_yes = (self.q_yes / b - m).exp();
@@ -186,6 +194,10 @@ impl LMSR {
 
     /// Price of outcome p_yes = 1 / (1 + exp((q_no - q_yes) / b))
     fn price(&self, yes: bool) -> f64 {
+        if !self.b.is_finite() || self.b <= 0.0 || !self.q_yes.is_finite() || !self.q_no.is_finite()
+        {
+            return 0.5;
+        }
         let b = self.b.max(1e-10);
         let diff = (self.q_no - self.q_yes) / b;
         let p_yes = if diff >= 700.0 {
@@ -205,6 +217,9 @@ impl LMSR {
 
     /// Cost to buy shares
     fn cost_to_buy(&self, yes_shares: f64, no_shares: f64) -> f64 {
+        if !yes_shares.is_finite() || !no_shares.is_finite() {
+            return 0.0;
+        }
         let new_state = LMSR {
             q_yes: self.q_yes + yes_shares,
             q_no: self.q_no + no_shares,
@@ -319,4 +334,16 @@ fn test_cpmm_custom_price_ratio_and_reserves() {
     let (yes, no) = amm.reserves();
     assert!((yes + no - 1000.0).abs() < 1e-6);
     assert!((amm.current_price() - 0.7).abs() < 1e-6);
+}
+
+#[test]
+fn test_amm_nan_and_non_positive_inputs_stay_finite() {
+    let cpmm = ConstantProductAMM::new_with_price(f64::NAN, f64::NAN);
+    assert!(cpmm.current_price().is_finite());
+    assert!((cpmm.current_price() - 0.5).abs() < 1e-12);
+
+    let lmsr = LMSR::new(f64::NAN);
+    assert!(lmsr.current_price().is_finite());
+    assert!(lmsr.cost().is_finite());
+    assert_eq!(lmsr.cost_to_buy(f64::NAN, 1.0), 0.0);
 }

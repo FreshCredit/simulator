@@ -97,19 +97,25 @@ impl MembershipInferenceAttack {
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Compute entropy from probability distribution
+    /// Compute entropy from probability distribution using exact Shannon limit 0 * ln(0) = 0.
     #[must_use]
     pub fn compute_entropy(&self, probs: &[f32]) -> f32 {
-        let sum: f32 = probs.iter().map(|&p| p.max(0.0)).sum();
-        if sum <= 1e-12 {
+        if probs.is_empty() || probs.iter().any(|p| !p.is_finite()) {
             return 0.0;
         }
-        let mut ent = 0.0f32;
-        for &p in probs {
-            let p_norm = (p.max(0.0) / sum).clamp(1e-12, 1.0);
-            ent -= p_norm * p_norm.ln();
+        let sum: f64 = probs.iter().map(|&p| f64::from(p).max(0.0)).sum();
+        if !sum.is_finite() || sum <= 1e-12 {
+            return 0.0;
         }
-        ent.max(0.0)
+        let mut ent = 0.0f64;
+        for &p in probs {
+            let p_pos = f64::from(p).max(0.0);
+            if p_pos > 0.0 {
+                let p_norm = p_pos / sum;
+                ent -= p_norm * p_norm.ln();
+            }
+        }
+        (ent.max(0.0)) as f32
     }
 
     /// Predicted class from model output
@@ -144,10 +150,15 @@ impl MembershipInferenceAttack {
 
     /// Extract canonical feature representation from prediction vector
     fn extract_features_from_prediction(&self, prediction: &[f32]) -> Vec<f32> {
-        let max_conf = prediction.iter().copied().fold(0.0f32, f32::max);
-        let entropy = self.compute_entropy(prediction);
-        let mut sorted = prediction.to_vec();
-        sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        let clean: Vec<f32> = prediction
+            .iter()
+            .copied()
+            .map(|x| if x.is_finite() { x.max(0.0) } else { 0.0 })
+            .collect();
+        let max_conf = clean.iter().copied().fold(0.0f32, f32::max);
+        let entropy = self.compute_entropy(&clean);
+        let mut sorted = clean;
+        sorted.sort_by(|a, b| b.total_cmp(a));
         let margin = if sorted.len() >= 2 {
             (sorted[0] - sorted[1]).max(0.0)
         } else {
@@ -507,5 +518,25 @@ impl GradientLeakageAttack {
     #[must_use]
     pub fn get_reconstruction(&self) -> (&[f32], usize) {
         (&self.dummy_data, self.dummy_label)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_entropy_exact_zero_support_and_nan_guard() {
+        let attack = MembershipInferenceAttack::new(3);
+        let mut one_hot = vec![0.0_f32; 1000];
+        one_hot[0] = 1.0;
+        assert_eq!(attack.compute_entropy(&one_hot), 0.0);
+
+        let with_nan = [0.7_f32, f32::NAN, 0.3];
+        assert_eq!(attack.compute_entropy(&with_nan), 0.0);
+
+        let feats = attack.extract_features_from_prediction(&with_nan);
+        assert!(feats.iter().all(|x| x.is_finite()));
+        assert!((feats[0] - 0.7).abs() < 1e-6);
     }
 }

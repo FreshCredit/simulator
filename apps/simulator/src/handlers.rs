@@ -10,7 +10,6 @@ use axum::{
 };
 use futures::stream::StreamExt;
 use std::sync::Arc;
-use tokio::time::Duration;
 use tracing::{info, warn};
 
 use crate::types::{AppState, IndexTemplate, MAX_BODY_SIZE, PROXY_TIMEOUT};
@@ -62,6 +61,7 @@ pub async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 
 fn is_valid_path_segment(seg: &str) -> bool {
     !seg.is_empty()
+        && seg != "."
         && seg.len() <= 128
         && !seg.contains("..")
         && seg
@@ -222,23 +222,24 @@ pub async fn stream_experiment_progress(
     if !is_valid_path_segment(&run_id) {
         return bad_path_segment_response();
     }
-    // PERF-001: Add request timeout (shorter for SSE)
-    let req = state
-        .http_client
-        .get(format!(
-            "{}/api/experiment-runs/{}/stream",
-            state.sim_service_url, run_id
-        ))
-        .timeout(Duration::from_secs(60));
+    let sse_client = sse_client(&state.http_client);
+    let req = sse_client.get(format!(
+        "{}/api/experiment-runs/{}/stream",
+        state.sim_service_url, run_id
+    ));
     match attach_service_auth(req, &state).send().await {
         Ok(resp) => {
             let status = resp.status();
-            let body = read_bounded_text_sim(resp, MAX_BODY_SIZE).await;
-            (
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                body,
-            )
-                .into_response()
+            if !status.is_success() {
+                let error_body = read_bounded_text_sim(resp, MAX_BODY_SIZE).await;
+                return (
+                    StatusCode::from_u16(status.as_u16())
+                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    error_body,
+                )
+                    .into_response();
+            }
+            build_sse_response(resp, status)
         }
         Err(e) => {
             warn!("sim-service error: {e}");
@@ -538,6 +539,14 @@ mod tests {
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .unwrap(),
+            "text/event-stream"
+        );
+        assert_eq!(response.headers().get("X-Accel-Buffering").unwrap(), "no");
     }
 
     #[tokio::test]
@@ -560,10 +569,14 @@ mod tests {
             .await
             .into_response();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let resp2 = get_experiment_run_status(State(state), Path("a/b".to_string()))
+        let resp2 = get_experiment_run_status(State(state.clone()), Path("a/b".to_string()))
             .await
             .into_response();
         assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
+        let resp3 = get_experiment_run_status(State(state), Path(".".to_string()))
+            .await
+            .into_response();
+        assert_eq!(resp3.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -1016,21 +1029,32 @@ async fn read_bounded_text_sim(mut response: reqwest::Response, max_bytes: usize
     String::from_utf8(buf).unwrap_or_default()
 }
 
+async fn build_proxy_response(resp: reqwest::Response) -> Response {
+    let status =
+        StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "application/json".to_string());
+    let body = read_bounded_text_sim(resp, MAX_BODY_SIZE).await;
+    (
+        status,
+        [(axum::http::header::CONTENT_TYPE, content_type)],
+        body,
+    )
+        .into_response()
+}
+
 async fn proxy_get(state: Arc<AppState>, path: &str) -> Response {
     let req = state
         .http_client
         .get(format!("{}{}", state.sim_service_url, path))
         .timeout(PROXY_TIMEOUT);
     match attach_service_auth(req, &state).send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            let body = read_bounded_text_sim(resp, MAX_BODY_SIZE).await;
-            (
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                body,
-            )
-                .into_response()
-        }
+        Ok(resp) => build_proxy_response(resp).await,
         Err(e) => {
             warn!("sim-service error: {e}");
             service_unavailable_response()
@@ -1044,15 +1068,7 @@ async fn proxy_post(state: Arc<AppState>, path: &str) -> Response {
         .post(format!("{}{}", state.sim_service_url, path))
         .timeout(PROXY_TIMEOUT);
     match attach_service_auth(req, &state).send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            let body = read_bounded_text_sim(resp, MAX_BODY_SIZE).await;
-            (
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                body,
-            )
-                .into_response()
-        }
+        Ok(resp) => build_proxy_response(resp).await,
         Err(e) => {
             warn!("sim-service error: {e}");
             service_unavailable_response()
@@ -1080,15 +1096,7 @@ async fn proxy_post_body(state: Arc<AppState>, path: &str, body: Body) -> Respon
         .body(body_bytes)
         .timeout(PROXY_TIMEOUT);
     match attach_service_auth(req, &state).send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            let body = read_bounded_text_sim(resp, MAX_BODY_SIZE).await;
-            (
-                StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-                body,
-            )
-                .into_response()
-        }
+        Ok(resp) => build_proxy_response(resp).await,
         Err(e) => {
             warn!("sim-service error: {e}");
             service_unavailable_response()

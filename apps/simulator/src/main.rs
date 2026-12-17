@@ -36,22 +36,32 @@ mod types;
 use types::{AppState, Args};
 // TAG: surface=simulation owner=research-team rule=SIM-001
 
+/// Returns true when running in a hosted/production environment.
+fn is_hosted_env() -> bool {
+    let env_prod = std::env::var("ENVIRONMENT")
+        .or_else(|_| std::env::var("APP_ENV"))
+        .or_else(|_| std::env::var("RUST_ENV"))
+        .is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "production" | "prod" | "staging"
+            )
+        });
+    let prod_flag =
+        std::env::var("PRODUCTION").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+    let cloud_managed = std::env::var("FLY_APP_NAME").is_ok_and(|v| !v.trim().is_empty())
+        || std::env::var("K_SERVICE").is_ok_and(|v| !v.trim().is_empty())
+        || std::env::var("RAILWAY_ENVIRONMENT").is_ok_and(|v| !v.trim().is_empty());
+    env_prod || prod_flag || cloud_managed
+}
+
 /// CORS layer configuration - environment-aware
 /// P1-SECURITY: Restricted origins to prevent CSRF attacks
-fn cors_layer() -> CorsLayer {
+fn cors_layer(is_hosted: bool) -> CorsLayer {
     use tower_http::cors::AllowOrigin;
     use tower_http::cors::AllowPrivateNetwork;
 
-    // Allow specific origins based on environment
-    // P1-SECURITY: Never use AllowOrigin::any() - even in development
-    let is_prod = std::env::var("ENVIRONMENT")
-        .map(|v| v == "production")
-        .unwrap_or(false)
-        || std::env::var("PRODUCTION")
-            .map(|v| v == "1" || v == "true")
-            .unwrap_or(false);
-
-    let allowed_origins = if is_prod {
+    let allowed_origins = if is_hosted {
         AllowOrigin::list([
             HeaderValue::from_static("https://freshcredit.com"),
             HeaderValue::from_static("https://app.freshcredit.com"),
@@ -69,7 +79,7 @@ fn cors_layer() -> CorsLayer {
         ])
     };
 
-    CorsLayer::new()
+    let base = CorsLayer::new()
         // TAG: surface=simulation owner=research-team rule=SIM-001
         .allow_origin(allowed_origins)
         .allow_methods([
@@ -82,8 +92,13 @@ fn cors_layer() -> CorsLayer {
             http::header::CONTENT_TYPE,
             http::header::AUTHORIZATION,
             http::header::ACCEPT,
-        ])
-        .allow_private_network(AllowPrivateNetwork::yes())
+        ]);
+
+    if is_hosted {
+        base
+    } else {
+        base.allow_private_network(AllowPrivateNetwork::yes())
+    }
 }
 
 // ============================================================================
@@ -108,8 +123,9 @@ async fn llms_txt() -> impl axum::response::IntoResponse {
 }
 
 fn create_router(state: Arc<AppState>) -> Router {
+    let is_hosted = is_hosted_env();
     // CORS layer for API endpoints
-    let cors = cors_layer();
+    let cors = cors_layer(is_hosted);
 
     let router = Router::new()
         // ARCH-001: Enforce body size limit globally
@@ -230,20 +246,32 @@ fn create_router(state: Arc<AppState>) -> Router {
             HeaderValue::from_static("nosniff"),
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
+            HeaderName::from_static("x-xss-protection"),
+            HeaderValue::from_static("0"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
             HeaderName::from_static("referrer-policy"),
             HeaderValue::from_static("strict-origin-when-cross-origin"),
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             HeaderName::from_static("content-security-policy"),
-            HeaderValue::from_static(
+            HeaderValue::from_static(if is_hosted {
                 "default-src 'self'; \
                  script-src 'self' 'wasm-unsafe-eval'; \
                  style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \
                  font-src 'self' https://fonts.gstatic.com; \
                  img-src 'self' data: https: blob:; \
-                 connect-src 'self' http: https: ws: wss:; \
-                 frame-ancestors 'self' https://freshcredit.com https://app.freshcredit.com http://localhost:*;",
-            ),
+                 connect-src 'self' https: wss:; \
+                 frame-ancestors 'self' https://freshcredit.com https://app.freshcredit.com;"
+            } else {
+                "default-src 'self'; \
+                 script-src 'self' 'wasm-unsafe-eval'; \
+                 style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \
+                 font-src 'self' https://fonts.gstatic.com; \
+                 img-src 'self' data: https: blob:; \
+                 connect-src 'self' http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:* https: wss:; \
+                 frame-ancestors 'self' https://freshcredit.com https://app.freshcredit.com http://localhost:*;"
+            }),
         ))
         .with_state(state)
 }
@@ -318,15 +346,75 @@ mod tests {
     fn test_cors_layer_development() {
         let _guard = env_lock();
         std::env::remove_var("PRODUCTION");
-        let _layer = cors_layer();
+        std::env::remove_var("ENVIRONMENT");
+        let _layer = cors_layer(false);
     }
 
     #[test]
     fn test_cors_layer_production() {
         let _guard = env_lock();
         std::env::set_var("PRODUCTION", "1");
-        let _layer = cors_layer();
+        assert!(is_hosted_env());
+        let _layer = cors_layer(true);
         std::env::remove_var("PRODUCTION");
+    }
+
+    #[tokio::test]
+    async fn test_hosted_router_omits_pna_and_tightens_csp_and_xss_zero() {
+        let state = Arc::new(AppState {
+            sim_service_url: "http://127.0.0.1:8082".to_string(),
+            sim_service_api_key: None,
+            http_client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap(),
+        });
+        let router = {
+            let _guard = env_lock();
+            std::env::set_var("ENVIRONMENT", "production");
+            let r = create_router(state);
+            std::env::remove_var("ENVIRONMENT");
+            r
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let resp = client
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("http://{addr}/api/experiments"),
+            )
+            .header("Origin", "https://app.freshcredit.com")
+            .header("Access-Control-Request-Method", "GET")
+            .header("Access-Control-Request-Private-Network", "true")
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            resp.headers()
+                .get("access-control-allow-private-network")
+                .is_none(),
+            "Hosted simulator must never emit Access-Control-Allow-Private-Network"
+        );
+        let llms = client
+            .get(format!("http://{addr}/llms.txt"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(llms.headers().get("x-xss-protection").unwrap(), "0");
+        let csp = llms
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("connect-src 'self' https: wss:;"));
+        assert!(!csp.contains("http://localhost"));
     }
 
     #[test]

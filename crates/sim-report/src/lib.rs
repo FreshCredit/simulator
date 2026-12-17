@@ -181,7 +181,11 @@ impl ReportGenerator {
         seeds: &[u64],
         checksums: &[String],
     ) -> DeterminismCertificate {
-        let verified = checksums.windows(2).all(|w| w[0] == w[1]);
+        let verified = !seeds.is_empty()
+            && checksums.len() >= 2
+            && seeds.len() == checksums.len()
+            && checksums.iter().all(|c| !c.trim().is_empty())
+            && checksums.windows(2).all(|w| w[0] == w[1]);
 
         DeterminismCertificate {
             // TAG: surface=simulation owner=platform-team rule=GENERAL-001
@@ -199,7 +203,7 @@ impl ReportGenerator {
     fn summarize_pom(suite: &PomValidationSuite) -> PomSummary {
         let total = suite.total_count;
         let passed = suite.passed_count;
-        let failed = total - passed;
+        let failed = total.saturating_sub(passed);
         let pass_rate = if total > 0 {
             passed as f32 / total as f32
         } else {
@@ -657,7 +661,7 @@ mod tests {
     fn test_generate_determinism_certificate() {
         let generator = ReportGenerator::new(ReportConfig::default());
         let cert = generator.generate_determinism_certificate(
-            &[1, 2, 3],
+            &[1, 2],
             &[
                 "abcd1234efgh5678".to_string(),
                 "abcd1234efgh5678".to_string(),
@@ -667,6 +671,31 @@ mod tests {
         assert!(cert.sim_004_compliant);
         let md = cert.to_markdown();
         assert!(!md.is_empty());
+    }
+
+    #[test]
+    fn test_generate_determinism_certificate_rejects_vacuous_and_mismatched_inputs() {
+        let generator = ReportGenerator::new(ReportConfig::default());
+
+        let empty = generator.generate_determinism_certificate(&[], &[]);
+        assert!(!empty.verified);
+        assert!(!empty.sim_004_compliant);
+
+        let single = generator.generate_determinism_certificate(&[1], &["abcd".to_string()]);
+        assert!(!single.verified);
+        assert!(!single.sim_004_compliant);
+
+        let mismatched_len = generator.generate_determinism_certificate(
+            &[1, 2, 3],
+            &["abcd".to_string(), "abcd".to_string()],
+        );
+        assert!(!mismatched_len.verified);
+        assert!(!mismatched_len.sim_004_compliant);
+
+        let blank_checksum = generator
+            .generate_determinism_certificate(&[1, 2], &["   ".to_string(), "   ".to_string()]);
+        assert!(!blank_checksum.verified);
+        assert!(!blank_checksum.sim_004_compliant);
     }
 
     #[test]

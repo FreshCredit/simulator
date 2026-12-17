@@ -39,6 +39,9 @@ impl Default for LogarithmicScoringRule {
 
 impl ScoringRule for LogarithmicScoringRule {
     fn score(&self, prediction: f64, outcome: f64) -> f64 {
+        if !prediction.is_finite() || !outcome.is_finite() {
+            return 0.0;
+        }
         let prediction = prediction.clamp(1e-10, 1.0 - 1e-10);
 
         if outcome >= 0.5 {
@@ -49,10 +52,19 @@ impl ScoringRule for LogarithmicScoringRule {
     }
 
     fn expected_score(&self, predicted_prob: f64, true_prob: f64) -> f64 {
+        if !predicted_prob.is_finite() || !true_prob.is_finite() {
+            return 0.0;
+        }
         let p = predicted_prob.clamp(1e-10, 1.0 - 1e-10);
-        let q = true_prob;
+        let q = true_prob.clamp(0.0, 1.0);
 
-        q * p.ln() + (1.0 - q) * (1.0 - p).ln()
+        let yes_term = if q > 0.0 { q * p.ln() } else { 0.0 };
+        let no_term = if q < 1.0 {
+            (1.0 - q) * (1.0 - p).ln()
+        } else {
+            0.0
+        };
+        yes_term + no_term
     }
 
     fn is_proper(&self) -> bool {
@@ -84,12 +96,18 @@ impl Default for QuadraticScoringRule {
 
 impl ScoringRule for QuadraticScoringRule {
     fn score(&self, prediction: f64, outcome: f64) -> f64 {
+        if !prediction.is_finite() || !outcome.is_finite() {
+            return 0.0;
+        }
         let p = prediction.clamp(0.0, 1.0);
         let outcome_bin = if outcome >= 0.5 { 1.0 } else { 0.0 };
         1.0 - (outcome_bin - p).powi(2)
     }
 
     fn expected_score(&self, predicted_prob: f64, true_prob: f64) -> f64 {
+        if !predicted_prob.is_finite() || !true_prob.is_finite() {
+            return 0.0;
+        }
         let p = predicted_prob.clamp(0.0, 1.0);
         let q = true_prob.clamp(0.0, 1.0);
 
@@ -124,6 +142,9 @@ impl Default for SphericalScoringRule {
 
 impl ScoringRule for SphericalScoringRule {
     fn score(&self, prediction: f64, outcome: f64) -> f64 {
+        if !prediction.is_finite() || !outcome.is_finite() {
+            return 0.0;
+        }
         let p = prediction.clamp(1e-10, 1.0 - 1e-10);
         let outcome_bin = if outcome >= 0.5 { 1.0 } else { 0.0 };
         let norm = (p.powi(2) + (1.0 - p).powi(2)).sqrt().max(1e-10);
@@ -136,6 +157,9 @@ impl ScoringRule for SphericalScoringRule {
     }
 
     fn expected_score(&self, predicted_prob: f64, true_prob: f64) -> f64 {
+        if !predicted_prob.is_finite() || !true_prob.is_finite() {
+            return 0.0;
+        }
         let p = predicted_prob.clamp(1e-10, 1.0 - 1e-10);
         let q = true_prob.clamp(0.0, 1.0);
         let norm = (p.powi(2) + (1.0 - p).powi(2)).sqrt().max(1e-10);
@@ -158,16 +182,28 @@ pub struct ExponentialScoringRule {
 impl ExponentialScoringRule {
     /// Create new exponential scoring rule
     pub fn new(beta: f64) -> Self {
-        Self { beta }
+        Self {
+            beta: if beta.is_finite() && beta >= 0.0 {
+                beta
+            } else {
+                1.0
+            },
+        }
     }
 }
 
 impl ScoringRule for ExponentialScoringRule {
     fn score(&self, prediction: f64, outcome: f64) -> f64 {
+        if !prediction.is_finite() || !outcome.is_finite() {
+            return 0.0;
+        }
         (-self.beta * (outcome - prediction).abs()).exp()
     }
 
     fn expected_score(&self, predicted_value: f64, true_mean: f64) -> f64 {
+        if !predicted_value.is_finite() || !true_mean.is_finite() {
+            return 0.0;
+        }
         // Simplified expectation
         (-self.beta * (predicted_value - true_mean).abs()).exp()
     }
@@ -199,8 +235,13 @@ impl MarketScorer {
 
     /// Record a prediction
     pub fn record_prediction(&mut self, agent_id: u64, prediction: f64, outcome: f64) {
+        if !prediction.is_finite() || !outcome.is_finite() {
+            return;
+        }
         let score = self.rule.score(prediction, outcome);
-        *self.scores.entry(agent_id).or_insert(0.0) += score;
+        if score.is_finite() {
+            *self.scores.entry(agent_id).or_insert(0.0) += score;
+        }
     }
 
     /// Get cumulative score for agent
@@ -233,16 +274,29 @@ impl MarketScorer {
         }
 
         if self.scores.is_empty() {
-            // Default uninformative prior baseline
-            let total_error: f64 = resolutions
+            let finite_vals: Vec<f64> = resolutions
                 .iter()
-                .map(|r| (0.5 - r.actual_value).abs())
-                .sum();
-            return 1.0 - (total_error / resolutions.len() as f64);
+                .map(|r| r.actual_value)
+                .filter(|v| v.is_finite())
+                .collect();
+            if finite_vals.is_empty() {
+                return 0.0;
+            }
+            let total_error: f64 = finite_vals.iter().map(|&v| (0.5 - v).abs()).sum();
+            return (1.0 - (total_error / finite_vals.len() as f64)).clamp(0.0, 1.0);
         }
 
         // Aggregate calibrated logistic score across active forecasters
-        let avg_score: f64 = self.scores.values().sum::<f64>() / self.scores.len() as f64;
+        let finite_scores: Vec<f64> = self
+            .scores
+            .values()
+            .copied()
+            .filter(|s| s.is_finite())
+            .collect();
+        if finite_scores.is_empty() {
+            return 0.0;
+        }
+        let avg_score: f64 = finite_scores.iter().sum::<f64>() / finite_scores.len() as f64;
         let accuracy = 1.0 / (1.0 + (-avg_score).exp());
         accuracy.clamp(0.0, 1.0)
     }
@@ -254,31 +308,41 @@ pub mod scoring_rules {
 
     /// Brier score (mean squared error for binary outcomes)
     pub fn brier_score(predictions: &[f64], outcomes: &[f64]) -> f64 {
-        if predictions.is_empty() || outcomes.is_empty() {
-            return 0.0;
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        for (&p, &o) in predictions.iter().zip(outcomes.iter()) {
+            if !p.is_finite() || !o.is_finite() {
+                continue;
+            }
+            let p_clamped = p.clamp(0.0, 1.0);
+            let o_bin = if o >= 0.5 { 1.0 } else { 0.0 };
+            sum += (p_clamped - o_bin).powi(2);
+            count += 1;
         }
-        let n = predictions.len().min(outcomes.len()) as f64;
-        predictions
-            .iter()
-            .zip(outcomes.iter())
-            .map(|(&p, &o)| (p - o).powi(2))
-            .sum::<f64>()
-            / n
+        if count == 0 {
+            0.0
+        } else {
+            sum / count as f64
+        }
     }
 
     /// Logarithmic score
     pub fn log_score(predictions: &[f64], outcomes: &[f64]) -> f64 {
-        if predictions.is_empty() || outcomes.is_empty() {
-            return 0.0;
-        }
-        let n = predictions.len().min(outcomes.len()) as f64;
         let rule = LogarithmicScoringRule::new();
-        predictions
-            .iter()
-            .zip(outcomes.iter())
-            .map(|(&p, &o)| rule.score(p, o))
-            .sum::<f64>()
-            / n
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        for (&p, &o) in predictions.iter().zip(outcomes.iter()) {
+            if !p.is_finite() || !o.is_finite() {
+                continue;
+            }
+            sum += rule.score(p, o);
+            count += 1;
+        }
+        if count == 0 {
+            0.0
+        } else {
+            sum / count as f64
+        }
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -331,38 +395,41 @@ pub mod scoring_rules {
             return 0.0;
         }
 
-        let overall_rate =
-            outcomes.iter().filter(|&&o| o >= 0.5).count() as f64 / outcomes.len() as f64;
-
         let mut bin_accuracies = vec![0.0; n_bins];
         let mut bin_counts = vec![0usize; n_bins];
+        let mut total_positive = 0usize;
+        let mut total_valid = 0usize;
 
         for (&p, &o) in predictions.iter().zip(outcomes.iter()) {
+            if !p.is_finite() || !o.is_finite() {
+                continue;
+            }
             let p_clamped = p.clamp(0.0, 0.999999);
             let bin = ((p_clamped * n_bins as f64) as usize).min(n_bins - 1);
             bin_counts[bin] += 1;
+            total_valid += 1;
             if o >= 0.5 {
                 bin_accuracies[bin] += 1.0;
+                total_positive += 1;
             }
         }
 
+        if total_valid == 0 {
+            return 0.0;
+        }
+        let overall_rate = total_positive as f64 / total_valid as f64;
+
         let mut resolution = 0.0;
-        let mut total_weight = 0;
 
         for i in 0..n_bins {
             if bin_counts[i] > 0 {
                 let bin_rate = bin_accuracies[i] / bin_counts[i] as f64;
                 resolution += bin_counts[i] as f64 * (bin_rate - overall_rate).powi(2);
-                total_weight += bin_counts[i];
             }
             // TAG: surface=simulation owner=platform-team rule=GENERAL-001
         }
 
-        if total_weight > 0 {
-            resolution / total_weight as f64
-        } else {
-            0.0
-        }
+        resolution / total_valid as f64
     }
 }
 
@@ -422,5 +489,23 @@ mod tests {
 
         let rankings = scorer.rankings();
         assert_eq!(rankings[0].0, 1);
+    }
+
+    #[test]
+    fn test_scoring_nan_guards_and_murphy_resolution_common_sample() {
+        let log_rule = LogarithmicScoringRule::new();
+        assert_eq!(log_rule.score(f64::NAN, 1.0), 0.0);
+        assert_eq!(log_rule.expected_score(f64::NAN, 0.5), 0.0);
+        assert!(log_rule.expected_score(0.8, 0.0).is_finite());
+        assert!(log_rule.expected_score(0.8, 1.0).is_finite());
+
+        let preds = [0.9, 0.1, f64::NAN];
+        let outcomes = [1.0, 0.0, 1.0];
+        let res = scoring_rules::resolution(&preds, &outcomes, 5);
+        assert!(res.is_finite());
+        // On common finite pair [(0.9, 1.0), (0.1, 0.0)], overall_rate=0.5, bin rates 1.0 and 0.0 => res = 0.25
+        assert!((res - 0.25).abs() < 1e-12);
+        assert!(scoring_rules::brier_score(&preds, &outcomes).is_finite());
+        assert!(scoring_rules::log_score(&preds, &outcomes).is_finite());
     }
 }
