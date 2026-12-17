@@ -9,6 +9,19 @@ use super::types::*;
 #[derive(Debug)]
 pub struct FunnelPlot;
 
+fn safe_precision_from_se(se: f64) -> f64 {
+    if se.is_finite() && se > f64::MIN_POSITIVE {
+        let inv = 1.0 / se;
+        if inv.is_finite() {
+            inv
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    }
+}
+
 impl FunnelPlot {
     /// Create a new funnel plot generator
     #[must_use]
@@ -27,11 +40,7 @@ impl FunnelPlot {
                 id: sr.study_id.clone(),
                 effect_size: sr.effect_size,
                 standard_error: sr.standard_error,
-                precision: if sr.standard_error <= 0.0 {
-                    0.0
-                } else {
-                    1.0 / sr.standard_error
-                },
+                precision: safe_precision_from_se(sr.standard_error),
             })
             .collect();
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
@@ -107,11 +116,7 @@ impl FunnelPlot {
                 id: sr.study_id.clone(),
                 effect_size: sr.effect_size,
                 standard_error: sr.standard_error,
-                precision: if sr.standard_error <= 0.0 {
-                    0.0
-                } else {
-                    1.0 / sr.standard_error
-                },
+                precision: safe_precision_from_se(sr.standard_error),
             })
             .collect();
 
@@ -144,11 +149,7 @@ impl FunnelPlot {
                 id: format!("imputed_{i}"),
                 effect_size,
                 standard_error,
-                precision: if standard_error <= 0.0 {
-                    0.0
-                } else {
-                    1.0 / standard_error
-                },
+                precision: safe_precision_from_se(standard_error),
             })
             .collect();
         let mut imputed = original;
@@ -186,15 +187,18 @@ impl FunnelPlot {
         result
             .study_results
             .iter()
-            .map(|sr| {
-                let se = if sr.standard_error <= 0.0 {
-                    1e-6
-                } else {
+            .filter_map(|sr| {
+                let se = if sr.standard_error.is_finite() && sr.standard_error > f64::MIN_POSITIVE {
                     sr.standard_error
+                } else {
+                    1e-6
                 };
-                let theta = (sr.effect_size - result.pooled_effect) / se;
-                let r = 1.0 / se;
-                (theta, r)
+                if !sr.effect_size.is_finite() || !result.pooled_effect.is_finite() {
+                    return None;
+                }
+                let theta = (sr.effect_size / se) - (result.pooled_effect / se);
+                let r = safe_precision_from_se(se);
+                (theta.is_finite() && r.is_finite()).then_some((theta, r))
             })
             .collect()
     }
@@ -306,5 +310,19 @@ mod tests {
         assert!((*hi_last + *lo_last).abs() < 1e-12);
         assert!(*hi_last / *se_last > 2.5);
         assert!(plot.detect_asymmetry_score(&data.studies).is_finite());
+    }
+
+    #[test]
+    fn test_funnel_plot_guards_nan_and_subnormal_standard_errors() {
+        let plot = FunnelPlot::new();
+        let mut res = create_test_meta_result();
+        res.study_results[0].standard_error = f64::NAN;
+        res.study_results[1].standard_error = 1e-320;
+        let data = plot.generate(&res);
+        assert!(data.studies.iter().all(|s| s.precision.is_finite()));
+        assert!(plot
+            .radial_plot(&res)
+            .iter()
+            .all(|(x, y)| x.is_finite() && y.is_finite()));
     }
 }

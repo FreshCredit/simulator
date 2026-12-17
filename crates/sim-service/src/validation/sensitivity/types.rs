@@ -227,6 +227,17 @@ pub struct ParameterRank {
     pub significant_outputs: usize,
 }
 
+fn linf_mean_finite(clean: &[f64]) -> f64 {
+    if clean.is_empty() {
+        return 0.0;
+    }
+    let max_abs = clean.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        return 0.0;
+    }
+    (clean.iter().map(|&v| v / max_abs).sum::<f64>() / clean.len() as f64) * max_abs
+}
+
 /// Compute parameter ranking across sensitivity outputs
 #[must_use]
 pub fn rank_parameters(output_results: &HashMap<String, OutputSensitivity>) -> Vec<ParameterRank> {
@@ -260,11 +271,7 @@ pub fn rank_parameters(output_results: &HashMap<String, OutputSensitivity>) -> V
         .into_iter()
         .map(|(param, values)| {
             let clean: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
-            let avg = if clean.is_empty() {
-                0.0
-            } else {
-                clean.iter().sum::<f64>() / clean.len() as f64
-            };
+            let avg = linf_mean_finite(&clean);
             let significant = clean
                 .iter()
                 .filter(|&&v| SensitivityLevel::from_value(v) != SensitivityLevel::Negligible)
@@ -281,8 +288,7 @@ pub fn rank_parameters(output_results: &HashMap<String, OutputSensitivity>) -> V
     // Sort by average sensitivity (descending) with deterministic parameter tie-breaking (SIM-004)
     ranks.sort_by(|a, b| {
         b.avg_sensitivity
-            .partial_cmp(&a.avg_sensitivity)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&a.avg_sensitivity)
             .then_with(|| a.parameter.cmp(&b.parameter))
     });
 
@@ -329,11 +335,7 @@ pub fn rank_parameters_excluding(
         .into_iter()
         .map(|(param, values)| {
             let clean: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
-            let avg = if clean.is_empty() {
-                0.0
-            } else {
-                clean.iter().sum::<f64>() / clean.len() as f64
-            };
+            let avg = linf_mean_finite(&clean);
             let significant = clean
                 .iter()
                 .filter(|&&v| SensitivityLevel::from_value(v) != SensitivityLevel::Negligible)
@@ -349,8 +351,7 @@ pub fn rank_parameters_excluding(
 
     ranks.sort_by(|a, b| {
         b.avg_sensitivity
-            .partial_cmp(&a.avg_sensitivity)
-            .unwrap_or(std::cmp::Ordering::Equal)
+            .total_cmp(&a.avg_sensitivity)
             .then_with(|| a.parameter.cmp(&b.parameter))
     });
 

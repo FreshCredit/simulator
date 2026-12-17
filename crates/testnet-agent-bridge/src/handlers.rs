@@ -25,7 +25,10 @@ pub async fn anchor_handler(
         Ok(response) => Ok(Json(response)),
         Err(e) => {
             error!("Anchor failed: {}", e);
-            Err((StatusCode::INTERNAL_SERVER_ERROR, e))
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Anchor request failed".to_string(),
+            ))
         }
     }
 }
@@ -40,7 +43,10 @@ pub async fn verify_handler(
         Ok(result) => Ok(Json(result)),
         Err(e) => {
             error!("Verify failed: {}", e);
-            Err((StatusCode::INTERNAL_SERVER_ERROR, e))
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Verify request failed".to_string(),
+            ))
         }
     }
 }

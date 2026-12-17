@@ -111,33 +111,81 @@ impl GdpPredictionExperiment {
     }
 
     fn fit_ols_regression(&self, x: &[f64], y: &[f64]) -> GdpRegression {
-        let n = x.len().min(y.len()).max(1) as f64;
-        let y_mean = y.iter().sum::<f64>() / n;
-        let x_mean = x.iter().sum::<f64>() / n;
-        let numerator: f64 = x
+        let len = x.len().min(y.len());
+        if len < 2 {
+            return GdpRegression {
+                r_squared: 0.0,
+                trust_coefficient: 0.0,
+                intercept: 0.0,
+                rmse: 0.0,
+            };
+        }
+        let n = len as f64;
+        let xs = &x[..len];
+        let ys = &y[..len];
+        let y_mean = ys.iter().sum::<f64>() / n;
+        let x_mean = xs.iter().sum::<f64>() / n;
+        let x_scale = xs
             .iter()
-            .zip(y.iter())
-            .map(|(xi, yi)| (xi - x_mean) * (yi - y_mean))
-            .sum();
-        let denominator: f64 = x.iter().map(|xi| (xi - x_mean).powi(2)).sum();
-        let trust_coefficient = if denominator > 1e-12 {
-            numerator / denominator
+            .map(|xi| (xi - x_mean).abs())
+            .fold(0.0_f64, f64::max);
+        let x_abs = xs.iter().map(|xi| xi.abs()).fold(0.0_f64, f64::max);
+        let trust_coefficient = if x_scale.is_finite() && x_scale > x_abs * f64::EPSILON * 16.0 {
+            let inv_x = 1.0 / x_scale;
+            let sxx_norm: f64 = xs.iter().map(|xi| ((xi - x_mean) * inv_x).powi(2)).sum();
+            let sxy_norm: f64 = xs
+                .iter()
+                .zip(ys.iter())
+                .map(|(xi, yi)| ((xi - x_mean) * inv_x) * (yi - y_mean))
+                .sum();
+            if sxx_norm > 0.0 && sxx_norm.is_finite() {
+                (sxy_norm * inv_x) / sxx_norm
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
         let intercept = y_mean - trust_coefficient * x_mean;
-        let ss_tot: f64 = y.iter().map(|yi| (yi - y_mean).powi(2)).sum();
-        let ss_res: f64 = x
+        let t_abs = ys.iter().map(|yi| yi.abs()).fold(0.0_f64, f64::max);
+        let t_scale = ys
             .iter()
-            .zip(y.iter())
-            .map(|(xi, yi)| (yi - (intercept + trust_coefficient * xi)).powi(2))
-            .sum();
-        let r_squared = if ss_tot > 1e-12 {
-            (1.0 - (ss_res / ss_tot)).clamp(0.0, 1.0)
+            .map(|yi| (yi - y_mean).abs())
+            .fold(0.0_f64, f64::max);
+        let r_scale = xs
+            .iter()
+            .zip(ys.iter())
+            .map(|(xi, yi)| (yi - (intercept + trust_coefficient * xi)).abs())
+            .fold(0.0_f64, f64::max);
+        let rmse = if r_scale.is_finite() && r_scale > 0.0 {
+            let ss_res_norm: f64 = xs
+                .iter()
+                .zip(ys.iter())
+                .map(|(xi, yi)| ((yi - (intercept + trust_coefficient * xi)) / r_scale).powi(2))
+                .sum();
+            r_scale * (ss_res_norm / n).sqrt()
         } else {
             0.0
         };
-        let rmse = (ss_res / n).sqrt();
+        let const_tol = t_abs * f64::EPSILON * 16.0;
+        let r_squared = if !t_scale.is_finite() || t_scale <= const_tol {
+            0.0
+        } else if r_scale == 0.0 {
+            1.0
+        } else {
+            let ss_tot_norm: f64 = ys.iter().map(|yi| ((yi - y_mean) / t_scale).powi(2)).sum();
+            let ss_res_norm: f64 = xs
+                .iter()
+                .zip(ys.iter())
+                .map(|(xi, yi)| ((yi - (intercept + trust_coefficient * xi)) / r_scale).powi(2))
+                .sum();
+            let ratio = r_scale / t_scale;
+            if ss_tot_norm > 0.0 && ratio.is_finite() {
+                (1.0 - ratio * ratio * (ss_res_norm / ss_tot_norm)).min(1.0)
+            } else {
+                0.0
+            }
+        };
         GdpRegression {
             r_squared,
             trust_coefficient,

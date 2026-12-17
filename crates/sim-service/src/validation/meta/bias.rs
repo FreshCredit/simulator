@@ -80,27 +80,17 @@ pub fn egger_test(studies: &[Study]) -> BiasTestResult {
 
     let mean_x = x.iter().sum::<f64>() / n;
     let mean_y = y.iter().sum::<f64>() / n;
-
-    let ss_xy: f64 = x
+    let sx = x
         .iter()
-        .zip(y.iter())
-        .map(|(xi, yi)| (xi - mean_x) * (yi - mean_y))
-        .sum();
-    if !y.iter().chain(x.iter()).all(|v| v.is_finite()) || !ss_xy.is_finite() {
-        return BiasTestResult {
-            test: "Egger's regression test".to_string(),
-            statistic: 0.0,
-            p_value: 1.0,
-            interpretation: "Non-finite precision ratios for regression test".to_string(),
-            adjusted_estimate: None,
-        };
-    }
-    let ss_xx: f64 = x.iter().map(|xi| (xi - mean_x).powi(2)).sum();
-    let xx_floor = (mean_x * f64::EPSILON * 64.0)
-        .powi(2)
-        .max(f64::MIN_POSITIVE);
+        .map(|xi| (xi - mean_x).abs())
+        .fold(0.0_f64, f64::max);
+    let sy = y
+        .iter()
+        .map(|yi| (yi - mean_y).abs())
+        .fold(0.0_f64, f64::max);
+    let x_abs = x.iter().map(|xi| xi.abs()).fold(0.0_f64, f64::max);
 
-    if !ss_xx.is_finite() || ss_xx <= xx_floor {
+    if !sx.is_finite() || sx <= x_abs * f64::EPSILON * 64.0 {
         return BiasTestResult {
             test: "Egger's regression test".to_string(),
             statistic: 0.0,
@@ -110,19 +100,56 @@ pub fn egger_test(studies: &[Study]) -> BiasTestResult {
         };
     }
 
-    let slope = ss_xy / ss_xx;
+    let inv_sx = 1.0 / sx;
+    let ss_xx_norm: f64 = x.iter().map(|xi| ((xi - mean_x) * inv_sx).powi(2)).sum();
+    if !ss_xx_norm.is_finite() || ss_xx_norm <= 0.0 {
+        return BiasTestResult {
+            test: "Egger's regression test".to_string(),
+            statistic: 0.0,
+            p_value: 1.0,
+            interpretation: "Insufficient variance in precision for regression test".to_string(),
+            adjusted_estimate: None,
+        };
+    }
+
+    let ss_xy_norm: f64 = x
+        .iter()
+        .zip(y.iter())
+        .map(|(xi, yi)| ((xi - mean_x) * inv_sx) * (yi - mean_y))
+        .sum();
+    if !y.iter().chain(x.iter()).all(|v| v.is_finite()) || !ss_xy_norm.is_finite() {
+        return BiasTestResult {
+            test: "Egger's regression test".to_string(),
+            statistic: 0.0,
+            p_value: 1.0,
+            interpretation: "Non-finite precision ratios for regression test".to_string(),
+            adjusted_estimate: None,
+        };
+    }
+    let _ = sy;
+    let slope = (ss_xy_norm * inv_sx) / ss_xx_norm;
     let intercept = mean_y - slope * mean_x;
 
-    let mut ss_resid = 0.0;
-    for i in 0..valid_studies.len() {
-        let pred = intercept + slope * x[i];
-        ss_resid += (y[i] - pred).powi(2);
-    }
-    let mse = ss_resid / (n - 2.0).max(1.0);
-    let se_intercept = (mse * (1.0 / n + mean_x.powi(2) / ss_xx)).sqrt();
+    let resids: Vec<f64> = (0..valid_studies.len())
+        .map(|i| y[i] - (intercept + slope * x[i]))
+        .collect();
+    let r_scale = resids.iter().map(|r| r.abs()).fold(0.0_f64, f64::max);
+    let ss_resid_norm: f64 = if r_scale > 0.0 && r_scale.is_finite() {
+        resids.iter().map(|r| (r / r_scale).powi(2)).sum()
+    } else {
+        0.0
+    };
+    let rmse = r_scale * (ss_resid_norm / (n - 2.0).max(1.0)).sqrt();
+    let leverage = ((1.0 / n) + ((mean_x * inv_sx).powi(2) / ss_xx_norm)).sqrt();
+    let se_intercept = rmse * leverage;
 
-    let t_stat = if se_intercept > 0.0 {
-        intercept / se_intercept
+    let t_stat = if se_intercept > 0.0 && se_intercept.is_finite() {
+        let t = intercept / se_intercept;
+        if t.is_finite() {
+            t
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
@@ -911,6 +938,48 @@ mod tests {
             (reml_out.bias_result.adjusted_estimate.unwrap() - (-0.6571)).abs() < 5e-3,
             "reml est={:?}",
             reml_out.bias_result.adjusted_estimate
+        );
+    }
+
+    #[test]
+    fn test_egger_regression_extreme_precision_no_overflow() {
+        let base: Vec<Study> = [
+            (0.20, 0.05),
+            (0.25, 0.10),
+            (0.35, 0.18),
+            (0.50, 0.30),
+            (0.65, 0.45),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, &(e, se))| Study {
+            id: format!("s{i}"),
+            name: format!("s{i}"),
+            effect_size: e,
+            standard_error: se,
+            sample_size: 50,
+            confidence_interval: None,
+            year: None,
+            source: StudySource::Simulation,
+            metadata: std::collections::HashMap::new(),
+        })
+        .collect();
+        let res_base = egger_test(&base);
+        let micro: Vec<Study> = base
+            .iter()
+            .map(|s| Study {
+                effect_size: s.effect_size * 1e-160,
+                standard_error: s.standard_error * 1e-160,
+                ..s.clone()
+            })
+            .collect();
+        let res_micro = egger_test(&micro);
+        assert!(res_base.statistic.is_finite() && res_base.statistic != 0.0);
+        assert!(
+            (res_base.statistic - res_micro.statistic).abs() < 1e-9,
+            "Egger t-stat must be invariant at 1e-160: base={}, micro={}",
+            res_base.statistic,
+            res_micro.statistic
         );
     }
 }

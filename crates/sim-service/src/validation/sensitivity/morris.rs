@@ -127,12 +127,16 @@ impl MorrisAnalyzer {
             let actual_delta = new_value - curr_val;
             let param_span = (upper - lower).abs();
 
-            if actual_delta.abs() > param_span * f64::EPSILON * 8.0 {
+            if param_span > 0.0
+                && param_span.is_finite()
+                && actual_delta.abs() > param_span * f64::EPSILON * 8.0
+            {
+                let norm_step = actual_delta / (upper - lower);
                 for output in outputs {
                     let (Some(&y1), Some(&y2)) = (output1.get(output), output2.get(output)) else {
                         continue;
                     };
-                    let ee = (y2 - y1) / actual_delta * (upper - lower);
+                    let ee = (y2 - y1) / norm_step;
 
                     if ee.is_finite() {
                         if let Some(param_effects) = elementary_effects.get_mut(output) {
@@ -236,18 +240,26 @@ impl MorrisAnalyzer {
                     if let Some(effects) = param_effects.get(&param.name) {
                         if !effects.is_empty() {
                             let k = effects.len();
-                            // Mean of absolute elementary effects (μ*)
-                            let mu_star = effects.iter().map(|e| e.abs()).sum::<f64>() / k as f64;
-
-                            // Standard deviation (σ)
-                            let mean = effects.iter().sum::<f64>() / k as f64;
-                            let variance = if k > 1 {
-                                effects.iter().map(|e| (e - mean).powi(2)).sum::<f64>()
-                                    / (k - 1) as f64
+                            let max_e = effects.iter().map(|e| e.abs()).fold(0.0_f64, f64::max);
+                            let (mu_star, sigma) = if max_e > 0.0 && max_e.is_finite() {
+                                let inv = 1.0 / max_e;
+                                let u_mu_star =
+                                    effects.iter().map(|e| (e * inv).abs()).sum::<f64>() / k as f64;
+                                let u_mean =
+                                    effects.iter().map(|e| e * inv).sum::<f64>() / k as f64;
+                                let u_var = if k > 1 {
+                                    effects
+                                        .iter()
+                                        .map(|e| (e * inv - u_mean).powi(2))
+                                        .sum::<f64>()
+                                        / (k - 1) as f64
+                                } else {
+                                    0.0
+                                };
+                                (u_mu_star * max_e, u_var.sqrt() * max_e)
                             } else {
-                                0.0
+                                (0.0, 0.0)
                             };
-                            let _sigma = variance.sqrt();
 
                             // Store μ* as primary index
                             let index = SensitivityIndex {
@@ -259,7 +271,6 @@ impl MorrisAnalyzer {
                             parameter_indices.insert(param.name.clone(), index);
 
                             // Store σ as MorrisSigma index
-                            let sigma = variance.sqrt();
                             let sigma_index = SensitivityIndex {
                                 parameter: format!("{}_sigma", param.name),
                                 value: sigma,
@@ -542,5 +553,35 @@ mod tests {
         });
         assert_eq!(analyzer.value_to_level(5e-14, 0.0, 1e-13), 2);
         assert_eq!(analyzer.value_to_level(1e-13, 0.0, 1e-13), 4);
+    }
+
+    #[test]
+    fn test_morris_extreme_250_scale_equivariance() {
+        let analyzer = MorrisAnalyzer::default();
+        for &c in &[1e-250_f64, 1e250_f64] {
+            let params = vec![SensitivityParameter {
+                name: "x1".to_string(),
+                param_type: ParameterType::Continuous,
+                baseline: 0.5 * c,
+                lower: 0.0,
+                upper: c,
+                distribution: DistributionType::Uniform,
+            }];
+            let res = analyzer.analyze(
+                &params,
+                &["y".to_string()],
+                |inputs| {
+                    let x = inputs.get("x1").copied().unwrap_or(0.0);
+                    let mut out = HashMap::new();
+                    out.insert("y".to_string(), 2.0 * x);
+                    out
+                },
+                Some(42),
+            );
+            let mu = res.output_results["y"].parameter_indices["x1"].value;
+            let sig = res.output_results["y"].parameter_indices["x1_sigma"].value;
+            assert!(mu.is_finite() && sig.is_finite());
+            assert!(((mu / c) - 2.0).abs() < 1e-9);
+        }
     }
 }

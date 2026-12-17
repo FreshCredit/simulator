@@ -113,16 +113,19 @@ impl MetaAggregator {
             }
         }
         let primary = Self::extract_metric_value(&r.metrics);
-        let ci_lo = r
+        let ci_raw_lo = r
             .metrics
             .get("ci_lower")
             .and_then(serde_json::Value::as_f64)
+            .filter(|x| x.is_finite())
             .unwrap_or(primary);
-        let ci_hi = r
+        let ci_raw_hi = r
             .metrics
             .get("ci_upper")
             .and_then(serde_json::Value::as_f64)
+            .filter(|x| x.is_finite())
             .unwrap_or(primary);
+        let (ci_lo, ci_hi) = (ci_raw_lo.min(ci_raw_hi), ci_raw_lo.max(ci_raw_hi));
         ExperimentSummary {
             id: r.experiment_id.clone(),
             name: r.experiment_name.clone(),
@@ -312,9 +315,11 @@ impl MetaAggregator {
                     if !matches!(exp.status, ExperimentStatus::Completed) || exp.sample_size == 0 {
                         continue;
                     }
-                    let ci_width = (exp.confidence_interval.1 - exp.confidence_interval.0).abs();
-                    let se = if ci_width > 0.0 {
-                        ci_width / 3.92
+                    let ci_width = ((exp.confidence_interval.1 / 3.92)
+                        - (exp.confidence_interval.0 / 3.92))
+                        .abs();
+                    let se = if ci_width > 0.0 && ci_width.is_finite() {
+                        ci_width
                     } else {
                         (4.0 / exp.sample_size as f64).sqrt()
                     };

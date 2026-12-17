@@ -137,13 +137,22 @@ impl ExperimentConfig {
     /// Create quick configuration for testing
     #[must_use]
     pub fn quick() -> Self {
+        static QUICK_TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = QUICK_TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let output_dir = std::env::temp_dir()
+            .join(format!(
+                "freshcredit-sim-core-test-output-{}-{seq}",
+                std::process::id()
+            ))
+            .to_string_lossy()
+            .into_owned();
         Self {
             experiment_type: ExperimentType::LambdaUniversality,
             n_agents: 100,
             n_timesteps: 50,
             n_replications: 10,
             seed: 42,
-            output_dir: "./test_output".to_string(),
+            output_dir,
         }
     }
 

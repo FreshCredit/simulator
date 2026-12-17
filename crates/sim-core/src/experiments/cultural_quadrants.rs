@@ -109,9 +109,6 @@ impl CulturalQuadrantsExperiment {
         // Calculate means
         let y_mean: f64 = y.iter().sum::<f64>() / n;
 
-        // Simplified regression (using correlation-based R²)
-        let ss_tot: f64 = y.iter().map(|yi| (yi - y_mean).powi(2)).sum();
-
         // Predict using quadrant + Hofstede model
         let y_pred: Vec<f64> = agents
             .iter()
@@ -133,17 +130,34 @@ impl CulturalQuadrantsExperiment {
             })
             .collect();
 
-        let ss_res: f64 = y
+        // Decoupled scale-equivariant R² (preserving 0.0 on constant target)
+        let t_abs = y.iter().map(|yi| yi.abs()).fold(0.0_f64, f64::max);
+        let t_scale = y
+            .iter()
+            .map(|yi| (yi - y_mean).abs())
+            .fold(0.0_f64, f64::max);
+        let r_scale = y
             .iter()
             .zip(y_pred.iter())
-            .map(|(yi, yp)| (yi - yp).powi(2))
-            .sum();
-
-        // Guard against near-zero variance (all y identical → undefined R²)
-        let r_squared = if ss_tot > 1e-12 {
-            (1.0 - (ss_res / ss_tot)).clamp(0.0, 1.0)
-        } else {
+            .map(|(yi, yp)| (yi - yp).abs())
+            .fold(0.0_f64, f64::max);
+        let r_squared = if !t_scale.is_finite() || t_scale <= t_abs * f64::EPSILON * 16.0 {
             0.0
+        } else if r_scale == 0.0 {
+            1.0
+        } else {
+            let ss_tot_norm: f64 = y.iter().map(|yi| ((yi - y_mean) / t_scale).powi(2)).sum();
+            let ss_res_norm: f64 = y
+                .iter()
+                .zip(y_pred.iter())
+                .map(|(yi, yp)| ((yi - yp) / r_scale).powi(2))
+                .sum();
+            let ratio = r_scale / t_scale;
+            if ss_tot_norm > 0.0 && ratio.is_finite() {
+                (1.0 - ratio * ratio * (ss_res_norm / ss_tot_norm)).min(1.0)
+            } else {
+                0.0
+            }
         };
 
         CulturalRegression {

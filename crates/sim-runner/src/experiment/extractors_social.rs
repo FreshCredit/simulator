@@ -129,17 +129,31 @@ impl ExperimentRunner {
         let n = pairs.len() as f64;
         let mean_x = pairs.iter().map(|(x, _)| *x).sum::<f64>() / n;
         let mean_y = pairs.iter().map(|(_, y)| *y).sum::<f64>() / n;
-        let sxx: f64 = pairs.iter().map(|(x, _)| (*x - mean_x).powi(2)).sum();
-        if sxx <= 1e-12 {
+        let x_scale = pairs
+            .iter()
+            .map(|(x, _)| (*x - mean_x).abs())
+            .fold(0.0_f64, f64::max);
+        let x_abs = pairs.iter().map(|(x, _)| x.abs()).fold(0.0_f64, f64::max);
+        if !x_scale.is_finite() || x_scale <= x_abs * f64::EPSILON * 16.0 {
             metrics.insert("gdp_r2".to_string(), 0.0);
             metrics.insert("total_gdp".to_string(), pairs.iter().map(|(_, y)| *y).sum());
             return metrics;
         }
-        let sxy: f64 = pairs
+        let inv_x = 1.0 / x_scale;
+        let sxx_norm: f64 = pairs
             .iter()
-            .map(|(x, y)| (*x - mean_x) * (*y - mean_y))
+            .map(|(x, _)| ((*x - mean_x) * inv_x).powi(2))
             .sum();
-        let slope = sxy / sxx;
+        if sxx_norm <= 0.0 || !sxx_norm.is_finite() {
+            metrics.insert("gdp_r2".to_string(), 0.0);
+            metrics.insert("total_gdp".to_string(), pairs.iter().map(|(_, y)| *y).sum());
+            return metrics;
+        }
+        let sxy_norm: f64 = pairs
+            .iter()
+            .map(|(x, y)| ((*x - mean_x) * inv_x) * (*y - mean_y))
+            .sum();
+        let slope = (sxy_norm * inv_x) / sxx_norm;
         let intercept = mean_y - slope * mean_x;
         let actual: Vec<f64> = pairs.iter().map(|(_, y)| *y).collect();
         let predicted: Vec<f64> = pairs.iter().map(|(x, _)| intercept + slope * *x).collect();

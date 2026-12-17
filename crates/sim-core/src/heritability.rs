@@ -105,39 +105,10 @@ pub struct HeritabilityAnalysis {
     pub analysis_tick: u64,
 }
 
-/// Compute Pearson correlation coefficient for twin pairs
+/// Compute Pearson correlation coefficient for twin pairs via canonical SSOT primitive
 fn compute_correlation(pairs: &[(f32, f32)]) -> f32 {
-    let finite_pairs: Vec<(f32, f32)> = pairs
-        .iter()
-        .copied()
-        .filter(|&(x, y)| x.is_finite() && y.is_finite())
-        .collect();
-    if finite_pairs.len() < 2 {
-        return 0.0;
-    }
-
-    let n = finite_pairs.len() as f32;
-    let mean_x: f32 = finite_pairs.iter().map(|(x, _)| *x).sum::<f32>() / n;
-    let mean_y: f32 = finite_pairs.iter().map(|(_, y)| *y).sum::<f32>() / n;
-
-    let mut var_x = 0.0f32;
-    let mut var_y = 0.0f32;
-    let mut cov_xy = 0.0f32;
-
-    for (x, y) in &finite_pairs {
-        let dx = x - mean_x;
-        let dy = y - mean_y;
-        var_x += dx * dx;
-        var_y += dy * dy;
-        cov_xy += dx * dy;
-    }
-
-    let denominator = (var_x * var_y).sqrt();
-    if denominator < 1e-10 {
-        return 0.0;
-    }
-
-    (cov_xy / denominator).clamp(-1.0, 1.0)
+    let (xs, ys): (Vec<f32>, Vec<f32>) = pairs.iter().copied().unzip();
+    crate::stats::pearson_correlation_f32(&xs, &ys)
 }
 
 #[cfg(test)]
@@ -206,5 +177,12 @@ mod tests {
         let pairs = vec![(1.0, 1.0), (f32::NAN, 2.0), (2.0, 2.0), (3.0, 3.0)];
         let r = compute_correlation(&pairs);
         assert!((r - 1.0).abs() < 0.001);
+
+        let tiny = vec![
+            (1.0e-25_f32, 2.0e-25),
+            (2.0e-25, 4.0e-25),
+            (3.0e-25, 6.0e-25),
+        ];
+        assert!((compute_correlation(&tiny) - 1.0).abs() < 1e-5);
     }
 }

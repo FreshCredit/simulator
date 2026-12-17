@@ -206,13 +206,19 @@ impl CrossValidator {
                 continue;
             }
             let n = values.len();
-            let m = values.iter().sum::<f64>() / n as f64;
-            let variance = if n > 1 {
-                values.iter().map(|&v| (v - m).powi(2)).sum::<f64>() / (n - 1) as f64
+            let max_abs = values.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            let (m, s) = if max_abs > 0.0 && max_abs.is_finite() {
+                let inv = 1.0 / max_abs;
+                let u_m = values.iter().map(|&v| v * inv).sum::<f64>() / n as f64;
+                let u_var = if n > 1 {
+                    values.iter().map(|&v| (v * inv - u_m).powi(2)).sum::<f64>() / (n - 1) as f64
+                } else {
+                    0.0
+                };
+                (u_m * max_abs, u_var.sqrt() * max_abs)
             } else {
-                0.0
+                (0.0, 0.0)
             };
-            let s = variance.sqrt();
             let min_val = values.iter().copied().fold(f64::INFINITY, f64::min);
             let max_val = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let ci_margin = if n > 1 {
@@ -439,8 +445,16 @@ impl Default for BaselineModel {
 // TAG: surface=simulation owner=platform-team rule=GENERAL-001
 impl Model for BaselineModel {
     fn fit(&mut self, _features: &[Vec<f64>], target: &[f64]) {
-        if !target.is_empty() {
-            self.mean_target = target.iter().sum::<f64>() / target.len() as f64;
+        let clean: Vec<f64> = target.iter().copied().filter(|v| v.is_finite()).collect();
+        if !clean.is_empty() {
+            let max_abs = clean.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            if max_abs > 0.0 && max_abs.is_finite() {
+                self.mean_target = (clean.iter().map(|&v| v / max_abs).sum::<f64>()
+                    / clean.len() as f64)
+                    * max_abs;
+            } else {
+                self.mean_target = 0.0;
+            }
         }
     }
 

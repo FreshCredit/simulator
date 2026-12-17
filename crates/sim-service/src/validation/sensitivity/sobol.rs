@@ -130,9 +130,11 @@ impl SobolAnalyzer {
                         |b, a, c, n| self.compute_s1(b, a, c, n),
                         &mut rng,
                     );
+                    let s1_lo = s1_lower.clamp(0.0, 1.0);
+                    let s1_hi = s1_upper.clamp(0.0, 1.0);
                     confidence_intervals.insert(
                         format!("{}_S1", param.name),
-                        (s1_lower.max(0.0), s1_upper.min(1.0)),
+                        (s1_lo.min(s1_hi), s1_lo.max(s1_hi)),
                     );
 
                     let (st_lower, st_upper) = super::sobol_sampling::bootstrap_confidence_interval(
@@ -144,8 +146,10 @@ impl SobolAnalyzer {
                         |a, b, c, n| self.compute_st(a, b, c, n),
                         &mut rng,
                     );
+                    let st_lo = st_lower.clamp(0.0, 1.0);
+                    let st_hi = st_upper.clamp(0.0, 1.0);
                     confidence_intervals
-                        .insert(param.name.clone(), (st_lower.max(0.0), st_upper.min(1.0)));
+                        .insert(param.name.clone(), (st_lo.min(st_hi), st_lo.max(st_hi)));
                 }
             }
 
@@ -172,7 +176,11 @@ impl SobolAnalyzer {
                 .iter()
                 .filter_map(|k| s1_indices.get(*k).map(|i| i.value))
                 .sum();
-            let r_squared = Some(sum_s1.min(1.0));
+            let r_squared = if sum_s1.is_finite() {
+                Some(sum_s1.clamp(0.0, 1.0))
+            } else {
+                Some(0.0)
+            };
 
             output_results.insert(
                 output.clone(),
@@ -740,5 +748,38 @@ mod tests {
             micro_st_x1 > 0.05,
             "Micro-scale Normal/LogNormal [0, 1e-15] parameter must retain positive ST, got {micro_st_x1}"
         );
+    }
+
+    #[test]
+    fn test_sobol_bootstrap_cis_never_invert_on_zero_or_negative_samples() {
+        let config = SobolConfig {
+            n: 32,
+            calc_second_order: false,
+            num_bootstrap: 50,
+        };
+        let analyzer = SobolAnalyzer::new(config);
+        let params = vec![SensitivityParameter {
+            name: "x1".to_string(),
+            param_type: ParameterType::Continuous,
+            baseline: 0.5,
+            lower: 0.0,
+            upper: 1.0,
+            distribution: DistributionType::Uniform,
+        }];
+        let res = analyzer.analyze(
+            &params,
+            &["y".to_string()],
+            |_| {
+                let mut out = HashMap::new();
+                out.insert("y".to_string(), 7.0);
+                out
+            },
+            Some(123),
+        );
+        let cis = &res.output_results["y"].confidence_intervals;
+        for (lo, hi) in cis.values() {
+            assert!(lo.is_finite() && hi.is_finite());
+            assert!(0.0 <= *lo && *lo <= *hi && *hi <= 1.0);
+        }
     }
 }

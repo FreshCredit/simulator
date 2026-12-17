@@ -66,8 +66,7 @@ impl ForestPlot {
         let mut data = self.generate(result);
         data.studies.sort_by(|a, b| {
             a.effect_size
-                .partial_cmp(&b.effect_size)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&b.effect_size)
                 .then_with(|| a.id.cmp(&b.id))
         });
         data
@@ -78,12 +77,8 @@ impl ForestPlot {
     pub fn generate_with_weights(&self, result: &MetaAnalysisResult) -> ForestPlotData {
         let mut data = self.generate(result);
         // Sort by weight descending for visual impact with deterministic ID tie-break
-        data.studies.sort_by(|a, b| {
-            b.weight
-                .partial_cmp(&a.weight)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        data.studies
+            .sort_by(|a, b| b.weight.total_cmp(&a.weight).then_with(|| a.id.cmp(&b.id)));
         data
     }
 }

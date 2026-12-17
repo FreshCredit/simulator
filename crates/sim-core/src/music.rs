@@ -627,53 +627,57 @@ pub fn compute_genre_personality_correlation(
     correlations
 }
 
-/// Point-biserial correlation (trait continuous, genre categorical)
+/// Point-biserial / ANOVA correlation ratio `eta = sqrt(SS_between / SS_total)` in `[0.0, 1.0]`
+/// over the common valid sample (`val.is_finite() && cat < 5`), L_inf-scaled in f64.
 fn point_biserial_correlation(continuous: &[f32], categorical: &[usize]) -> f32 {
-    if continuous.len() != categorical.len() || continuous.is_empty() {
+    let valid: Vec<(f64, usize)> = continuous
+        .iter()
+        .zip(categorical.iter())
+        .filter_map(|(&x, &cat)| (x.is_finite() && cat < 5).then_some((f64::from(x), cat)))
+        .collect();
+    if valid.len() < 2 {
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
         return 0.0;
     }
 
-    let n = continuous.len() as f32;
-    let mean_overall = continuous.iter().sum::<f32>() / n;
-
-    // For each genre, compute mean trait value
-    let mut genre_means = [0.0; 5];
-    let mut genre_counts = [0; 5];
-
-    for (i, &cat) in categorical.iter().enumerate() {
-        if cat < 5 {
-            genre_means[cat] += continuous[i];
-            genre_counts[cat] += 1;
-        }
-    }
-
-    for g in 0..5 {
-        if genre_counts[g] > 0 {
-            genre_means[g] /= genre_counts[g] as f32;
-        }
-    }
-
-    // Law of Total Variance: SS_between = sum_g n_g * (mean_g - mean_overall)^2
-    // SS_total = sum_i (x_i - mean_overall)^2
-    // Correlation ratio eta = sqrt(SS_between / SS_total) in [0.0, 1.0]
-    let mut ss_between = 0.0f32;
-    for g in 0..5 {
-        if genre_counts[g] > 0 {
-            ss_between += genre_counts[g] as f32 * (genre_means[g] - mean_overall).powi(2);
-        }
-    }
-
-    let mut ss_total = 0.0f32;
-    for &val in continuous {
-        ss_total += (val - mean_overall).powi(2);
-    }
-
-    if ss_total <= 1e-12 {
+    let n = valid.len() as f64;
+    let mean_overall = valid.iter().map(|&(x, _)| x).sum::<f64>() / n;
+    let scale = valid
+        .iter()
+        .map(|&(x, _)| (x - mean_overall).abs())
+        .fold(0.0_f64, f64::max);
+    let abs_max = valid.iter().map(|&(x, _)| x.abs()).fold(0.0_f64, f64::max);
+    if !scale.is_finite() || scale == 0.0 || scale <= abs_max * f64::from(f32::EPSILON) * 8.0 {
         return 0.0;
     }
 
-    (ss_between / ss_total).clamp(0.0, 1.0).sqrt()
+    let mut genre_sums = [0.0_f64; 5];
+    let mut genre_counts = [0usize; 5];
+    for &(x, cat) in &valid {
+        genre_sums[cat] += (x - mean_overall) / scale;
+        genre_counts[cat] += 1;
+    }
+
+    let mut ss_between = 0.0_f64;
+    for g in 0..5 {
+        if genre_counts[g] > 0 {
+            let group_dev = genre_sums[g] / genre_counts[g] as f64;
+            ss_between += genre_counts[g] as f64 * group_dev * group_dev;
+        }
+    }
+
+    let ss_total: f64 = valid
+        .iter()
+        .map(|&(x, _)| {
+            let d = (x - mean_overall) / scale;
+            d * d
+        })
+        .sum();
+
+    if !ss_total.is_finite() || ss_total <= 0.0 {
+        return 0.0;
+    }
+    ((ss_between / ss_total).clamp(0.0, 1.0).sqrt()) as f32
 }
 
 // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -1330,5 +1334,10 @@ mod tests {
             (r1 - r2).abs() < 1e-5,
             "Correlation ratio must be scale-invariant: r1={r1}, r2={r2}"
         );
+
+        let with_invalid = vec![10.0, 12.0, 20.0, 22.0, 1.0e6, f32::NAN];
+        let cats_invalid = vec![0, 0, 1, 1, 99, 2];
+        let r_valid = point_biserial_correlation(&with_invalid, &cats_invalid);
+        assert!(r_valid >= 0.0 && r_valid <= 1.0 && r_valid > 0.9);
     }
 }

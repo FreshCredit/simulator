@@ -304,36 +304,66 @@ impl EconomicModelComparison {
         }
     }
 
-    /// Calculate R-squared
+    /// Calculate R-squared (scale-equivariant, uncensored negative out-of-sample R²)
     fn r_squared(&self, actual: &[f64], predicted: &[f64]) -> f64 {
         if actual.len() != predicted.len() || actual.is_empty() {
             return 0.0;
         }
-
         let clean: Vec<(f64, f64)> = actual
             .iter()
             .zip(predicted.iter())
             .filter(|&(&a, &p)| a.is_finite() && p.is_finite())
             .map(|(&a, &p)| (a, p))
             .collect();
-
         if clean.len() < 2 {
             return 0.0;
         }
-
         let n = clean.len() as f64;
         let mean_actual = clean.iter().map(|(a, _)| a).sum::<f64>() / n;
-        let ss_total: f64 = clean.iter().map(|(a, _)| (a - mean_actual).powi(2)).sum();
-        let ss_residual: f64 = clean.iter().map(|(a, p)| (a - p).powi(2)).sum();
-
-        if ss_total <= 1e-12 || !ss_total.is_finite() || !ss_residual.is_finite() {
+        let t_abs = clean.iter().map(|(a, _)| a.abs()).fold(0.0_f64, f64::max);
+        let t_scale = clean
+            .iter()
+            .map(|(a, _)| (a - mean_actual).abs())
+            .fold(0.0_f64, f64::max);
+        let r_scale = clean
+            .iter()
+            .map(|(a, p)| (a - p).abs())
+            .fold(0.0_f64, f64::max);
+        let const_tol = t_abs * f64::EPSILON * 16.0;
+        if !t_scale.is_finite() || t_scale == 0.0 || t_scale <= const_tol {
+            return if r_scale.is_finite() && r_scale <= const_tol {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        if !r_scale.is_finite() {
             return 0.0;
         }
-
-        (1.0 - (ss_residual / ss_total)).clamp(0.0, 1.0)
+        if r_scale == 0.0 {
+            return 1.0;
+        }
+        let ss_tot_norm: f64 = clean
+            .iter()
+            .map(|(a, _)| ((a - mean_actual) / t_scale).powi(2))
+            .sum();
+        let ss_res_norm: f64 = clean.iter().map(|(a, p)| ((a - p) / r_scale).powi(2)).sum();
+        if !ss_tot_norm.is_finite() || ss_tot_norm <= 0.0 || !ss_res_norm.is_finite() {
+            return 0.0;
+        }
+        let ratio = r_scale / t_scale;
+        if !ratio.is_finite() {
+            return -f64::MAX;
+        }
+        let ss_ratio = ratio * ratio * (ss_res_norm / ss_tot_norm);
+        if ss_ratio.is_finite() {
+            (1.0 - ss_ratio).min(1.0)
+        } else {
+            -f64::MAX
+        }
     }
 
-    /// Calculate AIC (Akaike Information Criterion)
+    /// Calculate AIC (Akaike Information Criterion) with exact scale-equivariant ΔAIC
     fn aic(&self, actual: &[f64], predicted: &[f64], k: usize) -> f64 {
         let clean: Vec<(f64, f64)> = actual
             .iter()
@@ -341,15 +371,22 @@ impl EconomicModelComparison {
             .filter(|&(&a, &p)| a.is_finite() && p.is_finite())
             .map(|(&a, &p)| (a, p))
             .collect();
-
         if clean.is_empty() {
             return 0.0;
         }
-
         let n = clean.len() as f64;
-        let rss: f64 = clean.iter().map(|(a, p)| (a - p).powi(2)).sum();
-        let variance_est = (rss / n).max(1e-12);
-        n * variance_est.ln() + 2.0 * k as f64
+        let y_scale = clean.iter().map(|(a, _)| a.abs()).fold(0.0_f64, f64::max);
+        let r_scale = clean
+            .iter()
+            .map(|(a, p)| (a - p).abs())
+            .fold(0.0_f64, f64::max);
+        let rel_floor = (y_scale * f64::EPSILON).max(f64::MIN_POSITIVE);
+        if !r_scale.is_finite() || r_scale <= rel_floor {
+            return n * (2.0 * rel_floor.ln()) + 2.0 * k as f64;
+        }
+        let rss_norm: f64 = clean.iter().map(|(a, p)| ((a - p) / r_scale).powi(2)).sum();
+        let log_var = 2.0 * r_scale.ln() + (rss_norm / n).max(f64::MIN_POSITIVE).ln();
+        n * log_var + 2.0 * k as f64
     }
 }
 
@@ -374,7 +411,7 @@ impl Experiment for EconomicModelComparison {
         let mrw = self.mrw_model(data);
         let trust = self.trust_model(data);
 
-        let models = [solow, mrw.clone(), trust.clone()];
+        let models = [solow.clone(), mrw.clone(), trust.clone()];
 
         // Find best model by AIC
         let best_aic = models.iter().map(|m| m.aic).fold(f64::INFINITY, f64::min);
@@ -386,24 +423,11 @@ impl Experiment for EconomicModelComparison {
         // Trust model should improve on MRW
         let improvement_over_mrw = mrw.aic - trust.aic;
 
-        // Calculate trust × institutions interaction
+        // Calculate trust × institutions interaction via canonical SSOT Pearson
         let inst_trust_corr = {
             let inst: Vec<f64> = data.iter().map(|c| c.institutional_quality).collect();
             let trust: Vec<f64> = data.iter().map(|c| c.trust_level).collect();
-
-            let n = inst.len() as f64;
-            let mean_i = inst.iter().sum::<f64>() / n;
-            let mean_t = trust.iter().sum::<f64>() / n;
-
-            let num: f64 = inst
-                .iter()
-                .zip(trust.iter())
-                .map(|(i, t)| (i - mean_i) * (t - mean_t))
-                .sum();
-            let den_i: f64 = inst.iter().map(|i| (i - mean_i).powi(2)).sum();
-            let den_t: f64 = trust.iter().map(|t| (t - mean_t).powi(2)).sum();
-
-            num / (den_i * den_t).sqrt()
+            crate::stats::pearson_correlation_f64(&inst, &trust)
         };
 
         // Validation criteria
@@ -430,7 +454,8 @@ impl Experiment for EconomicModelComparison {
             .collect();
 
         let metrics = json!({
-            "solow_r2": data.iter().map(|c| c.gdp_per_capita).collect::<Vec<_>>(),
+            "solow_r2": solow.r_squared,
+            "mrw_r2": mrw.r_squared,
             "trust_r2": trust.r_squared,
             "trust_aic": trust.aic,
             "improvement_over_mrw": improvement_over_mrw,
@@ -482,5 +507,29 @@ mod tests {
         // Both should produce predictions
         assert!(solow.predictions.iter().all(|&p| p > 0.0));
         assert!(trust.predictions.iter().all(|&p| p > 0.0));
+    }
+
+    #[test]
+    fn test_economic_model_comparison_metrics_and_delta_aic_scale_invariance() {
+        let exp = EconomicModelComparison::new();
+        let res = exp.run(&ExperimentConfig::quick()).unwrap();
+        assert!(res.metrics["solow_r2"].as_f64().is_some());
+        assert!(res.metrics["mrw_r2"].as_f64().is_some());
+
+        let y = [1.0, 2.0, 3.0, 4.0, 5.0];
+        let p1 = [1.1, 1.9, 3.2, 3.8, 5.1];
+        let p2 = [0.5, 1.5, 2.5, 3.5, 4.5];
+        let delta_base = exp.aic(&y, &p1, 2) - exp.aic(&y, &p2, 1);
+
+        let scale = 1e-120;
+        let y_s: Vec<f64> = y.iter().map(|v| v * scale).collect();
+        let p1_s: Vec<f64> = p1.iter().map(|v| v * scale).collect();
+        let p2_s: Vec<f64> = p2.iter().map(|v| v * scale).collect();
+        let delta_micro = exp.aic(&y_s, &p1_s, 2) - exp.aic(&y_s, &p2_s, 1);
+        assert!(
+            (delta_base - delta_micro).abs() < 1e-10,
+            "Delta AIC must be invariant under scaling: base={delta_base}, micro={delta_micro}"
+        );
+        assert!(exp.r_squared(&[1.0, 2.0, 3.0], &[10.0, -5.0, 20.0]) < 0.0);
     }
 }

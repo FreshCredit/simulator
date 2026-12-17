@@ -187,16 +187,31 @@ fn apply_householder_col(mat: &mut [Vec<f64>], rhs: &mut [f64], j: usize, row: u
 }
 
 /// Householder QR residual sum of squares for OLS regression `y ~ cols`,
-/// skipping rank-deficient / collinear columns in a scale-relative way so
-/// constant or linearly dependent regressors add zero spurious variance reduction.
+/// equilibrating each column by its L_inf norm (preserving span(X D) == span(X))
+/// and scaling `rhs` by its L_inf norm so extreme magnitudes (e.g., 1e-180 or 1e+180)
+/// never underflow/overflow `tail_sq` or `rss`.
 fn ols_qr_rss(cols: &[Vec<f64>], y: &[f64]) -> Option<(f64, usize)> {
     let n = y.len();
     let p = cols.len();
     if n <= p || cols.iter().any(|c| c.len() != n) {
         return None;
     }
-    let mut mat: Vec<Vec<f64>> = cols.to_vec();
-    let mut rhs = y.to_vec();
+    let mut mat: Vec<Vec<f64>> = cols
+        .iter()
+        .map(|col| {
+            let scale = col.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+            if scale.is_finite() && scale > 0.0 {
+                col.iter().map(|v| v / scale).collect()
+            } else {
+                vec![0.0; n]
+            }
+        })
+        .collect();
+    let y_scale = y.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if !y_scale.is_finite() || y_scale == 0.0 {
+        return Some((0.0, 0));
+    }
+    let mut rhs: Vec<f64> = y.iter().map(|v| v / y_scale).collect();
     let mut row = 0usize;
 
     for j in 0..p {
@@ -207,8 +222,8 @@ fn ols_qr_rss(cols: &[Vec<f64>], y: &[f64]) -> Option<(f64, usize)> {
             }
         }
     }
-    let rss: f64 = rhs[row..].iter().map(|v| v * v).sum();
-    Some((rss, row))
+    let rss_scaled: f64 = rhs[row..].iter().map(|v| v * v).sum();
+    Some((rss_scaled * y_scale * y_scale, row))
 }
 
 /// Granger causality F-test comparing restricted AR(p) vs unrestricted ADL(p,p)
@@ -237,8 +252,12 @@ pub fn granger_causality_test(x: &[f64], y: &[f64], max_lag: usize) -> Statistic
     let t_obs = n - max_lag;
     let y_target: Vec<f64> = y[max_lag..].to_vec();
     let mean_y = y_target.iter().sum::<f64>() / t_obs as f64;
-    let tss_y: f64 = y_target.iter().map(|v| (v - mean_y).powi(2)).sum();
-    if !tss_y.is_finite() || tss_y <= f64::MIN_POSITIVE {
+    let y_dev_max = y_target
+        .iter()
+        .map(|v| (v - mean_y).abs())
+        .fold(0.0_f64, f64::max);
+    let y_abs_max = y_target.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if !y_dev_max.is_finite() || y_dev_max <= 0.0 || y_dev_max <= y_abs_max * f64::EPSILON * 16.0 {
         return StatisticalTestResult {
             test_name: "Granger Causality".to_string(),
             statistic: 0.0,
@@ -247,6 +266,9 @@ pub fn granger_causality_test(x: &[f64], y: &[f64], max_lag: usize) -> Statistic
             interpretation: "Target series is constant".to_string(),
         };
     }
+
+    let y_norm: Vec<f64> = y_target.iter().map(|v| (v - mean_y) / y_dev_max).collect();
+    let tss_y_norm: f64 = y_norm.iter().map(|v| v * v).sum();
 
     let mut cols_r: Vec<Vec<f64>> = Vec::with_capacity(1 + max_lag);
     cols_r.push(vec![1.0; t_obs]);
@@ -258,10 +280,9 @@ pub fn granger_causality_test(x: &[f64], y: &[f64], max_lag: usize) -> Statistic
         cols_u.push((max_lag..n).map(|t| x[t - lag]).collect());
     }
 
-    let (Some((rss_r, _)), Some((rss_u, rank_u))) = (
-        ols_qr_rss(&cols_r, &y_target),
-        ols_qr_rss(&cols_u, &y_target),
-    ) else {
+    let (Some((rss_r, _)), Some((rss_u, rank_u))) =
+        (ols_qr_rss(&cols_r, &y_norm), ols_qr_rss(&cols_u, &y_norm))
+    else {
         return StatisticalTestResult {
             test_name: "Granger Causality".to_string(),
             statistic: 0.0,
@@ -273,7 +294,7 @@ pub fn granger_causality_test(x: &[f64], y: &[f64], max_lag: usize) -> Statistic
 
     let df1 = max_lag as f64;
     let df2 = t_obs.saturating_sub(rank_u.max(2 * max_lag + 1)) as f64;
-    let rss_floor = tss_y * f64::EPSILON * 64.0;
+    let rss_floor = tss_y_norm * f64::EPSILON * 64.0;
     let (f_statistic, p_value) = if df2 < 1.0 || rss_r <= rss_u + rss_floor * 0.25 {
         (0.0, 1.0)
     } else if rss_u <= rss_floor {
@@ -324,6 +345,25 @@ fn calculate_correlation(x: &[f64], y: &[f64]) -> f64 {
     let n = pairs.len() as f64;
     let mean_x: f64 = pairs.iter().map(|p| p.0).sum::<f64>() / n;
     let mean_y: f64 = pairs.iter().map(|p| p.1).sum::<f64>() / n;
+    let sx = pairs
+        .iter()
+        .map(|p| (p.0 - mean_x).abs())
+        .fold(0.0_f64, f64::max);
+    let sy = pairs
+        .iter()
+        .map(|p| (p.1 - mean_y).abs())
+        .fold(0.0_f64, f64::max);
+    let max_x = pairs.iter().map(|p| p.0.abs()).fold(0.0_f64, f64::max);
+    let max_y = pairs.iter().map(|p| p.1.abs()).fold(0.0_f64, f64::max);
+    if !sx.is_finite()
+        || !sy.is_finite()
+        || sx == 0.0
+        || sy == 0.0
+        || sx <= max_x * f64::EPSILON * 16.0
+        || sy <= max_y * f64::EPSILON * 16.0
+    {
+        return 0.0;
+    }
 
     // TAG: surface=blockchain owner=blockchain-team rule=BC-001
     let mut numerator = 0.0;
@@ -331,19 +371,11 @@ fn calculate_correlation(x: &[f64], y: &[f64]) -> f64 {
     let mut denom_y = 0.0;
 
     for &(xi, yi) in &pairs {
-        let dx = xi - mean_x;
-        let dy = yi - mean_y;
+        let dx = (xi - mean_x) / sx;
+        let dy = (yi - mean_y) / sy;
         numerator += dx * dy;
         denom_x += dx * dx;
         denom_y += dy * dy;
-    }
-
-    let max_x = pairs.iter().map(|p| p.0.abs()).fold(0.0_f64, f64::max);
-    let max_y = pairs.iter().map(|p| p.1.abs()).fold(0.0_f64, f64::max);
-    let noise_x = (max_x * f64::EPSILON * 16.0).powi(2).max(f64::MIN_POSITIVE);
-    let noise_y = (max_y * f64::EPSILON * 16.0).powi(2).max(f64::MIN_POSITIVE);
-    if denom_x <= noise_x || denom_y <= noise_y {
-        return 0.0;
     }
 
     let denom = (denom_x * denom_y).sqrt();
@@ -758,14 +790,37 @@ mod tests {
 
     #[test]
     fn test_micro_scale_mann_whitney_and_correlation_and_exact_ties() {
-        let a = vec![1e-18, 2e-18, 3e-18, 4e-18, 5e-18];
-        let b = vec![6e-18, 7e-18, 8e-18, 9e-18, 10e-18];
+        let a = vec![1e-180, 2e-180, 3e-180, 4e-180, 5e-180];
+        let b = vec![6e-180, 7e-180, 8e-180, 9e-180, 10e-180];
         let mw = mann_whitney_u_test(&a, &b);
         assert!(
             mw.significant,
             "Micro-scale distinct samples must remain significant"
         );
         assert!((calculate_correlation(&a, &b) - 1.0).abs() < 1e-12);
+
+        let mut s = 987654321u64;
+        let mut next_u = || -> f64 {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((s >> 33) as f64) / ((1u64 << 31) as f64)) - 0.5
+        };
+        let n = 80usize;
+        let mut x_micro = vec![0.0; n];
+        let mut y_macro = vec![0.0; n];
+        for t in 1..n {
+            x_micro[t] = (0.7 * (x_micro[t - 1] / 1e-170) + next_u()) * 1e-170;
+            y_macro[t] = (0.5 * (y_macro[t - 1] / 1e170)
+                + 0.9 * (x_micro[t - 1] / 1e-170)
+                + next_u() * 0.05)
+                * 1e170;
+        }
+        let g = granger_causality_test(&x_micro, &y_macro, 2);
+        assert!(
+            g.significant,
+            "Equilibrated QR Granger must handle 1e-170 vs 1e+170: {g:?}"
+        );
     }
     // TAG: surface=blockchain owner=blockchain-team rule=BC-001
 }

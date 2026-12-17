@@ -14,7 +14,7 @@ mod types;
 
 use axum::{
     extract::Request,
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::Response,
     routing::{get, post},
@@ -23,6 +23,7 @@ use axum::{
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::info;
 
@@ -124,6 +125,26 @@ fn get_service_seed() -> anyhow::Result<String> {
 }
 
 const MAX_BRIDGE_BODY_BYTES: usize = 1024 * 1024;
+const BRIDGE_REQUEST_TIMEOUT_SECS: u64 = 30;
+
+async fn security_and_timeout_middleware(req: Request, next: Next) -> Result<Response, StatusCode> {
+    let Ok(mut resp) = tokio::time::timeout(
+        Duration::from_secs(BRIDGE_REQUEST_TIMEOUT_SECS),
+        next.run(req),
+    )
+    .await
+    else {
+        return Err(StatusCode::REQUEST_TIMEOUT);
+    };
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    Ok(resp)
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -155,6 +176,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .route("/health", get(health_handler))
         .merge(protected)
+        .layer(middleware::from_fn(security_and_timeout_middleware))
         .layer(cors_layer())
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             MAX_BRIDGE_BODY_BYTES,

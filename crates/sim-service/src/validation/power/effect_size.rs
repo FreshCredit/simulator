@@ -97,7 +97,12 @@ impl EffectSize for CohenD {
         if !mean1.is_finite() || !mean2.is_finite() || pooled_sd <= 0.0 || !pooled_sd.is_finite() {
             0.0
         } else {
-            (mean1 - mean2) / pooled_sd
+            let d = (mean1 / pooled_sd) - (mean2 / pooled_sd);
+            if d.is_finite() {
+                d
+            } else {
+                0.0
+            }
         }
     }
 
@@ -162,10 +167,16 @@ impl EffectSize for GlassDelta {
         let mean2 = data.group2_mean.unwrap_or(0.0);
         let control_sd = data.group2_std.unwrap_or(0.0);
 
-        if control_sd <= 0.0 || !control_sd.is_finite() {
+        if !mean1.is_finite() || !mean2.is_finite() || !control_sd.is_finite() || control_sd <= 0.0
+        {
             0.0
         } else {
-            (mean1 - mean2) / control_sd
+            let g = (mean1 / control_sd) - (mean2 / control_sd);
+            if g.is_finite() {
+                g
+            } else {
+                0.0
+            }
         }
     }
 

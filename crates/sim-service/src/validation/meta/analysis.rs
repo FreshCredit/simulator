@@ -91,11 +91,12 @@ impl MetaAnalyzer {
         }
     }
 
-    fn calculate_prediction_interval(
+    fn calculate_prediction_interval_scaled(
         &self,
         pooled_effect: f64,
-        pooled_se: f64,
-        tau_squared: f64,
+        norm_pooled_se: f64,
+        tau_norm: f64,
+        se_scale: f64,
         k: usize,
     ) -> Option<(f64, f64)> {
         if matches!(
@@ -103,7 +104,7 @@ impl MetaAnalyzer {
             MetaAnalysisModel::RandomEffects | MetaAnalysisModel::Mixed
         ) && k >= 3
         {
-            let pi_se = (pooled_se.powi(2) + tau_squared).sqrt();
+            let pi_se = norm_pooled_se.hypot(tau_norm.max(0.0).sqrt()) * se_scale;
             let df = (k - 2) as f64;
             let t_critical =
                 self.student_t_quantile(1.0 - (1.0 - self.config.confidence_level) / 2.0, df);
@@ -120,8 +121,9 @@ impl MetaAnalyzer {
         studies: &[Study],
         norm_effects: &[f64],
         norm_variances: &[f64],
-        weights: &[f64],
-        sum_weights: f64,
+        norm_weights: &[f64],
+        norm_sum_weights: f64,
+        se_scale: f64,
     ) -> Vec<StudyResult> {
         let fixed_weights: Vec<f64> = norm_variances
             .iter()
@@ -143,21 +145,22 @@ impl MetaAnalyzer {
             .zip(
                 norm_effects
                     .iter()
-                    .zip(weights.iter().zip(fixed_weights.iter())),
+                    .zip(norm_weights.iter().zip(fixed_weights.iter())),
             )
-            .map(|(s, (&y_norm, (w, w_fe)))| {
-                let w_percent = if sum_weights > 0.0 {
-                    100.0 * w / sum_weights
+            .map(|(s, (&y_norm, (&w_norm, &w_fe)))| {
+                let w_percent = if norm_sum_weights.is_finite() && norm_sum_weights > 0.0 {
+                    100.0 * w_norm / norm_sum_weights
                 } else {
                     0.0
                 };
                 // Cochran's Q decomposition: Q_i = w_{i,FE} * (y_i - \hat{\mu}_{FE})^2 so \sum Q_i == Q
                 let q_contrib = w_fe * (y_norm - mean_fe).powi(2);
+                let weight = (w_norm / se_scale) / se_scale;
                 StudyResult {
                     study_id: s.id.clone(),
                     effect_size: s.effect_size,
                     standard_error: s.standard_error,
-                    weight: *w,
+                    weight,
                     weight_percent: w_percent,
                     q_contribution: q_contrib,
                 }
@@ -190,7 +193,6 @@ impl MetaAnalyzer {
             .collect();
         ses.sort_by(f64::total_cmp);
         let se_scale = ses.get(ses.len() / 2).copied().unwrap_or(1.0);
-        let var_scale = se_scale * se_scale;
 
         let norm_studies: Vec<Study> = studies
             .iter()
@@ -215,7 +217,12 @@ impl MetaAnalyzer {
                 self.estimate_tau_squared(&norm_studies, &norm_variances)
             }
         };
-        let tau_squared = tau_norm * var_scale;
+        let tau_squared = if tau_norm <= 0.0 || !tau_norm.is_finite() {
+            0.0
+        } else {
+            (tau_norm * se_scale) * se_scale
+        };
+        let tau_abs = tau_norm.max(0.0).sqrt() * se_scale;
 
         debug!("Estimated tau² = {}", tau_squared);
 
@@ -224,33 +231,43 @@ impl MetaAnalyzer {
         let pooled_effect =
             Self::calculate_weighted_mean_effect(&norm_studies, &norm_weights, norm_sum_weights)
                 * se_scale;
-        let pooled_se = Self::calculate_pooled_se(norm_sum_weights) * se_scale;
-        let weights: Vec<f64> = norm_weights.iter().map(|&w| w / var_scale).collect();
-        let sum_weights = norm_sum_weights / var_scale;
+        let norm_pooled_se = Self::calculate_pooled_se(norm_sum_weights);
+        let pooled_se = norm_pooled_se * se_scale;
 
         let z_critical = self.z_critical(self.config.confidence_level);
         let ci_lower = pooled_effect - z_critical * pooled_se;
         let ci_upper = pooled_effect + z_critical * pooled_se;
 
-        let prediction_interval =
-            self.calculate_prediction_interval(pooled_effect, pooled_se, tau_squared, k);
+        let prediction_interval = self.calculate_prediction_interval_scaled(
+            pooled_effect,
+            norm_pooled_se,
+            tau_norm,
+            se_scale,
+            k,
+        );
 
         let mut heterogeneity =
             self.calculate_heterogeneity(&norm_studies, &norm_weights, &norm_variances, tau_norm);
         heterogeneity.tau_squared = tau_squared;
-        heterogeneity.tau = tau_squared.max(0.0).sqrt();
+        heterogeneity.tau = tau_abs;
 
         let study_results = Self::build_individual_study_results(
             studies,
             &norm_effects,
             &norm_variances,
-            &weights,
-            sum_weights,
+            &norm_weights,
+            norm_sum_weights,
+            se_scale,
         );
 
         let bias_tests = self.test_publication_bias(studies);
-        let model_fit =
-            self.calculate_model_fit(studies, &study_results, pooled_effect, tau_squared);
+        let model_fit = super::heterogeneity::calculate_model_fit_from_norm(
+            &self.config,
+            studies,
+            pooled_effect,
+            tau_norm,
+            se_scale,
+        );
 
         MetaAnalysisResult {
             config: self.config.clone(),
@@ -287,23 +304,6 @@ impl MetaAnalyzer {
     /// Test for publication bias
     fn test_publication_bias(&self, studies: &[Study]) -> Vec<BiasTestResult> {
         super::bias::test_publication_bias(&self.config, studies)
-    }
-
-    /// Calculate model fit statistics
-    fn calculate_model_fit(
-        &self,
-        studies: &[Study],
-        study_results: &[StudyResult],
-        pooled_effect: f64,
-        tau_squared: f64,
-    ) -> ModelFitStats {
-        super::heterogeneity::calculate_model_fit_with_config(
-            &self.config,
-            studies,
-            study_results,
-            pooled_effect,
-            tau_squared,
-        )
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -780,6 +780,54 @@ mod tests {
                     "{method:?} scale {c} log_likelihood Jacobian drifted: {ll_s} vs {}",
                     ll_u - k_eff * c.ln()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn test_meta_analysis_extreme_250_scale_weights_pi_tau_and_fixed_effect() {
+        let base_studies = create_test_studies();
+        for model in [
+            MetaAnalysisModel::FixedEffect,
+            MetaAnalysisModel::RandomEffects,
+        ] {
+            let az = MetaAnalyzer::new(MetaAnalysisConfig {
+                model,
+                heterogeneity_method: HeterogeneityMethod::REML,
+                ..Default::default()
+            });
+            let u = az.analyze(&base_studies);
+            let k_eff = if matches!(model, MetaAnalysisModel::RandomEffects) {
+                u.k as f64 - 1.0
+            } else {
+                u.k as f64
+            };
+            for &c in &[1e-250_f64, 1e250_f64] {
+                let scaled: Vec<Study> = base_studies
+                    .iter()
+                    .map(|s| Study {
+                        effect_size: s.effect_size * c,
+                        standard_error: s.standard_error * c,
+                        ..s.clone()
+                    })
+                    .collect();
+                let res = az.analyze(&scaled);
+                assert!(res.heterogeneity.tau_squared.is_finite() || c > 1e150);
+                assert!((res.heterogeneity.tau / c - u.heterogeneity.tau).abs() < 1e-11);
+                assert!((res.pooled_effect / c - u.pooled_effect).abs() < 1e-11);
+                assert!((res.pooled_se / c - u.pooled_se).abs() < 1e-11);
+                for (sr_s, sr_u) in res.study_results.iter().zip(u.study_results.iter()) {
+                    assert!((sr_s.weight_percent - sr_u.weight_percent).abs() < 1e-11);
+                }
+                if let (Some((pi_lo_s, pi_hi_s)), Some((pi_lo_u, pi_hi_u))) =
+                    (res.prediction_interval, u.prediction_interval)
+                {
+                    assert!((pi_lo_s / c - pi_lo_u).abs() < 1e-11);
+                    assert!((pi_hi_s / c - pi_hi_u).abs() < 1e-11);
+                }
+                let ll_u = u.model_fit.log_likelihood.unwrap();
+                let ll_s = res.model_fit.log_likelihood.unwrap();
+                assert!((ll_s - (ll_u - k_eff * c.ln())).abs() < 1e-9);
             }
         }
     }

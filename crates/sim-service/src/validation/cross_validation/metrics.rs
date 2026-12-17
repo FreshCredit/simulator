@@ -9,187 +9,178 @@ use super::types::{Metric, Predictions};
 #[derive(Debug)]
 pub struct RegressionMetrics;
 
+fn finite_prediction_pairs(predictions: &Predictions) -> Vec<(f64, f64)> {
+    let n = predictions
+        .true_values
+        .len()
+        .min(predictions.predicted.len());
+    if n == 0 {
+        return Vec::new();
+    }
+    predictions.true_values[..n]
+        .iter()
+        .zip(predictions.predicted[..n].iter())
+        .filter(|(&t, &p)| t.is_finite() && p.is_finite())
+        .map(|(&t, &p)| (t, p))
+        .collect()
+}
+
+fn max_pair_abs_scale(pairs: &[(f64, f64)]) -> f64 {
+    pairs
+        .iter()
+        .flat_map(|&(t, p)| [t.abs(), p.abs()])
+        .fold(0.0_f64, f64::max)
+}
+
+fn safe_scale_ratio_result(res_norm: f64, tot_norm: f64, r_scale: f64, t_scale: f64) -> f64 {
+    let scale_ratio = r_scale / t_scale;
+    if !scale_ratio.is_finite() {
+        return -f64::MAX;
+    }
+    let ratio = (res_norm / tot_norm) * scale_ratio * scale_ratio;
+    if !ratio.is_finite() {
+        return -f64::MAX;
+    }
+    (1.0 - ratio).min(1.0)
+}
+
 impl RegressionMetrics {
     /// Mean Squared Error
     #[must_use]
     pub fn mse(predictions: &Predictions) -> f64 {
-        let n = predictions
-            .true_values
-            .len()
-            .min(predictions.predicted.len());
-        if n == 0 {
+        let pairs = finite_prediction_pairs(predictions);
+        if pairs.is_empty() {
             return 0.0;
         }
-        let diffs: Vec<f64> = predictions.true_values[..n]
-            .iter()
-            .zip(predictions.predicted[..n].iter())
-            .filter(|(&t, &p)| t.is_finite() && p.is_finite())
-            .map(|(&t, &p)| (t - p).powi(2))
-            .collect();
-        if diffs.is_empty() {
-            return 0.0;
-        }
-        diffs.iter().sum::<f64>() / diffs.len() as f64
+        pairs.iter().map(|&(t, p)| (t - p).powi(2)).sum::<f64>() / pairs.len() as f64
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Root Mean Squared Error
+    /// Root Mean Squared Error ($L_\infty$-equilibrated for 1-homogeneity across $[10^{-250}, 10^{250}]$)
     #[must_use]
     pub fn rmse(predictions: &Predictions) -> f64 {
-        Self::mse(predictions).sqrt()
-    }
-
-    /// Mean Absolute Error
-    #[must_use]
-    pub fn mae(predictions: &Predictions) -> f64 {
-        let n = predictions
-            .true_values
-            .len()
-            .min(predictions.predicted.len());
-        if n == 0 {
-            return 0.0;
-        }
-        let diffs: Vec<f64> = predictions.true_values[..n]
-            .iter()
-            .zip(predictions.predicted[..n].iter())
-            .filter(|(&t, &p)| t.is_finite() && p.is_finite())
-            .map(|(&t, &p)| (t - p).abs())
-            .collect();
-        if diffs.is_empty() {
-            return 0.0;
-        }
-        diffs.iter().sum::<f64>() / diffs.len() as f64
-    }
-
-    /// R-squared coefficient ($L_\infty$-equilibrated for scale invariance across regimes)
-    #[must_use]
-    pub fn r2(predictions: &Predictions) -> f64 {
-        let n = predictions
-            .true_values
-            .len()
-            .min(predictions.predicted.len());
-        if n == 0 {
-            return 0.0;
-        }
-
-        let pairs: Vec<(f64, f64)> = predictions.true_values[..n]
-            .iter()
-            .zip(predictions.predicted[..n].iter())
-            .filter(|(&t, &p)| t.is_finite() && p.is_finite())
-            .map(|(&t, &p)| (t, p))
-            .collect();
-
+        let pairs = finite_prediction_pairs(predictions);
         if pairs.is_empty() {
             return 0.0;
         }
-
-        let scale = pairs
-            .iter()
-            .flat_map(|&(t, p)| [t.abs(), p.abs()])
-            .fold(0.0_f64, f64::max);
+        let scale = max_pair_abs_scale(&pairs);
         if scale <= f64::MIN_POSITIVE || !scale.is_finite() {
-            return 1.0;
+            return 0.0;
         }
-
-        let n_valid = pairs.len() as f64;
-        let mean_true = pairs.iter().map(|&(t, _)| t / scale).sum::<f64>() / n_valid;
-
-        let ss_res: f64 = pairs
+        let norm_mse = pairs
             .iter()
             .map(|&(t, p)| ((t / scale) - (p / scale)).powi(2))
-            .sum();
-        let ss_tot: f64 = pairs
-            .iter()
-            .map(|&(t, _)| ((t / scale) - mean_true).powi(2))
-            .sum();
-        let max_abs_t = pairs
-            .iter()
-            .map(|&(t, _)| (t / scale).abs())
-            .fold(0.0_f64, f64::max);
-        let tot_floor = (max_abs_t * f64::EPSILON * 16.0)
-            .powi(2)
-            .max(f64::MIN_POSITIVE);
+            .sum::<f64>()
+            / pairs.len() as f64;
+        scale * norm_mse.sqrt()
+    }
 
-        if ss_tot <= tot_floor {
-            if ss_res <= tot_floor {
-                return 1.0;
-            }
+    /// Mean Absolute Error ($L_\infty$-equilibrated against opposite-sign macro overflow)
+    #[must_use]
+    pub fn mae(predictions: &Predictions) -> f64 {
+        let pairs = finite_prediction_pairs(predictions);
+        if pairs.is_empty() {
             return 0.0;
         }
-
-        let ratio = ss_res / ss_tot;
-        if !ratio.is_finite() {
+        let scale = max_pair_abs_scale(&pairs);
+        if scale <= f64::MIN_POSITIVE || !scale.is_finite() {
             return 0.0;
         }
-        (1.0 - ratio).min(1.0)
+        let norm_mae = pairs
+            .iter()
+            .map(|&(t, p)| ((t / scale) - (p / scale)).abs())
+            .sum::<f64>()
+            / pairs.len() as f64;
+        scale * norm_mae
+    }
+
+    /// R-squared coefficient (decoupled $L_\infty$ target vs. residual scaling)
+    #[must_use]
+    pub fn r2(predictions: &Predictions) -> f64 {
+        let pairs = finite_prediction_pairs(predictions);
+        if pairs.is_empty() {
+            return 0.0;
+        }
+        let t_scale = pairs.iter().map(|&(t, _)| t.abs()).fold(0.0_f64, f64::max);
+        let r_scale = max_pair_abs_scale(&pairs);
+        if r_scale <= f64::MIN_POSITIVE || !r_scale.is_finite() {
+            return 1.0;
+        }
+        let ss_res_norm: f64 = pairs
+            .iter()
+            .map(|&(t, p)| ((t / r_scale) - (p / r_scale)).powi(2))
+            .sum();
+        if t_scale <= f64::MIN_POSITIVE || !t_scale.is_finite() {
+            return if ss_res_norm <= (f64::EPSILON * 16.0).powi(2).max(f64::MIN_POSITIVE) {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        let n_valid = pairs.len() as f64;
+        let mean_true = pairs.iter().map(|&(t, _)| t / t_scale).sum::<f64>() / n_valid;
+        let ss_tot_norm: f64 = pairs
+            .iter()
+            .map(|&(t, _)| ((t / t_scale) - mean_true).powi(2))
+            .sum();
+        let tot_floor = (f64::EPSILON * 16.0).powi(2).max(f64::MIN_POSITIVE);
+        if ss_tot_norm <= tot_floor {
+            let sr = r_scale / t_scale;
+            let res_scaled = if sr.is_finite() {
+                ss_res_norm * sr * sr
+            } else {
+                f64::INFINITY
+            };
+            return if res_scaled <= tot_floor { 1.0 } else { 0.0 };
+        }
+        safe_scale_ratio_result(ss_res_norm, ss_tot_norm, r_scale, t_scale)
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Explained variance ($L_\infty$-equilibrated for scale invariance across regimes)
+    /// Explained variance (decoupled $L_\infty$ target vs. residual scaling)
     #[must_use]
     pub fn explained_variance(predictions: &Predictions) -> f64 {
-        let n = predictions
-            .true_values
-            .len()
-            .min(predictions.predicted.len());
-        if n == 0 {
-            return 0.0;
-        }
-
-        let pairs: Vec<(f64, f64)> = predictions.true_values[..n]
-            .iter()
-            .zip(predictions.predicted[..n].iter())
-            .filter(|(&t, &p)| t.is_finite() && p.is_finite())
-            .map(|(&t, &p)| (t, p))
-            .collect();
-
+        let pairs = finite_prediction_pairs(predictions);
         if pairs.is_empty() {
             return 0.0;
         }
-
-        let scale = pairs
-            .iter()
-            .flat_map(|&(t, p)| [t.abs(), p.abs()])
-            .fold(0.0_f64, f64::max);
-        if scale <= f64::MIN_POSITIVE || !scale.is_finite() {
+        let t_scale = pairs.iter().map(|&(t, _)| t.abs()).fold(0.0_f64, f64::max);
+        let r_scale = max_pair_abs_scale(&pairs);
+        if r_scale <= f64::MIN_POSITIVE || !r_scale.is_finite() {
             return 1.0;
         }
-
         let n_valid = pairs.len() as f64;
-        let mean_true = pairs.iter().map(|&(t, _)| t / scale).sum::<f64>() / n_valid;
-        let mean_pred = pairs.iter().map(|&(_, p)| p / scale).sum::<f64>() / n_valid;
-
-        let var_res: f64 = pairs
+        let mean_t_r = pairs.iter().map(|&(t, _)| t / r_scale).sum::<f64>() / n_valid;
+        let mean_p_r = pairs.iter().map(|&(_, p)| p / r_scale).sum::<f64>() / n_valid;
+        let var_res_norm: f64 = pairs
             .iter()
-            .map(|&(t, p)| (((t / scale) - mean_true) - ((p / scale) - mean_pred)).powi(2))
+            .map(|&(t, p)| (((t / r_scale) - mean_t_r) - ((p / r_scale) - mean_p_r)).powi(2))
             .sum::<f64>()
             / n_valid;
-
-        let var_tot: f64 = pairs
+        if t_scale <= f64::MIN_POSITIVE || !t_scale.is_finite() {
+            return if var_res_norm <= (f64::EPSILON * 16.0).powi(2).max(f64::MIN_POSITIVE) {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        let mean_t = pairs.iter().map(|&(t, _)| t / t_scale).sum::<f64>() / n_valid;
+        let var_tot_norm: f64 = pairs
             .iter()
-            .map(|&(t, _)| ((t / scale) - mean_true).powi(2))
+            .map(|&(t, _)| ((t / t_scale) - mean_t).powi(2))
             .sum::<f64>()
             / n_valid;
-        let max_abs_t = pairs
-            .iter()
-            .map(|&(t, _)| (t / scale).abs())
-            .fold(0.0_f64, f64::max);
-        let tot_floor = (max_abs_t * f64::EPSILON * 16.0)
-            .powi(2)
-            .max(f64::MIN_POSITIVE);
-
-        if var_tot <= tot_floor {
-            if var_res <= tot_floor {
-                return 1.0;
-            }
-            return 0.0;
+        let tot_floor = (f64::EPSILON * 16.0).powi(2).max(f64::MIN_POSITIVE);
+        if var_tot_norm <= tot_floor {
+            let sr = r_scale / t_scale;
+            let res_scaled = if sr.is_finite() {
+                var_res_norm * sr * sr
+            } else {
+                f64::INFINITY
+            };
+            return if res_scaled <= tot_floor { 1.0 } else { 0.0 };
         }
-
-        let ratio = var_res / var_tot;
-        if !ratio.is_finite() {
-            return 0.0;
-        }
-        (1.0 - ratio).min(1.0)
+        safe_scale_ratio_result(var_res_norm, var_tot_norm, r_scale, t_scale)
     }
 
     /// Mean Absolute Percentage Error
@@ -931,5 +922,36 @@ mod tests {
                 "Scale factor {factor:e}: ev={ev} vs {expected_ev}"
             );
         }
+    }
+
+    #[test]
+    fn test_rmse_mae_one_homogeneous_and_cross_scale_r2_never_collapses_to_zero() {
+        let base = Predictions {
+            true_values: vec![1.0, 2.0, 3.0],
+            predicted: vec![2.0, 4.0, 6.0],
+            probabilities: None,
+        };
+        let rmse_base = RegressionMetrics::rmse(&base);
+        let mae_base = RegressionMetrics::mae(&base);
+        for factor in [1e-250_f64, 1e250_f64] {
+            let scaled = Predictions {
+                true_values: base.true_values.iter().map(|v| v * factor).collect(),
+                predicted: base.predicted.iter().map(|v| v * factor).collect(),
+                probabilities: None,
+            };
+            let rmse_s = RegressionMetrics::rmse(&scaled);
+            let mae_s = RegressionMetrics::mae(&scaled);
+            assert!(rmse_s.is_finite() && (rmse_s / factor - rmse_base).abs() < 1e-9);
+            assert!(mae_s.is_finite() && (mae_s / factor - mae_base).abs() < 1e-9);
+        }
+
+        // Cross-scale blowup: y ~ O(1), one predicted = 1e165 must remain strongly negative (never 0.0)
+        let cross_scale = Predictions {
+            true_values: vec![1.0, 2.0, 3.0],
+            predicted: vec![10.0, -20.0, 1e165],
+            probabilities: None,
+        };
+        assert!(RegressionMetrics::r2(&cross_scale) < -1e10);
+        assert!(RegressionMetrics::explained_variance(&cross_scale) < -1e10);
     }
 }

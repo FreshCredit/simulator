@@ -90,6 +90,9 @@ pub fn normal_cdf(x: f64) -> f64 {
 /// For example, `normal_cdf_inv(0.975)` ≈ 1.96
 #[must_use]
 pub fn normal_cdf_inv(p: f64) -> f64 {
+    if !p.is_finite() {
+        return f64::NAN;
+    }
     if p <= 0.0 {
         return f64::NEG_INFINITY;
     }
@@ -160,22 +163,28 @@ pub fn gini_coefficient(values: &[f64]) -> f64 {
         return 0.0;
     }
 
-    let sum: f64 = clean.iter().sum();
-    if sum <= 0.0 {
+    clean.sort_by(f64::total_cmp);
+    let max_x = clean[n - 1];
+    if max_x <= 0.0 || !max_x.is_finite() {
+        return 0.0;
+    }
+    let inv = 1.0 / max_x;
+
+    // Exact O(n log n) L_inf-equilibrated Lorenz rank-sum identity
+    let n_f = n as f64;
+    let mut u_sum = 0.0f64;
+    let mut rank_sum = 0.0f64;
+    for (i, &x) in clean.iter().enumerate() {
+        let u = x * inv;
+        let weight = 2.0 * i as f64 - n_f + 1.0;
+        u_sum += u;
+        rank_sum += weight * u;
+    }
+    if u_sum <= 0.0 || !u_sum.is_finite() {
         return 0.0;
     }
 
-    clean.sort_by(f64::total_cmp);
-
-    // Exact O(n log n) Lorenz rank-sum identity: G = Σ (2i - n + 1) * x_{(i)} / (n * Σ x_{(i)})
-    let n_f = n as f64;
-    let mut rank_sum = 0.0f64;
-    for (i, &x) in clean.iter().enumerate() {
-        let weight = 2.0 * i as f64 - n_f + 1.0;
-        rank_sum += weight * x;
-    }
-
-    (rank_sum / (n_f * sum)).clamp(0.0, 1.0)
+    (rank_sum / (n_f * u_sum)).clamp(0.0, 1.0)
 }
 
 /// Exact two-sided 95% Student-t critical value `t_{0.975, df}` backed by `sim_core::stats`.
@@ -215,23 +224,33 @@ pub fn cohens_d_with_ci(group1: &[f64], group2: &[f64]) -> (f64, f64, f64) {
         return (0.0, 0.0, 0.0);
     }
 
-    // Compute means
-    let mean1: f64 = clean1.iter().sum::<f64>() / n1;
-    let mean2: f64 = clean2.iter().sum::<f64>() / n2;
-
-    // Compute variances
-    let var1: f64 = clean1.iter().map(|x| (x - mean1).powi(2)).sum::<f64>() / (n1 - 1.0);
-    let var2: f64 = clean2.iter().map(|x| (x - mean2).powi(2)).sum::<f64>() / (n2 - 1.0);
-
-    // Pooled standard deviation
-    let s_pooled = ((((n1 - 1.0) * var1) + ((n2 - 1.0) * var2)) / (n1 + n2 - 2.0)).sqrt();
-
     let max_abs = clean1
         .iter()
         .chain(clean2.iter())
         .map(|v| v.abs())
         .fold(0.0_f64, f64::max);
-    let std_floor = (max_abs * f64::EPSILON * 16.0).max(f64::MIN_POSITIVE);
+    if !max_abs.is_finite() || max_abs == 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let inv = 1.0 / max_abs;
+
+    let mean1: f64 = clean1.iter().map(|&x| x * inv).sum::<f64>() / n1;
+    let mean2: f64 = clean2.iter().map(|&x| x * inv).sum::<f64>() / n2;
+
+    let var1: f64 = clean1
+        .iter()
+        .map(|&x| (x * inv - mean1).powi(2))
+        .sum::<f64>()
+        / (n1 - 1.0);
+    let var2: f64 = clean2
+        .iter()
+        .map(|&x| (x * inv - mean2).powi(2))
+        .sum::<f64>()
+        / (n2 - 1.0);
+
+    let s_pooled = ((((n1 - 1.0) * var1) + ((n2 - 1.0) * var2)) / (n1 + n2 - 2.0)).sqrt();
+
+    let std_floor = f64::EPSILON * 16.0;
     if !s_pooled.is_finite() || s_pooled <= std_floor {
         return (0.0, 0.0, 0.0);
     }
@@ -318,27 +337,32 @@ pub fn pearson_r(x: &[f64], y: &[f64]) -> f64 {
         return 0.0;
     }
 
+    let max_x = clean.iter().map(|p| p.0.abs()).fold(0.0_f64, f64::max);
+    let max_y = clean.iter().map(|p| p.1.abs()).fold(0.0_f64, f64::max);
+    if !max_x.is_finite() || !max_y.is_finite() || max_x == 0.0 || max_y == 0.0 {
+        return 0.0;
+    }
+    let inv_x = 1.0 / max_x;
+    let inv_y = 1.0 / max_y;
+
     let n_f = n as f64;
-    let mean_x: f64 = clean.iter().map(|p| p.0).sum::<f64>() / n_f;
-    let mean_y: f64 = clean.iter().map(|p| p.1).sum::<f64>() / n_f;
+    let mean_x: f64 = clean.iter().map(|p| p.0 * inv_x).sum::<f64>() / n_f;
+    let mean_y: f64 = clean.iter().map(|p| p.1 * inv_y).sum::<f64>() / n_f;
 
     let mut cov = 0.0;
     let mut var_x = 0.0;
     let mut var_y = 0.0;
 
     for &(xi, yi) in &clean {
-        let dx = xi - mean_x;
-        let dy = yi - mean_y;
+        let dx = xi * inv_x - mean_x;
+        let dy = yi * inv_y - mean_y;
         cov += dx * dy;
         var_x += dx * dx;
         var_y += dy * dy;
     }
 
-    let max_x = clean.iter().map(|p| p.0.abs()).fold(0.0_f64, f64::max);
-    let max_y = clean.iter().map(|p| p.1.abs()).fold(0.0_f64, f64::max);
-    let noise_x = (max_x * f64::EPSILON * 16.0).powi(2).max(f64::MIN_POSITIVE);
-    let noise_y = (max_y * f64::EPSILON * 16.0).powi(2).max(f64::MIN_POSITIVE);
-    if var_x <= noise_x || var_y <= noise_y {
+    let noise_floor = (f64::EPSILON * 16.0).powi(2);
+    if var_x <= noise_floor || var_y <= noise_floor {
         return 0.0;
     }
 
@@ -401,7 +425,11 @@ pub fn mean(values: &[f64]) -> f64 {
     if clean.is_empty() {
         return 0.0;
     }
-    clean.iter().sum::<f64>() / clean.len() as f64
+    let max_abs = clean.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if !max_abs.is_finite() || max_abs == 0.0 {
+        return 0.0;
+    }
+    (clean.iter().map(|&v| v / max_abs).sum::<f64>() / clean.len() as f64) * max_abs
 }
 
 /// Compute standard deviation of a slice (sample std, N-1 denominator)
@@ -411,10 +439,18 @@ pub fn std_dev(values: &[f64]) -> f64 {
     if clean.len() < 2 {
         return 0.0;
     }
-    let m = mean(&clean);
-    let variance: f64 =
-        clean.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (clean.len() - 1) as f64;
-    variance.sqrt()
+    let max_abs = clean.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if !max_abs.is_finite() || max_abs == 0.0 {
+        return 0.0;
+    }
+    let inv = 1.0 / max_abs;
+    let u_mean = clean.iter().map(|&x| x * inv).sum::<f64>() / clean.len() as f64;
+    let u_var: f64 = clean
+        .iter()
+        .map(|&x| (x * inv - u_mean).powi(2))
+        .sum::<f64>()
+        / (clean.len() - 1) as f64;
+    u_var.sqrt() * max_abs
 }
 
 /// Compute 95% confidence interval for mean
@@ -450,16 +486,14 @@ where
 {
     let clean: Vec<f64> = data.iter().copied().filter(|v| v.is_finite()).collect();
     let n = clean.len();
-    if n < 3 || n_resamples == 0 {
-        let theta = stat_fn(&clean);
-        return (theta, theta);
+    let theta_hat = stat_fn(&clean);
+    if n < 3 || n_resamples == 0 || !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+        return (theta_hat, theta_hat);
     }
 
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
     let mut rng = StdRng::seed_from_u64(seed);
-
-    let theta_hat = stat_fn(&clean);
 
     let mut boots: Vec<f64> = Vec::with_capacity(n_resamples);
     let mut sample = vec![0.0f64; n];
@@ -499,18 +533,33 @@ where
         }
     }
     let a = if jack_thetas.len() >= 2 {
-        let jack_mean = jack_thetas.iter().sum::<f64>() / jack_thetas.len() as f64;
-        let mut num = 0.0f64;
-        let mut den = 0.0f64;
-        for &t_i in &jack_thetas {
-            let diff = jack_mean - t_i;
-            num += diff.powi(3);
-            den += diff.powi(2);
-        }
-        if den > 1e-12 {
-            num / (6.0 * den.max(0.0).powf(1.5))
-        } else {
+        let max_jack = jack_thetas.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if max_jack == 0.0 || !max_jack.is_finite() {
             0.0
+        } else {
+            let jack_mean = (jack_thetas.iter().map(|&v| v / max_jack).sum::<f64>()
+                / jack_thetas.len() as f64)
+                * max_jack;
+            let max_diff = jack_thetas
+                .iter()
+                .map(|&t_i| (jack_mean - t_i).abs())
+                .fold(0.0_f64, f64::max);
+            if max_diff <= f64::EPSILON * max_jack || !max_diff.is_finite() {
+                0.0
+            } else {
+                let mut u_num = 0.0f64;
+                let mut u_den = 0.0f64;
+                for &t_i in &jack_thetas {
+                    let u = (jack_mean - t_i) / max_diff;
+                    u_num += u.powi(3);
+                    u_den += u * u;
+                }
+                if u_den > f64::EPSILON * 16.0 {
+                    u_num / (6.0 * u_den.powf(1.5))
+                } else {
+                    0.0
+                }
+            }
         }
     } else {
         0.0
@@ -598,19 +647,29 @@ pub fn welch_t_test(group1: &[f64], group2: &[f64]) -> (f64, f64, f64) {
         return (0.0, 1.0, 1.0);
     }
 
-    let m1 = mean(&clean1);
-    let m2 = mean(&clean2);
+    let max_abs = clean1
+        .iter()
+        .chain(clean2.iter())
+        .map(|v| v.abs())
+        .fold(0.0_f64, f64::max);
+    if !max_abs.is_finite() || max_abs == 0.0 {
+        return (0.0, (n1 + n2 - 2.0).max(1.0), 1.0);
+    }
+    let inv = 1.0 / max_abs;
 
-    let var1 = clean1.iter().map(|x| (x - m1).powi(2)).sum::<f64>() / (n1 - 1.0);
-    let var2 = clean2.iter().map(|x| (x - m2).powi(2)).sum::<f64>() / (n2 - 1.0);
+    let m1 = clean1.iter().map(|&x| x * inv).sum::<f64>() / n1;
+    let m2 = clean2.iter().map(|&x| x * inv).sum::<f64>() / n2;
+
+    let var1 = clean1.iter().map(|&x| (x * inv - m1).powi(2)).sum::<f64>() / (n1 - 1.0);
+    let var2 = clean2.iter().map(|&x| (x * inv - m2).powi(2)).sum::<f64>() / (n2 - 1.0);
 
     let v1 = var1 / n1;
     let v2 = var2 / n2;
     let se = (v1 + v2).sqrt();
 
-    if se < 1e-15 {
+    if se <= f64::EPSILON * 16.0 {
         let diff = (m1 - m2).abs();
-        if diff <= 1e-12 * m1.abs().max(m2.abs()).max(1.0) {
+        if diff <= f64::EPSILON * 64.0 * m1.abs().max(m2.abs()).max(1.0) {
             return (0.0, (n1 + n2 - 2.0).max(1.0), 1.0);
         }
         let t = if m1 > m2 {
@@ -626,14 +685,14 @@ pub fn welch_t_test(group1: &[f64], group2: &[f64]) -> (f64, f64, f64) {
     // Welch-Satterthwaite degrees of freedom
     let num = (v1 + v2).powi(2);
     let den = (v1.powi(2) / (n1 - 1.0)) + (v2.powi(2) / (n2 - 1.0));
-    let df = if den > 1e-15 {
+    let df = if den > f64::EPSILON * num && den > f64::MIN_POSITIVE {
         (num / den).max(1.0)
     } else {
         (n1 + n2 - 2.0).max(1.0)
     };
 
     let t_abs = t.abs();
-    if t_abs < 1e-15 {
+    if t_abs <= f64::EPSILON * 16.0 {
         return (0.0, df, 1.0);
     }
 
@@ -975,5 +1034,35 @@ mod tests {
         let r_base = pearson_r(&g1, &g2);
         let r_micro = pearson_r(&s1, &s2);
         assert!((r_base - r_micro).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_extreme_scale_equivariance_250_gini_bca_welch_and_nan_inv() {
+        assert!(normal_cdf_inv(f64::NAN).is_nan());
+
+        let base_g1 = vec![1.0, 2.0, 4.0, 8.0, 16.0];
+        let base_g2 = vec![3.0, 5.0, 7.0, 11.0, 19.0];
+        let gini_base = gini_coefficient(&base_g1);
+        let (t_base, df_base, p_base) = welch_t_test(&base_g1, &base_g2);
+        let (lo_base, hi_base) = bca_bootstrap_ci(&base_g1, mean, 300, 0.05, 99);
+
+        for scale in [1e-250_f64, 1e250_f64] {
+            let sg1: Vec<f64> = base_g1.iter().map(|v| v * scale).collect();
+            let sg2: Vec<f64> = base_g2.iter().map(|v| v * scale).collect();
+            let gini_s = gini_coefficient(&sg1);
+            assert!(
+                (gini_base - gini_s).abs() < 1e-12,
+                "Gini must be invariant at scale {scale}: {gini_base} vs {gini_s}"
+            );
+            let (t_s, df_s, p_s) = welch_t_test(&sg1, &sg2);
+            assert!((t_base - t_s).abs() < 1e-9);
+            assert!((df_base - df_s).abs() < 1e-9);
+            assert!((p_base - p_s).abs() < 1e-9);
+
+            let (lo_s, hi_s) = bca_bootstrap_ci(&sg1, mean, 300, 0.05, 99);
+            assert!(lo_s.is_finite() && hi_s.is_finite() && lo_s < hi_s);
+            assert!(((lo_s / scale) - lo_base).abs() / lo_base.abs() < 1e-9);
+            assert!(((hi_s / scale) - hi_base).abs() / hi_base.abs() < 1e-9);
+        }
     }
 }

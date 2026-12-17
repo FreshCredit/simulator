@@ -110,7 +110,7 @@ impl LocalSensitivityAnalyzer {
                     0.0
                 };
 
-                // Normalized sensitivity (scale-invariant elasticity across picomolar..macro units)
+                // Normalized sensitivity (scale-invariant elasticity across picomolar..macro units, NaN-safe)
                 let param_scale = if param.baseline != 0.0 {
                     param.baseline.abs()
                 } else {
@@ -121,8 +121,19 @@ impl LocalSensitivityAnalyzer {
                 } else {
                     (high - low).abs().max(f64::MIN_POSITIVE)
                 };
-                let normalized_sensitivity =
-                    (sensitivity.abs() * param_scale / output_scale).min(100.0);
+                let normalized_raw = if sensitivity.is_finite()
+                    && param_scale.is_finite()
+                    && output_scale.is_finite()
+                {
+                    sensitivity.abs() * param_scale / output_scale
+                } else {
+                    0.0
+                };
+                let normalized_sensitivity = if normalized_raw.is_finite() {
+                    normalized_raw.clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
 
                 let index = SensitivityIndex {
                     parameter: param.name.clone(),
@@ -244,7 +255,18 @@ impl LocalSensitivityAnalyzer {
                     } else {
                         y_span.max(f64::MIN_POSITIVE)
                     };
-                    let normalized = (slope.abs() * param_scale / output_scale).min(100.0);
+                    let normalized_raw =
+                        if slope.is_finite() && param_scale.is_finite() && output_scale.is_finite()
+                        {
+                            slope.abs() * param_scale / output_scale
+                        } else {
+                            0.0
+                        };
+                    let normalized = if normalized_raw.is_finite() {
+                        normalized_raw.clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    };
 
                     let index = SensitivityIndex {
                         parameter: param.name.clone(),
@@ -274,7 +296,7 @@ impl LocalSensitivityAnalyzer {
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
-    /// Compute linear regression slope using centered deviations to eliminate numerical cancellation
+    /// Compute linear regression slope using $L_\infty$-equilibrated centered deviations
     fn compute_linear_regression(&self, x: &[f64], y: &[f64]) -> f64 {
         let pairs: Vec<(f64, f64)> = x
             .iter()
@@ -288,23 +310,44 @@ impl LocalSensitivityAnalyzer {
         }
 
         let n = pairs.len() as f64;
-        let mean_x = pairs.iter().map(|p| p.0).sum::<f64>() / n;
-        let mean_y = pairs.iter().map(|p| p.1).sum::<f64>() / n;
+        let max_x = pairs.iter().map(|p| p.0.abs()).fold(0.0_f64, f64::max);
+        let max_y = pairs.iter().map(|p| p.1.abs()).fold(0.0_f64, f64::max);
+        if max_x == 0.0 || !max_x.is_finite() || max_y == 0.0 || !max_y.is_finite() {
+            return 0.0;
+        }
+        let mean_x = pairs.iter().map(|p| p.0 / max_x).sum::<f64>() / n * max_x;
+        let mean_y = pairs.iter().map(|p| p.1 / max_y).sum::<f64>() / n * max_y;
 
-        let mut ss_xx = 0.0;
-        let mut ss_xy = 0.0;
-
-        for (xi, yi) in pairs {
-            let dx = xi - mean_x;
-            let dy = yi - mean_y;
-            ss_xx += dx * dx;
-            ss_xy += dx * dy;
+        let scale_x = pairs
+            .iter()
+            .map(|p| (p.0 - mean_x).abs())
+            .fold(0.0_f64, f64::max);
+        let scale_y = pairs
+            .iter()
+            .map(|p| (p.1 - mean_y).abs())
+            .fold(0.0_f64, f64::max);
+        if scale_x <= 0.0 || !scale_x.is_finite() || scale_y <= 0.0 || !scale_y.is_finite() {
+            return 0.0;
         }
 
-        if ss_xx <= 0.0 || !ss_xx.is_finite() {
+        let mut u_xx = 0.0;
+        let mut u_xy = 0.0;
+        for (xi, yi) in pairs {
+            let ux = (xi - mean_x) / scale_x;
+            let uy = (yi - mean_y) / scale_y;
+            u_xx += ux * ux;
+            u_xy += ux * uy;
+        }
+
+        if u_xx <= 0.0 || !u_xx.is_finite() {
             0.0
         } else {
-            ss_xy / ss_xx
+            let slope = (u_xy / u_xx) * (scale_y / scale_x);
+            if slope.is_finite() {
+                slope
+            } else {
+                0.0
+            }
         }
     }
 
@@ -528,5 +571,43 @@ mod tests {
             "Picomolar linear parameter y=3k must retain exact unit elasticity 1.0, got {}",
             idx.value
         );
+    }
+
+    #[test]
+    fn test_nan_model_output_never_ranks_critical_100() {
+        let analyzer = LocalSensitivityAnalyzer::default();
+        let params = vec![
+            SensitivityParameter {
+                name: "broken".to_string(),
+                param_type: ParameterType::Continuous,
+                baseline: 1.0,
+                lower: 0.0,
+                upper: 2.0,
+                distribution: DistributionType::Uniform,
+            },
+            SensitivityParameter {
+                name: "healthy".to_string(),
+                param_type: ParameterType::Continuous,
+                baseline: 1.0,
+                lower: 0.0,
+                upper: 2.0,
+                distribution: DistributionType::Uniform,
+            },
+        ];
+        let result = analyzer.analyze(&params, &["y".to_string()], |inputs| {
+            let b = inputs.get("broken").copied().unwrap_or(1.0);
+            let h = inputs.get("healthy").copied().unwrap_or(1.0);
+            let mut out = HashMap::new();
+            let val = if (b - 1.0).abs() > 1e-9 {
+                f64::NAN
+            } else {
+                2.0 * h
+            };
+            out.insert("y".to_string(), val);
+            out
+        });
+        let y_res = &result.output_results["y"];
+        assert_eq!(y_res.parameter_indices["broken"].value, 0.0);
+        assert_eq!(result.parameter_ranking[0].parameter, "healthy");
     }
 }

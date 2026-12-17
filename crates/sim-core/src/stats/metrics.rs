@@ -46,34 +46,7 @@ fn filter_finite_pairs_f32(x: &[f32], y: &[f32]) -> Vec<(f32, f32)> {
 /// Returns 0.0 if lengths mismatch, sample size < 2, or denominator is zero.
 #[must_use]
 pub fn pearson_correlation_f64(x: &[f64], y: &[f64]) -> f64 {
-    let clean = filter_finite_pairs_f64(x, y);
-
-    if clean.len() < 2 {
-        return 0.0;
-    }
-
-    let n = clean.len() as f64;
-    let mean_x = clean.iter().map(|p| p.0).sum::<f64>() / n;
-    let mean_y = clean.iter().map(|p| p.1).sum::<f64>() / n;
-
-    let mut num = 0.0;
-    let mut den_x = 0.0;
-    let mut den_y = 0.0;
-
-    for (xi, yi) in clean {
-        let dx = xi - mean_x;
-        let dy = yi - mean_y;
-        num += dx * dy;
-        den_x += dx * dx;
-        den_y += dy * dy;
-    }
-
-    let den = (den_x * den_y).sqrt();
-    if den == 0.0 || !den.is_finite() {
-        0.0
-    } else {
-        (num / den).clamp(-1.0, 1.0)
-    }
+    pearson_r_f64(x, y).unwrap_or(0.0)
 }
 
 /// Convert values to mid-ranks (handling ties by assigning average rank).
@@ -137,32 +110,41 @@ pub fn spearman_correlation_f64(x: &[f64], y: &[f64]) -> f64 {
 #[must_use]
 pub fn pearson_correlation_f32(x: &[f32], y: &[f32]) -> f32 {
     let clean = filter_finite_pairs_f32(x, y);
-
     if clean.len() < 2 {
         return 0.0;
     }
+    let max_x = clean
+        .iter()
+        .map(|p| f64::from(p.0).abs())
+        .fold(0.0_f64, f64::max);
+    let max_y = clean
+        .iter()
+        .map(|p| f64::from(p.1).abs())
+        .fold(0.0_f64, f64::max);
+    if !max_x.is_finite() || !max_y.is_finite() || max_x == 0.0 || max_y == 0.0 {
+        return 0.0;
+    }
+    let inv_x = 1.0 / max_x;
+    let inv_y = 1.0 / max_y;
+    let n = clean.len() as f64;
+    let mean_x = clean.iter().map(|p| f64::from(p.0) * inv_x).sum::<f64>() / n;
+    let mean_y = clean.iter().map(|p| f64::from(p.1) * inv_y).sum::<f64>() / n;
 
-    let n = clean.len() as f32;
-    let mean_x = clean.iter().map(|p| p.0).sum::<f32>() / n;
-    let mean_y = clean.iter().map(|p| p.1).sum::<f32>() / n;
-
-    let mut num = 0.0;
-    let mut den_x = 0.0;
-    let mut den_y = 0.0;
-
+    let mut num = 0.0_f64;
+    let mut den_x = 0.0_f64;
+    let mut den_y = 0.0_f64;
     for (xi, yi) in clean {
-        let dx = xi - mean_x;
-        let dy = yi - mean_y;
+        let dx = f64::from(xi) * inv_x - mean_x;
+        let dy = f64::from(yi) * inv_y - mean_y;
         num += dx * dy;
         den_x += dx * dx;
         den_y += dy * dy;
     }
-
     let den = (den_x * den_y).sqrt();
-    if den == 0.0 || !den.is_finite() {
+    if den <= f64::EPSILON * 16.0 || !den.is_finite() {
         0.0
     } else {
-        (num / den).clamp(-1.0, 1.0)
+        (num / den).clamp(-1.0, 1.0) as f32
     }
 }
 
@@ -189,24 +171,32 @@ pub fn pearson_r_f64(x: &[f64], y: &[f64]) -> Option<f64> {
         return None;
     }
 
+    let max_x = clean.iter().map(|p| p.0.abs()).fold(0.0_f64, f64::max);
+    let max_y = clean.iter().map(|p| p.1.abs()).fold(0.0_f64, f64::max);
+    if !max_x.is_finite() || !max_y.is_finite() || max_x == 0.0 || max_y == 0.0 {
+        return None;
+    }
+    let inv_x = 1.0 / max_x;
+    let inv_y = 1.0 / max_y;
+
     let n = clean.len() as f64;
-    let mean_x = clean.iter().map(|p| p.0).sum::<f64>() / n;
-    let mean_y = clean.iter().map(|p| p.1).sum::<f64>() / n;
+    let mean_x = clean.iter().map(|p| p.0 * inv_x).sum::<f64>() / n;
+    let mean_y = clean.iter().map(|p| p.1 * inv_y).sum::<f64>() / n;
 
     let mut num = 0.0;
     let mut den_x = 0.0;
     let mut den_y = 0.0;
 
     for (xi, yi) in clean {
-        let dx = xi - mean_x;
-        let dy = yi - mean_y;
+        let dx = xi * inv_x - mean_x;
+        let dy = yi * inv_y - mean_y;
         num += dx * dy;
         den_x += dx * dx;
         den_y += dy * dy;
     }
 
     let den = (den_x * den_y).sqrt();
-    if den == 0.0 || !den.is_finite() {
+    if den <= f64::EPSILON * 16.0 || !den.is_finite() {
         None
     } else {
         Some((num / den).clamp(-1.0, 1.0))

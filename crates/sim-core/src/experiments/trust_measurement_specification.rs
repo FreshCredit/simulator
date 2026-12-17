@@ -85,47 +85,62 @@ impl TrustMeasurementSpecification {
         crate::stats::pearson_correlation_f64(x, y)
     }
 
-    /// Calculate Intraclass Correlation Coefficient (ICC)
+    /// Calculate Shrout & Fleiss (1979) one-way random-effects ICC(1,1)
     fn calculate_icc(&self, measurements: &[Vec<f64>]) -> f64 {
-        // Simplified ICC calculation
-        // ICC = (MS_between - MS_within) / (MS_between + (k-1) * MS_within)
-
         let n_subjects = measurements.len();
         if n_subjects < 2 {
             return 0.0;
         }
-
-        let k = measurements[0].len() as f64;
-
-        // Calculate means
+        let k_usize = measurements[0].len();
+        if k_usize < 2
+            || measurements
+                .iter()
+                .any(|m| m.len() != k_usize || m.iter().any(|x| !x.is_finite()))
+        {
+            return 0.0;
+        }
+        let k = k_usize as f64;
         let subject_means: Vec<f64> = measurements
             .iter()
-            .map(|m| m.iter().sum::<f64>() / m.len() as f64)
+            .map(|m| m.iter().sum::<f64>() / k)
             .collect();
-
-        // TAG: surface=simulation owner=research-team rule=SIM-001
         let grand_mean: f64 = subject_means.iter().sum::<f64>() / n_subjects as f64;
-
-        // Between-subject variance
-        let ms_between: f64 = k * subject_means
+        let scale = measurements
             .iter()
-            .map(|m| (m - grand_mean).powi(2))
-            .sum::<f64>()
-            / (n_subjects - 1) as f64;
-
-        // Within-subject variance
-        let ms_within: f64 = measurements
+            .flat_map(|m| m.iter())
+            .map(|&x| (x - grand_mean).abs())
+            .fold(0.0_f64, f64::max);
+        let abs_max = measurements
             .iter()
-            .zip(subject_means.iter())
-            .map(|(m, mean)| m.iter().map(|x| (x - mean).powi(2)).sum::<f64>())
-            .sum::<f64>()
-            / (n_subjects as f64 * (k - 1.0));
-
-        if ms_between + ms_within == 0.0 {
+            .flat_map(|m| m.iter())
+            .map(|x| x.abs())
+            .fold(0.0_f64, f64::max);
+        if !scale.is_finite() || scale == 0.0 || scale <= abs_max * f64::EPSILON * 16.0 {
             return 0.0;
         }
 
-        (ms_between - ms_within) / (ms_between + (k - 1.0) * ms_within)
+        let inv_scale = 1.0 / scale;
+        let ms_between: f64 = k * subject_means
+            .iter()
+            .map(|&m| ((m - grand_mean) * inv_scale).powi(2))
+            .sum::<f64>()
+            / (n_subjects - 1) as f64;
+        let ms_within: f64 = measurements
+            .iter()
+            .zip(subject_means.iter())
+            .map(|(m, &mean)| {
+                m.iter()
+                    .map(|&x| ((x - mean) * inv_scale).powi(2))
+                    .sum::<f64>()
+            })
+            .sum::<f64>()
+            / (n_subjects as f64 * (k - 1.0));
+
+        let denom = ms_between + (k - 1.0) * ms_within;
+        if !denom.is_finite() || denom <= f64::EPSILON * 16.0 {
+            return 0.0;
+        }
+        ((ms_between - ms_within) / denom).clamp(-1.0 / (k - 1.0), 1.0)
     }
 }
 
@@ -293,5 +308,11 @@ mod tests {
         let perfect = vec![vec![0.8, 0.8, 0.8], vec![0.5, 0.5, 0.5]];
         let icc_perfect = exp.calculate_icc(&perfect);
         assert!(icc_perfect > 0.99);
+
+        // Micro-scale and k<=1 / ragged guards
+        let micro = vec![vec![8e-160, 8e-160, 8e-160], vec![5e-160, 5e-160, 5e-160]];
+        assert!(exp.calculate_icc(&micro) > 0.99);
+        assert_eq!(exp.calculate_icc(&[vec![0.8], vec![0.5]]), 0.0);
+        assert_eq!(exp.calculate_icc(&[vec![0.8, 0.7], vec![0.5]]), 0.0);
     }
 }

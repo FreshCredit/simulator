@@ -81,6 +81,45 @@ fn compute_welch_tost_df(var_a: f64, n_a: f64, var_b: f64, n_b: f64, se_sq: f64)
     }
 }
 
+/// Compute $L_\infty$-equilibrated `(mean, std, cv)` without overflow or underflow across `[1e-300, 1e300]`.
+fn linf_mean_std_cv(values: &[f64]) -> (f64, f64, f64) {
+    if values.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let max_abs = values.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if !max_abs.is_finite() {
+        return (0.0, 0.0, 0.0);
+    }
+    if max_abs == 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let n = values.len() as f64;
+    let inv = 1.0 / max_abs;
+    let u_mean = values.iter().map(|&v| v * inv).sum::<f64>() / n;
+    let denom = (values.len().saturating_sub(1)).max(1) as f64;
+    let u_var = values
+        .iter()
+        .map(|&v| (v * inv - u_mean).powi(2))
+        .sum::<f64>()
+        / denom;
+    let u_std = u_var.sqrt();
+    let mean = u_mean * max_abs;
+    let std = u_std * max_abs;
+    let eps_floor = f64::EPSILON * 16.0;
+    let cv = if !u_mean.is_finite() || !u_std.is_finite() {
+        0.0
+    } else if u_mean.abs() <= eps_floor {
+        if u_std <= eps_floor {
+            0.0
+        } else {
+            10.0
+        }
+    } else {
+        (u_std / u_mean.abs()).clamp(0.0, 10.0)
+    };
+    (mean, std, cv)
+}
+
 impl StabilityAnalyzer {
     /// Create new stability analyzer
     #[must_use]
@@ -97,21 +136,7 @@ impl StabilityAnalyzer {
             return (0.0, 0.0, 0.0, 0.0, 0.0, Vec::new(), 1.0);
         }
         let values: Vec<f64> = indexed_values.iter().map(|&(_, v)| v).collect();
-        let mean = values.iter().sum::<f64>() / values.len() as f64;
-        let denom = (values.len().saturating_sub(1)).max(1) as f64;
-        let variance = values.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / denom;
-        let std = variance.sqrt();
-        let cv = if !mean.is_finite() || !std.is_finite() {
-            0.0
-        } else if mean.abs() <= f64::MIN_POSITIVE {
-            if std <= f64::MIN_POSITIVE {
-                0.0
-            } else {
-                10.0
-            }
-        } else {
-            (std / mean.abs()).clamp(0.0, 10.0)
-        };
+        let (mean, std, cv) = linf_mean_std_cv(&values);
 
         let se = std / (values.len() as f64).sqrt();
         let margin = student_t_crit_95(values.len().saturating_sub(1)) * se;
@@ -240,6 +265,12 @@ impl StabilityAnalyzer {
             return 1.0;
         }
 
+        let max_abs = values.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if !max_abs.is_finite() || max_abs == 0.0 {
+            return 1.0;
+        }
+        let inv = 1.0 / max_abs;
+
         // TAG: surface=simulation owner=research-team rule=SIM-001
         // Split into symmetric first and last halves (including final element on odd N)
         let mid = values.len() / 2;
@@ -247,11 +278,19 @@ impl StabilityAnalyzer {
         let chain2 = &values[values.len() - mid..];
         let n = mid as f64;
 
-        let mean1 = chain1.iter().sum::<f64>() / n;
-        let mean2 = chain2.iter().sum::<f64>() / n;
+        let mean1 = chain1.iter().map(|&v| v * inv).sum::<f64>() / n;
+        let mean2 = chain2.iter().map(|&v| v * inv).sum::<f64>() / n;
 
-        let var1 = chain1.iter().map(|&v| (v - mean1).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
-        let var2 = chain2.iter().map(|&v| (v - mean2).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
+        let var1 = chain1
+            .iter()
+            .map(|&v| (v * inv - mean1).powi(2))
+            .sum::<f64>()
+            / (n - 1.0).max(1.0);
+        let var2 = chain2
+            .iter()
+            .map(|&v| (v * inv - mean2).powi(2))
+            .sum::<f64>()
+            / (n - 1.0).max(1.0);
 
         let var_within = (var1 + var2) / 2.0;
         let mean_overall = (mean1 + mean2) / 2.0;
@@ -261,7 +300,7 @@ impl StabilityAnalyzer {
         // Gelman & Rubin (1992): var^+ = ((n - 1) / n) * W + (1 / n) * B
         let var_plus = ((n - 1.0) / n) * var_within + (1.0 / n) * b;
 
-        let var_floor = f64::EPSILON * (mean_overall * mean_overall).max(f64::MIN_POSITIVE);
+        let var_floor = f64::EPSILON * (mean_overall * mean_overall).max(f64::EPSILON);
         if var_within > var_floor {
             (var_plus / var_within).sqrt()
         } else if b > var_floor {
@@ -426,10 +465,14 @@ impl StabilityAnalyzer {
         metric: &str,
         threshold: f64,
     ) -> bool {
-        let eff_threshold = if threshold > 0.0 {
+        let eff_threshold = if threshold.is_finite() && threshold > 0.0 {
             threshold
-        } else {
+        } else if self.config.stability_threshold.is_finite()
+            && self.config.stability_threshold > 0.0
+        {
             self.config.stability_threshold
+        } else {
+            return false;
         };
         let values_a = collect_finite_metric_values(results_a, metric);
         let values_b = collect_finite_metric_values(results_b, metric);
@@ -438,13 +481,34 @@ impl StabilityAnalyzer {
             return false;
         }
 
+        let max_abs = values_a
+            .iter()
+            .chain(values_b.iter())
+            .map(|v| v.abs())
+            .fold(0.0_f64, f64::max);
+        if !max_abs.is_finite() {
+            return false;
+        }
+        if max_abs == 0.0 {
+            return true;
+        }
+        let inv = 1.0 / max_abs;
+
         let n_a = values_a.len() as f64;
         let n_b = values_b.len() as f64;
-        let mean_a = values_a.iter().sum::<f64>() / n_a;
-        let mean_b = values_b.iter().sum::<f64>() / n_b;
+        let mean_a = values_a.iter().map(|&v| v * inv).sum::<f64>() / n_a;
+        let mean_b = values_b.iter().map(|&v| v * inv).sum::<f64>() / n_b;
 
-        let var_a = values_a.iter().map(|&v| (v - mean_a).powi(2)).sum::<f64>() / (n_a - 1.0);
-        let var_b = values_b.iter().map(|&v| (v - mean_b).powi(2)).sum::<f64>() / (n_b - 1.0);
+        let var_a = values_a
+            .iter()
+            .map(|&v| (v * inv - mean_a).powi(2))
+            .sum::<f64>()
+            / (n_a - 1.0);
+        let var_b = values_b
+            .iter()
+            .map(|&v| (v * inv - mean_b).powi(2))
+            .sum::<f64>()
+            / (n_b - 1.0);
 
         let scale = mean_a.abs().max(mean_b.abs()).max(f64::MIN_POSITIVE);
         let delta_abs = eff_threshold * scale;
@@ -717,17 +781,28 @@ mod tests {
             (a, b)
         };
         let (a1, b1) = make(1.0);
-        let (a_micro, b_micro) = make(1e-15);
+        let (a_micro, b_micro) = make(1e-250);
+        let (a_macro, b_macro) = make(1e250);
         let res1 = analyzer.analyze(&a1);
         let res_micro = analyzer.analyze(&a_micro);
+        let res_macro = analyzer.analyze(&a_macro);
         assert!(
             (res1.coefficient_of_variation["x"] - res_micro.coefficient_of_variation["x"]).abs()
                 < 1e-9
         );
+        assert!(
+            (res1.coefficient_of_variation["x"] - res_macro.coefficient_of_variation["x"]).abs()
+                < 1e-9
+        );
         assert!((res1.convergence.r_hat["x"] - res_micro.convergence.r_hat["x"]).abs() < 1e-9);
+        assert!((res1.convergence.r_hat["x"] - res_macro.convergence.r_hat["x"]).abs() < 1e-9);
         assert_eq!(
             analyzer.compare_for_equivalence(&a1, &b1, "x", 0.05),
             analyzer.compare_for_equivalence(&a_micro, &b_micro, "x", 0.05)
+        );
+        assert_eq!(
+            analyzer.compare_for_equivalence(&a1, &b1, "x", 0.05),
+            analyzer.compare_for_equivalence(&a_macro, &b_macro, "x", 0.05)
         );
     }
 }

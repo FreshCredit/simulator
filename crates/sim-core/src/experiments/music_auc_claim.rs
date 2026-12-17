@@ -420,19 +420,7 @@ impl Experiment for MusicAucClaim {
 
         let trust_scores: Vec<f64> = data.iter().map(|d| d.trust_score).collect();
         let highbrow_scores: Vec<f64> = data.iter().map(|d| d.highbrow_score).collect();
-
-        let mean_t = trust_scores.iter().sum::<f64>() / trust_scores.len() as f64;
-        let mean_h = highbrow_scores.iter().sum::<f64>() / highbrow_scores.len() as f64;
-
-        let num: f64 = trust_scores
-            .iter()
-            .zip(highbrow_scores.iter())
-            .map(|(t, h)| (t - mean_t) * (h - mean_h))
-            .sum();
-        let den_t: f64 = trust_scores.iter().map(|t| (t - mean_t).powi(2)).sum();
-        let den_h: f64 = highbrow_scores.iter().map(|h| (h - mean_h).powi(2)).sum();
-
-        let correlation = num / (den_t * den_h).sqrt();
+        let correlation = crate::stats::pearson_correlation_f64(&trust_scores, &highbrow_scores);
 
         let claim_validated = (raw_auc - 0.75).abs() < 0.05 || (adjusted_auc - 0.75).abs() < 0.05;
         let association_exists = raw_auc > 0.55 && correlation > 0.05;

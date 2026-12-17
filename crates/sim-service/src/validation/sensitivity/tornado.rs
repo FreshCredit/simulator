@@ -7,6 +7,14 @@ use std::collections::HashMap;
 
 use super::types::*;
 
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
 // TAG: surface=simulation owner=research-team rule=SIM-001
 /// Tornado diagram generator
 #[derive(Debug)]
@@ -41,7 +49,7 @@ impl TornadoDiagram {
         let baseline_outputs = model(&baseline_values);
 
         for output in outputs {
-            let baseline_value = *baseline_outputs.get(output).unwrap_or(&0.0);
+            let baseline_value = finite_or_zero(*baseline_outputs.get(output).unwrap_or(&0.0));
             let mut bars = Vec::new();
 
             // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -59,14 +67,14 @@ impl TornadoDiagram {
                 let low_result = model(&low_values);
                 let high_result = model(&high_values);
 
-                let low_val = *low_result.get(output).unwrap_or(&0.0);
-                let high_val = *high_result.get(output).unwrap_or(&0.0);
+                let low_val = finite_or_zero(*low_result.get(output).unwrap_or(&0.0));
+                let high_val = finite_or_zero(*high_result.get(output).unwrap_or(&0.0));
 
-                let swing = (high_val - low_val).abs();
+                let swing = finite_or_zero((high_val - low_val).abs());
                 let relative_swing = if baseline_value == 0.0 {
                     swing
                 } else {
-                    swing / baseline_value.abs()
+                    finite_or_zero(swing / baseline_value.abs())
                 };
 
                 bars.push(TornadoBar {
@@ -79,11 +87,10 @@ impl TornadoDiagram {
                 });
             }
 
-            // Sort bars by swing (descending) for tornado effect with deterministic tie-breaking
+            // Sort bars by swing (descending) for tornado effect with deterministic total-order tie-breaking
             bars.sort_by(|a, b| {
-                b.swing
-                    .partial_cmp(&a.swing)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                finite_or_zero(b.swing)
+                    .total_cmp(&finite_or_zero(a.swing))
                     .then_with(|| a.parameter.cmp(&b.parameter))
             });
 
@@ -156,26 +163,53 @@ impl TornadoDiagram {
                 output_samples.push(*result.get(output).unwrap_or(&0.0));
             }
 
-            // Compute correlations
-            let baseline_value = output_samples.iter().sum::<f64>() / output_samples.len() as f64;
+            // Compute correlations over finite output samples
+            let finite_outputs: Vec<f64> = output_samples
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite())
+                .collect();
+            let baseline_value = if finite_outputs.is_empty() {
+                0.0
+            } else {
+                let max_out = finite_outputs
+                    .iter()
+                    .map(|v| v.abs())
+                    .fold(0.0_f64, f64::max);
+                if max_out == 0.0 || !max_out.is_finite() {
+                    0.0
+                } else {
+                    (finite_outputs.iter().map(|&v| v / max_out).sum::<f64>()
+                        / finite_outputs.len() as f64)
+                        * max_out
+                }
+            };
             let mut parameter_indices = HashMap::new();
             let mut bars = Vec::new();
 
             for param in parameters {
                 if let Some(samples) = param_samples.get(&param.name) {
+                    let lower = param.lower.min(param.upper);
+                    let upper = param.lower.max(param.upper);
+                    let split_point = if param.baseline > lower && param.baseline < upper {
+                        param.baseline
+                    } else {
+                        0.5 * (lower + upper)
+                    };
+
                     let correlation = self.pearson_correlation(samples, &output_samples);
 
                     // Tornado bar based on correlation and conditional partition averages
                     let low_partition: Vec<f64> = output_samples
                         .iter()
                         .enumerate()
-                        .filter(|(i, _)| samples[*i] <= param.baseline)
+                        .filter(|(i, v)| v.is_finite() && samples[*i] <= split_point)
                         .map(|(_, &v)| v)
                         .collect();
                     let high_partition: Vec<f64> = output_samples
                         .iter()
                         .enumerate()
-                        .filter(|(i, _)| samples[*i] >= param.baseline)
+                        .filter(|(i, v)| v.is_finite() && samples[*i] >= split_point)
                         .map(|(_, &v)| v)
                         .collect();
 
@@ -191,9 +225,9 @@ impl TornadoDiagram {
                     };
 
                     // TAG: surface=simulation owner=research-team rule=SIM-001
-                    let swing = (high_val - low_val).abs();
-                    let relative_swing = if baseline_value.abs() > 1e-12 {
-                        swing / baseline_value.abs()
+                    let swing = finite_or_zero((high_val - low_val).abs());
+                    let relative_swing = if baseline_value.abs() > f64::MIN_POSITIVE {
+                        finite_or_zero(swing / baseline_value.abs())
                     } else {
                         swing
                     };
@@ -216,11 +250,10 @@ impl TornadoDiagram {
                 }
             }
 
-            // Sort bars for tornado with deterministic tie-breaking
+            // Sort bars for tornado with deterministic total-order tie-breaking
             bars.sort_by(|a, b| {
-                b.swing
-                    .partial_cmp(&a.swing)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                finite_or_zero(b.swing)
+                    .total_cmp(&finite_or_zero(a.swing))
                     .then_with(|| a.parameter.cmp(&b.parameter))
             });
 
@@ -491,5 +524,49 @@ mod tests {
         let y_neg = vec![10.0, 8.0, 6.0, 4.0, 2.0];
         let r_neg = tornado.pearson_correlation(&x, &y_neg);
         assert!(r_neg < -0.99); // Perfect negative correlation
+    }
+
+    #[test]
+    fn test_boundary_baseline_correlation_and_nan_total_order() {
+        let tornado = TornadoDiagram::new();
+        let params = vec![
+            SensitivityParameter {
+                name: "at_lower".to_string(),
+                param_type: ParameterType::Continuous,
+                baseline: 0.0, // boundary baseline must split around midpoint, not collapse swing to 0
+                lower: 0.0,
+                upper: 10.0,
+                distribution: DistributionType::Uniform,
+            },
+            SensitivityParameter {
+                name: "nan_param".to_string(),
+                param_type: ParameterType::Continuous,
+                baseline: 1.0,
+                lower: 0.0,
+                upper: 2.0,
+                distribution: DistributionType::Uniform,
+            },
+        ];
+        let (tdata, _) = tornado.generate_with_correlation(
+            &params,
+            &["y".to_string()],
+            |inputs| {
+                let a = inputs.get("at_lower").copied().unwrap_or(0.0);
+                let n = inputs.get("nan_param").copied().unwrap_or(1.0);
+                let mut out = HashMap::new();
+                let y = if (n - 1.0).abs() > 0.5 && a == 0.0 {
+                    f64::NAN
+                } else {
+                    4.0 * a
+                };
+                out.insert("y".to_string(), y);
+                out
+            },
+            100,
+        );
+        let y_data = &tdata["y"];
+        assert!(y_data.baseline_value.is_finite());
+        assert_eq!(y_data.bars[0].parameter, "at_lower");
+        assert!(y_data.bars[0].swing > 10.0);
     }
 }

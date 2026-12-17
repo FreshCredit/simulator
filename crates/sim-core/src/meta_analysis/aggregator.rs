@@ -28,7 +28,7 @@ impl MetaAggregator {
         self.papers.push(results);
     }
 
-    fn smd_sampling_variances(&self, study_data: &[(f64, usize)]) -> Option<Vec<f64>> {
+    fn smd_sampling_ses(&self, study_data: &[(f64, usize)]) -> Option<Vec<f64>> {
         if !study_data.iter().any(|(_, n)| *n > 0) {
             return None;
         }
@@ -38,40 +38,63 @@ impl MetaAggregator {
                 .iter()
                 .map(|&(d, n)| {
                     let eff_n = if n > 0 { n as f64 } else { fallback_n };
-                    // Hedges & Olkin (1985) SMD sampling variance: 4/N + d^2/(2N)
-                    (4.0 / eff_n) + (d * d) / (2.0 * eff_n)
+                    // Hedges & Olkin (1985) SMD sampling SE = sqrt(4/N + d^2/(2N)) via overflow-safe hypot
+                    (4.0 / eff_n).sqrt().hypot(d / (2.0 * eff_n).sqrt())
                 })
                 .collect(),
         )
     }
 
-    fn pooled_dl_statistics(effects: &[f64], variances: &[f64]) -> (f64, f64, f64) {
-        let mut pos_vars: Vec<f64> = variances
+    fn unweighted_mean_and_sem(effects: &[f64]) -> (f64, f64) {
+        let k = effects.len() as f64;
+        let scale = effects.iter().map(|e| e.abs()).fold(0.0_f64, f64::max);
+        if scale <= f64::MIN_POSITIVE || !scale.is_finite() {
+            return (0.0, 0.0);
+        }
+        let norm_mean = effects.iter().map(|e| e / scale).sum::<f64>() / k;
+        let mean = norm_mean * scale;
+        let se = if k > 1.0 {
+            let norm_var = effects
+                .iter()
+                .map(|e| ((e / scale) - norm_mean).powi(2))
+                .sum::<f64>()
+                / (k - 1.0);
+            (norm_var / k).sqrt() * scale
+        } else {
+            0.0
+        };
+        (mean, se)
+    }
+
+    fn pooled_dl_statistics_from_ses(effects: &[f64], ses: &[f64]) -> (f64, f64, f64) {
+        let mut pos_ses: Vec<f64> = ses
             .iter()
             .copied()
-            .filter(|v| v.is_finite() && *v > 0.0)
+            .filter(|s| s.is_finite() && *s > 0.0)
             .collect();
-        if pos_vars.is_empty() {
-            let k = effects.len() as f64;
-            let mean = effects.iter().sum::<f64>() / k;
-            return (mean, 0.0, 0.0);
+        if pos_ses.is_empty() {
+            let (mean, se) = Self::unweighted_mean_and_sem(effects);
+            return (mean, se, 0.0);
         }
-        pos_vars.sort_by(f64::total_cmp);
-        let mid = pos_vars.len() / 2;
-        let scale = if pos_vars.len() % 2 == 0 {
-            0.5 * (pos_vars[mid - 1] + pos_vars[mid])
+        pos_ses.sort_by(f64::total_cmp);
+        let mid = pos_ses.len() / 2;
+        let se_scale = if pos_ses.len() % 2 == 0 {
+            0.5 * (pos_ses[mid - 1] + pos_ses[mid])
         } else {
-            pos_vars[mid]
+            pos_ses[mid]
         }
         .max(f64::MIN_POSITIVE);
 
-        let k = effects.len() as f64;
-        // Equilibrate by median variance so weights stay O(1) across extreme micro/macro scales.
-        let norm_vars: Vec<f64> = variances
+        let norm_vars: Vec<f64> = ses
             .iter()
-            .map(|&v| {
-                if v.is_finite() && v > 0.0 {
-                    (v / scale).max(1e-12)
+            .map(|&se| {
+                if se.is_finite() && se > 0.0 {
+                    let r = se / se_scale;
+                    if r.is_finite() {
+                        (r * r).clamp(1e-12, 1e12)
+                    } else {
+                        1e12
+                    }
                 } else {
                     1.0
                 }
@@ -87,16 +110,15 @@ impl MetaAggregator {
             / sum_fe;
 
         if effects.len() < 2 {
-            return (mean_fe, (scale / sum_fe).sqrt(), 0.0);
+            return (mean_fe, se_scale / sum_fe.sqrt(), 0.0);
         }
 
-        let df = k - 1.0;
-        let q_norm: f64 = effects
+        let df = (effects.len() - 1) as f64;
+        let q: f64 = effects
             .iter()
             .zip(&fe_weights)
-            .map(|(e, w)| w * (e - mean_fe).powi(2))
+            .map(|(e, w)| w * ((e - mean_fe) / se_scale).powi(2))
             .sum();
-        let q = q_norm / scale;
         let i_squared = if !q.is_finite() || q <= df || q <= 0.0 {
             0.0
         } else {
@@ -105,13 +127,11 @@ impl MetaAggregator {
 
         let sum_fe_sq: f64 = fe_weights.iter().map(|w| w * w).sum();
         let c_norm = sum_fe - sum_fe_sq / sum_fe;
-        let tau_squared_norm = if q > df && c_norm > 1e-12 {
+        let tau_squared_norm = if q > df && c_norm > 1e-12 && q.is_finite() {
             (q - df) / c_norm
         } else {
             0.0
         };
-        let tau_squared = tau_squared_norm * scale;
-        let _ = tau_squared;
 
         let re_weights: Vec<f64> = norm_vars
             .iter()
@@ -124,8 +144,23 @@ impl MetaAggregator {
             .map(|(e, w)| e * w)
             .sum::<f64>()
             / sum_re;
-        let std_error_re = (scale / sum_re).sqrt();
+        let std_error_re = se_scale / sum_re.sqrt();
         (mean_re, std_error_re, i_squared)
+    }
+
+    #[cfg(test)]
+    fn pooled_dl_statistics(effects: &[f64], variances: &[f64]) -> (f64, f64, f64) {
+        let ses: Vec<f64> = variances
+            .iter()
+            .map(|&v| {
+                if v.is_finite() && v > 0.0 {
+                    v.sqrt()
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        Self::pooled_dl_statistics_from_ses(effects, &ses)
     }
 
     /// Aggregate effect sizes across papers
@@ -147,26 +182,15 @@ impl MetaAggregator {
             return None;
         }
 
-        let k = study_data.len() as f64;
         let effects: Vec<f64> = study_data.iter().map(|(e, _)| *e).collect();
 
-        let (mean, std_error, heterogeneity) =
-            if let Some(variances) = self.smd_sampling_variances(&study_data) {
-                Self::pooled_dl_statistics(&effects, &variances)
-            } else {
-                let unweighted_mean = effects.iter().sum::<f64>() / k;
-                let unweighted_se = if k > 1.0 {
-                    let variance = effects
-                        .iter()
-                        .map(|e| (e - unweighted_mean).powi(2))
-                        .sum::<f64>()
-                        / (k - 1.0);
-                    (variance / k).sqrt()
-                } else {
-                    0.0
-                };
-                (unweighted_mean, unweighted_se, 0.0)
-            };
+        let (mean, std_error, heterogeneity) = if let Some(ses) = self.smd_sampling_ses(&study_data)
+        {
+            Self::pooled_dl_statistics_from_ses(&effects, &ses)
+        } else {
+            let (unweighted_mean, unweighted_se) = Self::unweighted_mean_and_sem(&effects);
+            (unweighted_mean, unweighted_se, 0.0)
+        };
 
         Some(MetaEffectSize {
             metric: metric.to_string(),
@@ -647,5 +671,28 @@ mod tests {
         agg.add_paper(p2);
         let cmp = agg.compare_papers("P1", "P2").unwrap();
         assert_eq!(cmp.agreement_score, 0.0);
+    }
+
+    #[test]
+    fn test_aggregate_effect_sizes_macro_micro_scale_invariant_without_overflow() {
+        for scale in [1e-250_f64, 1.0, 1e250] {
+            let mut agg = MetaAggregator::default();
+            for (idx, val) in [1.0_f64, 2.0, 3.0].iter().enumerate() {
+                let mut paper = create_test_paper(&format!("M{idx}"), 100);
+                paper.effect_sizes.insert("m".to_string(), val * scale);
+                agg.add_paper(paper);
+            }
+            let res = agg.aggregate_effect_sizes("m").unwrap();
+            assert!(
+                res.mean_effect.is_finite(),
+                "mean must be finite at {scale:e}"
+            );
+            assert!(
+                res.std_error.is_finite() && res.std_error > 0.0,
+                "std_error must be positive finite at {scale:e}, got {}",
+                res.std_error
+            );
+            assert!((res.mean_effect / scale - 2.0).abs() < 0.25);
+        }
     }
 }

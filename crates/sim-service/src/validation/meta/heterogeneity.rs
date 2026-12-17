@@ -468,15 +468,14 @@ pub fn calculate_heterogeneity(
     }
 }
 
-fn compute_model_ll_and_keff(
+fn compute_model_ll_and_keff_with_tau_norm(
     config: &MetaAnalysisConfig,
     valid_studies: &[&Study],
     pooled_effect: f64,
-    tau_squared: f64,
+    tau_norm: f64,
+    se_scale: f64,
 ) -> (f64, f64) {
     let k = valid_studies.len() as f64;
-    let se_scale = median_positive_scale(valid_studies.iter().map(|s| s.standard_error));
-    let tau_norm = tau_squared / (se_scale * se_scale);
     let mu_norm = pooled_effect / se_scale;
     let (mut sum_log_v, mut rss, mut sum_w) = (0.0, 0.0, 0.0);
     for s in valid_studies {
@@ -498,6 +497,63 @@ fn compute_model_ll_and_keff(
     } else {
         let ll_ml_norm = -0.5 * k * (2.0 * std::f64::consts::PI).ln() - 0.5 * sum_log_v - 0.5 * rss;
         (ll_ml_norm - k * se_scale.ln(), k)
+    }
+}
+
+/// Calculate model fit statistics using pre-equilibrated dimensionless `tau_norm` (immune to `se_scale^2` overflow/underflow).
+#[must_use]
+pub(crate) fn calculate_model_fit_from_norm(
+    config: &MetaAnalysisConfig,
+    studies: &[Study],
+    pooled_effect: f64,
+    tau_norm: f64,
+    se_scale: f64,
+) -> ModelFitStats {
+    let valid_studies: Vec<&Study> = studies
+        .iter()
+        .filter(|s| {
+            s.effect_size.is_finite() && s.standard_error.is_finite() && s.standard_error > 0.0
+        })
+        .collect();
+    if valid_studies.len() < 2 {
+        return ModelFitStats {
+            log_likelihood: None,
+            aic: None,
+            bic: None,
+            r_squared: None,
+        };
+    }
+
+    let tau_n = if tau_norm.is_finite() && tau_norm > 0.0 {
+        tau_norm
+    } else {
+        0.0
+    };
+    let mu = if pooled_effect.is_finite() {
+        pooled_effect
+    } else {
+        0.0
+    };
+    let safe_se_scale = if se_scale.is_finite() && se_scale > 0.0 {
+        se_scale
+    } else {
+        1.0
+    };
+    let (log_lik, k_eff) =
+        compute_model_ll_and_keff_with_tau_norm(config, &valid_studies, mu, tau_n, safe_se_scale);
+    let parms = if matches!(config.model, MetaAnalysisModel::FixedEffect) {
+        1.0
+    } else {
+        2.0
+    };
+    let aic = -2.0 * log_lik + 2.0 * parms;
+    let bic = -2.0 * log_lik + parms * k_eff.ln();
+
+    ModelFitStats {
+        log_likelihood: Some(log_lik),
+        aic: Some(aic),
+        bic: Some(bic),
+        r_squared: None,
     }
 }
 
@@ -527,33 +583,14 @@ pub fn calculate_model_fit_with_config(
         };
     }
 
-    let tau_sq = if tau_squared.is_finite() && tau_squared > 0.0 {
-        tau_squared
+    let se_scale = median_positive_scale(valid_studies.iter().map(|s| s.standard_error));
+    let tau_norm = if tau_squared.is_finite() && tau_squared > 0.0 {
+        let ratio = tau_squared.sqrt() / se_scale;
+        ratio * ratio
     } else {
         0.0
     };
-    let mu = if pooled_effect.is_finite() {
-        pooled_effect
-    } else {
-        0.0
-    };
-    let (log_lik, k_eff) = compute_model_ll_and_keff(config, &valid_studies, mu, tau_sq);
-    let parms = if matches!(config.model, MetaAnalysisModel::FixedEffect) {
-        1.0
-    } else {
-        2.0
-    };
-    let aic = -2.0 * log_lik + 2.0 * parms;
-    let bic = -2.0 * log_lik + parms * k_eff.ln();
-
-    // Intercept-only fixed/random-effects meta-analysis has no moderator covariates;
-    // reporting pseudo-R^2 = 1.0 when tau^2 == 0 conflates zero excess heterogeneity with 100% variance explained.
-    ModelFitStats {
-        log_likelihood: Some(log_lik),
-        aic: Some(aic),
-        bic: Some(bic),
-        r_squared: None,
-    }
+    calculate_model_fit_from_norm(config, studies, pooled_effect, tau_norm, se_scale)
 }
 
 /// Calculate model fit statistics (default random-effects configuration).

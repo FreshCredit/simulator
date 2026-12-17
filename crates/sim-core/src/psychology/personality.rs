@@ -320,31 +320,8 @@ impl PersonalityTraits {
             other.neuroticism,
         ];
 
-        // Compute means
-        let self_mean: f32 = self_values.iter().sum::<f32>() / 5.0;
-        let other_mean: f32 = other_values.iter().sum::<f32>() / 5.0;
-
-        // Compute covariance and variances
-        let mut covariance = 0.0;
-        let mut self_variance = 0.0;
-        let mut other_variance = 0.0;
-
-        for i in 0..5 {
-            let self_diff = self_values[i] - self_mean;
-            let other_diff = other_values[i] - other_mean;
-
-            covariance += self_diff * other_diff;
-            self_variance += self_diff * self_diff;
-            other_variance += other_diff * other_diff;
-        }
-
-        // Pearson correlation
-        let denominator = (self_variance * other_variance).sqrt();
-        if denominator < 1e-10 {
-            0.0
-        } else {
-            (covariance / denominator).clamp(-1.0, 1.0)
-        }
+        // Pearson correlation via canonical SSOT scale-invariant primitive
+        crate::stats::pearson_correlation_f32(&self_values, &other_values)
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
