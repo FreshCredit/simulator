@@ -178,7 +178,12 @@ impl Market {
         }
 
         self.volume += total_cost;
-        let avg_price = (total_cost / executed_qty).clamp(0.001, 0.999);
+        let avg_side_cost = (total_cost / executed_qty).clamp(0.001, 0.999);
+        // Normalize contract entry_price into canonical YES-probability coordinates
+        let entry_price = match side {
+            Side::Buy => avg_side_cost,
+            Side::Sell => (1.0 - avg_side_cost).clamp(0.001, 0.999),
+        };
 
         // Create contract
         let contract = Contract::new(
@@ -187,7 +192,7 @@ impl Market {
             ContractType::Binary,
             side.into(),
             executed_qty,
-            avg_price,
+            entry_price,
         );
 
         self.contracts.push(contract.clone());
@@ -331,5 +336,22 @@ mod tests {
 
         assert_eq!(market.contracts[0].settlement_amount(), Some(10.0));
         assert_eq!(market.contracts[1].settlement_amount(), Some(0.0));
+    }
+
+    #[test]
+    fn test_market_order_fpmm_entry_price_in_yes_coordinates() {
+        let mut market = Market::new(MarketId(2), 42, DocasMetric::Dopamine, 100, 1000.0);
+        let buy = market.place_market_order(1, Side::Buy, 0.01).unwrap();
+        assert!(
+            (buy.entry_price() - 0.5).abs() < 0.01,
+            "Buy entry_price must match 0.50, got {}",
+            buy.entry_price()
+        );
+        let sell = market.place_market_order(2, Side::Sell, 0.01).unwrap();
+        assert!(
+            (sell.entry_price() - 0.5).abs() < 0.01,
+            "Short entry_price must stay in YES coordinates (~0.50), got {}",
+            sell.entry_price()
+        );
     }
 }

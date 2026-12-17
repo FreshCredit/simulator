@@ -38,11 +38,19 @@ fn check_prediction_interval(
     sim_meta: &MetaAnalysisResult,
     confidence_level: f64,
 ) -> bool {
+    if !emp_effect.is_finite() {
+        return false;
+    }
     if let Some((pi_lower, pi_upper)) = sim_meta.prediction_interval {
         emp_effect >= pi_lower && emp_effect <= pi_upper
-    } else {
+    } else if matches!(sim_meta.config.model, MetaAnalysisModel::FixedEffect) && sim_meta.k >= 1 {
+        let crit = z_critical(confidence_level);
+        let pi_lower = sim_meta.pooled_effect - crit * sim_meta.pooled_se;
+        let pi_upper = sim_meta.pooled_effect + crit * sim_meta.pooled_se;
+        emp_effect >= pi_lower && emp_effect <= pi_upper
+    } else if sim_meta.k >= 3 {
         let crit = if sim_meta.heterogeneity.tau > 0.0 {
-            student_t_quantile(0.5 + confidence_level / 2.0, 1.0)
+            student_t_quantile(0.5 + confidence_level / 2.0, (sim_meta.k - 2) as f64)
         } else {
             z_critical(confidence_level)
         };
@@ -50,6 +58,8 @@ fn check_prediction_interval(
         let pi_lower = sim_meta.pooled_effect - crit * pi_se;
         let pi_upper = sim_meta.pooled_effect + crit * pi_se;
         emp_effect >= pi_lower && emp_effect <= pi_upper
+    } else {
+        false
     }
 }
 
@@ -150,5 +160,40 @@ mod tests {
         let pct = compute_ci_overlap((0.0, 1.0), (0.5, 1.5));
         assert!((pct - 33.33).abs() < 0.1);
         assert_eq!(compute_ci_overlap((0.0, 1.0), (2.0, 3.0)), 0.0);
+    }
+
+    #[test]
+    fn test_random_effects_pi_rejects_k_lt_3_without_cauchy_df1_fallback() {
+        let analyzer = crate::validation::meta::analysis::MetaAnalyzer::new(MetaAnalysisConfig {
+            model: MetaAnalysisModel::RandomEffects,
+            ..MetaAnalysisConfig::default()
+        });
+        let two_studies = vec![
+            Study {
+                id: "s1".to_string(),
+                name: "Study 1".to_string(),
+                effect_size: 0.0,
+                standard_error: 0.1,
+                sample_size: 50,
+                confidence_interval: None,
+                year: None,
+                source: StudySource::Simulation,
+                metadata: std::collections::HashMap::new(),
+            },
+            Study {
+                id: "s2".to_string(),
+                name: "Study 2".to_string(),
+                effect_size: 0.4,
+                standard_error: 0.1,
+                sample_size: 50,
+                confidence_interval: None,
+                year: None,
+                source: StudySource::Simulation,
+                metadata: std::collections::HashMap::new(),
+            },
+        ];
+        let meta = analyzer.analyze(&two_studies);
+        assert!(meta.prediction_interval.is_none());
+        assert!(!check_prediction_interval(0.2, &meta, 0.95));
     }
 }

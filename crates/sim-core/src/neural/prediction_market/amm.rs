@@ -103,22 +103,26 @@ impl ConstantProductAMM {
         }
     }
 
-    /// Buy YES tokens (bet on outcome)
+    /// Buy YES tokens (bet on outcome) via FPMM complete-set minting + CPMM swap.
+    /// Collateral `amount` (net of fee) mints `minted` YES+NO complete sets; the NO leg
+    /// swaps against the pool for `swap_out` YES so marginal cost/share converges to `p_yes`.
     fn buy_yes(&mut self, amount: f64) -> f64 {
-        let yes_out = self.get_output_amount(amount, self.no_reserve, self.yes_reserve);
+        let minted = amount * (1.0 - self.fee);
+        let swap_out = self.get_output_amount(amount, self.no_reserve, self.yes_reserve);
         self.no_reserve += amount;
-        self.yes_reserve -= yes_out;
+        self.yes_reserve -= swap_out;
         self.k = self.yes_reserve * self.no_reserve;
-        yes_out
+        minted + swap_out
     }
 
-    /// Buy NO tokens (bet against outcome)
+    /// Buy NO tokens (bet against outcome) via FPMM complete-set minting + CPMM swap.
     fn buy_no(&mut self, amount: f64) -> f64 {
-        let no_out = self.get_output_amount(amount, self.yes_reserve, self.no_reserve);
+        let minted = amount * (1.0 - self.fee);
+        let swap_out = self.get_output_amount(amount, self.yes_reserve, self.no_reserve);
         self.yes_reserve += amount;
-        self.no_reserve -= no_out;
+        self.no_reserve -= swap_out;
         self.k = self.yes_reserve * self.no_reserve;
-        no_out
+        minted + swap_out
     }
 }
 
@@ -346,4 +350,15 @@ fn test_amm_nan_and_non_positive_inputs_stay_finite() {
     assert!(lmsr.current_price().is_finite());
     assert!(lmsr.cost().is_finite());
     assert_eq!(lmsr.cost_to_buy(f64::NAN, 1.0), 0.0);
+}
+
+#[test]
+fn test_fpmm_complete_set_small_trade_converges_to_implied_price() {
+    let mut amm = ConstantProductAMM::new_with_price(1000.0, 0.5);
+    let (shares, cost) = amm.execute_trade(Side::Buy, 0.01);
+    let avg_price = cost / shares;
+    assert!(
+        (avg_price - 0.5).abs() < 0.01,
+        "FPMM small Buy execution price must converge to 0.50, got {avg_price}"
+    );
 }
