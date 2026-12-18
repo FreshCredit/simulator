@@ -1338,6 +1338,6 @@ mod tests {
         let with_invalid = vec![10.0, 12.0, 20.0, 22.0, 1.0e6, f32::NAN];
         let cats_invalid = vec![0, 0, 1, 1, 99, 2];
         let r_valid = point_biserial_correlation(&with_invalid, &cats_invalid);
-        assert!(r_valid >= 0.0 && r_valid <= 1.0 && r_valid > 0.9);
+        assert!((0.0..=1.0).contains(&r_valid) && r_valid > 0.9);
     }
 }

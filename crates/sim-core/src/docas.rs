@@ -220,11 +220,13 @@ impl DocasState {
             genome,
             alpha,
             beta,
-            reward_error,
-            social_validation,
-            threat_signal,
-            action_urgency,
-            stability_signal,
+            [
+                reward_error,
+                social_validation,
+                threat_signal,
+                action_urgency,
+                stability_signal,
+            ],
         );
     }
 
@@ -251,11 +253,7 @@ impl DocasState {
         &mut self,
         genome: &Genome,
         dials: &crate::toggles::DialConfig,
-        reward_error: f32,
-        social_validation: f32,
-        threat_signal: f32,
-        action_urgency: f32,
-        stability_signal: f32,
+        stimuli: [f32; DOCAS_SIZE],
     ) {
         let (a_min, a_max) = dials.docas_alpha_range;
         let a_spread = (a_max - a_min).max(0.001);
@@ -277,28 +275,15 @@ impl DocasState {
             (b_min + genome.get_trait(9) * b_spread).clamp(0.01, 1.0),
         ];
 
-        self.step_docas_dynamics(
-            genome,
-            alpha,
-            beta,
-            reward_error,
-            social_validation,
-            threat_signal,
-            action_urgency,
-            stability_signal,
-        );
+        self.step_docas_dynamics(genome, alpha, beta, stimuli);
     }
 
     fn step_docas_dynamics(
         &mut self,
         genome: &Genome,
-        alpha: [f32; 5],
-        beta: [f32; 5],
-        reward_error: f32,
-        social_validation: f32,
-        threat_signal: f32,
-        action_urgency: f32,
-        stability_signal: f32,
+        alpha: [f32; DOCAS_SIZE],
+        beta: [f32; DOCAS_SIZE],
+        stimuli: [f32; DOCAS_SIZE],
     ) {
         let base = [
             0.35 + genome.get_trait(5) * 0.30, // D baseline in [0.35, 0.65]
@@ -306,14 +291,6 @@ impl DocasState {
             0.35 + genome.get_trait(7) * 0.30, // C baseline in [0.35, 0.65]
             0.35 + genome.get_trait(8) * 0.30, // A baseline in [0.35, 0.65]
             0.35 + genome.get_trait(9) * 0.30, // S baseline in [0.35, 0.65]
-        ];
-
-        let stimuli = [
-            reward_error,
-            social_validation,
-            threat_signal,
-            action_urgency,
-            stability_signal,
         ];
 
         for i in 0..DOCAS_SIZE {

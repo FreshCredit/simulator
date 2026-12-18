@@ -63,10 +63,12 @@ impl Simulation {
                     rng,
                     choice_arch_enabled,
                     horizon,
-                    budget_override,
-                    Some(&nudge_cfg),
-                    k_range,
-                    h_range,
+                    dmn::DmnPlanningOptions {
+                        budget_override,
+                        nudge_config: Some(&nudge_cfg),
+                        k_range,
+                        h_range,
+                    },
                 );
                 (*original_idx, action)
             })

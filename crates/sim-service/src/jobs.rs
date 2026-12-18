@@ -206,12 +206,13 @@ impl JobStore {
         Self::default()
     }
 
-    /// Add a new job
+    /// Add a new job, returning any evicted terminal job ID for artifact cleanup.
     /// # Panics
     ///
     /// Panics if preconditions are not met.
-    pub fn add(&self, job: Job) {
+    pub fn add(&self, job: Job) -> Option<String> {
         const MAX_JOB_HISTORY: usize = 1000;
+        let mut evicted_id = None;
         let mut jobs = match self.jobs.write() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -230,9 +231,23 @@ impl JobStore {
                 .map(|(k, _)| k.clone())
             {
                 jobs.remove(&oldest_id);
+                evicted_id = Some(oldest_id);
             }
         }
         jobs.insert(job.id.clone(), job);
+        evicted_id
+    }
+
+    /// Count currently queued or running jobs for admission backpressure.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        let jobs = match self.jobs.read() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        jobs.values()
+            .filter(|j| matches!(j.status, JobStatus::Queued | JobStatus::Running))
+            .count()
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
@@ -333,12 +348,25 @@ pub async fn submit_job(
             .into_response();
     }
 
-    // Note: In production, RBAC would be enforced here based on role
-    // For now, accept all requests (public research tool)
+    const MAX_PENDING_JOBS: usize = 32;
+    if state.store.active_count() >= MAX_PENDING_JOBS {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "Simulation job queue saturated; retry after active jobs finish"
+            })),
+        )
+            .into_response();
+    }
 
     let job = Job::new(request);
     let job_id = job.id.clone();
-    state.store.add(job.clone());
+    if let Some(evicted_id) = state.store.add(job.clone()) {
+        if crate::artifacts::ArtifactStore::is_valid_run_id(&evicted_id) {
+            let stale_dir = state.executor_config.artifacts_dir.join(&evicted_id);
+            let _ = std::fs::remove_dir_all(stale_dir);
+        }
+    }
 
     info!("Created job {}", job_id);
 

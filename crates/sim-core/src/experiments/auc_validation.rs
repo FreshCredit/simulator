@@ -13,6 +13,13 @@ use rand::{Rng, SeedableRng};
 #[derive(Debug, Default)]
 pub struct AucValidationExperiment;
 
+struct ConfusionCounts {
+    tp: usize,
+    fp: usize,
+    tn: usize,
+    fn_count: usize,
+}
+
 impl AucValidationExperiment {
     /// Construct a new AUC validation experiment
     #[must_use]
@@ -24,10 +31,7 @@ impl AucValidationExperiment {
         &self,
         auc: f64,
         fico_ceiling: f64,
-        tp: usize,
-        fp: usize,
-        tn: usize,
-        fn_count: usize,
+        counts: ConfusionCounts,
         output_dir: &str,
     ) -> anyhow::Result<String> {
         use std::fs::File;
@@ -40,10 +44,10 @@ impl AucValidationExperiment {
         writeln!(file, "auc,{auc:.6}")?;
         writeln!(file, "fico_ceiling,{fico_ceiling:.6}")?;
         writeln!(file, "threshold,0.5000")?;
-        writeln!(file, "true_positives,{tp}")?;
-        writeln!(file, "false_positives,{fp}")?;
-        writeln!(file, "true_negatives,{tn}")?;
-        writeln!(file, "false_negatives,{fn_count}")?;
+        writeln!(file, "true_positives,{}", counts.tp)?;
+        writeln!(file, "false_positives,{}", counts.fp)?;
+        writeln!(file, "true_negatives,{}", counts.tn)?;
+        writeln!(file, "false_negatives,{}", counts.fn_count)?;
 
         Ok(path)
     }
@@ -156,10 +160,12 @@ impl Experiment for AucValidationExperiment {
         let csv_path = self.generate_csv(
             final_auc,
             fico_ceiling,
-            tp,
-            fp,
-            tn,
-            fn_count,
+            ConfusionCounts {
+                tp,
+                fp,
+                tn,
+                fn_count,
+            },
             &config.output_dir,
         )?;
 

@@ -1548,6 +1548,24 @@ const SimulatorViewer = (function() {
             renderV4Dashboard(frame.v4_telemetry);
         }
 
+        // Auto-reveal live canvas, stats, layers, and telemetry on initial live stream frames
+        // so embedded/passive viewers see active telemetry immediately without calling POST /api/live/restart.
+        if (!simulationStarted && (frame.tick > 0 || (frame.agents && frame.agents.length > 0))) {
+            simulationStarted = true;
+            const overlay = document.getElementById('canvas-overlay');
+            if (overlay) overlay.style.display = 'none';
+            const statsSection = document.getElementById('stats-section');
+            if (statsSection) statsSection.classList.remove('hidden');
+            const vizLayers = document.getElementById('visualization-layers-section');
+            if (vizLayers) {
+                vizLayers.style.display = 'block';
+                vizLayers.classList.remove('hidden');
+            }
+            const activityPanel = document.getElementById('activity-log-panel');
+            if (activityPanel) activityPanel.classList.remove('hidden');
+            if (window.PixelatedLoader) window.PixelatedLoader.stop();
+        }
+
         // Ensure 60Hz decoupled render loop is active
         if (!isRenderLoopActive) {
             startRenderLoop();

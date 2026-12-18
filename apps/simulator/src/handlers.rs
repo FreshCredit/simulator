@@ -124,6 +124,60 @@ pub async fn get_manifest(
     proxy_get(state, &format!("/api/runs/{run_id}/manifest")).await
 }
 
+/// Get tick metrics for a specific run
+pub async fn get_run_metrics(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+) -> impl IntoResponse {
+    if !is_valid_path_segment(&run_id) {
+        return bad_path_segment_response();
+    }
+    proxy_get(state, &format!("/api/runs/{run_id}/metrics")).await
+}
+
+/// Get a generated chart PNG figure for a specific run
+pub async fn get_run_figure(
+    State(state): State<Arc<AppState>>,
+    Path((run_id, file)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if !is_valid_path_segment(&run_id) || !is_valid_path_segment(&file) {
+        return bad_path_segment_response();
+    }
+    let url = format!(
+        "{}/api/runs/{}/figures/{}",
+        state.sim_service_url, run_id, file
+    );
+    match attach_service_auth(state.http_client.get(&url), &state)
+        .timeout(PROXY_TIMEOUT)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            let ct = resp
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("image/png")
+                .to_string();
+            match resp.bytes().await {
+                Ok(bytes) if bytes.len() <= MAX_BODY_SIZE => {
+                    ([(axum::http::header::CONTENT_TYPE, ct)], bytes).into_response()
+                }
+                _ => StatusCode::BAD_GATEWAY.into_response(),
+            }
+        }
+        Ok(resp) => StatusCode::from_u16(resp.status().as_u16())
+            .unwrap_or(StatusCode::NOT_FOUND)
+            .into_response(),
+        Err(_) => service_unavailable_response(),
+    }
+}
+
+/// Get sim-service telemetry health dashboard
+pub async fn get_health_dashboard(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    proxy_get(state, "/api/health/dashboard").await
+}
+
 /// Get replay frame for a specific tick
 pub async fn get_replay_frame(
     State(state): State<Arc<AppState>>,

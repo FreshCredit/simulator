@@ -259,7 +259,7 @@ mod tests {
         let r2 = compute_r2(&actual, &predicted);
         assert!(r2.is_some());
         let val = r2.unwrap();
-        assert!(val.is_finite() && val >= 0.0 && val <= 1.0);
+        assert!(val.is_finite() && (0.0..=1.0).contains(&val));
 
         let m = mean_f32(&[1.0, f32::NAN, 3.0, f32::INFINITY]);
         assert_eq!(m, 2.0);

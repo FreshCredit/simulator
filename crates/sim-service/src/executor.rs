@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info};
@@ -72,13 +73,12 @@ pub async fn execute_job(job: Job, store: Arc<JobStore>, config: ExecutorConfig)
     }
     info!("Starting execution of job {}", job_id);
 
-    // Update status to Running
-    store.update_status(&job_id, JobStatus::Running);
-
     let Ok(_permit) = runner_semaphore().acquire().await else {
         store.update_status(&job_id, JobStatus::Failed);
         return;
     };
+    // Transition to Running only after acquiring the runner permit so queued jobs are accurately reported.
+    store.update_status(&job_id, JobStatus::Running);
 
     // Build output directory path
     let output_dir = config.artifacts_dir.join(&job_id);
@@ -99,7 +99,7 @@ pub async fn execute_job(job: Job, store: Arc<JobStore>, config: ExecutorConfig)
         .arg(job.request.seed.to_string())
         .arg("--output")
         .arg(&output_dir)
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
     info!(
@@ -114,16 +114,24 @@ pub async fn execute_job(job: Job, store: Arc<JobStore>, config: ExecutorConfig)
 
     // Spawn the process
     match cmd.spawn() {
-        Ok(child) => {
-            // Wait for completion with bounded wall-clock timeout
-            match tokio::time::timeout(
-                Duration::from_secs(RUNNER_TIMEOUT_SECS),
-                child.wait_with_output(),
-            )
-            .await
+        Ok(mut child) => {
+            const MAX_STDERR_BYTES: u64 = 64 * 1024;
+            let stderr_task = child.stderr.take().map(|stderr| {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let _ = stderr.take(MAX_STDERR_BYTES).read_to_end(&mut buf).await;
+                    String::from_utf8_lossy(&buf).into_owned()
+                })
+            });
+            // Wait for completion with bounded wall-clock timeout and explicit kill()+wait() reaping.
+            match tokio::time::timeout(Duration::from_secs(RUNNER_TIMEOUT_SECS), child.wait()).await
             {
-                Ok(Ok(output)) => {
-                    if output.status.success() {
+                Ok(Ok(status)) => {
+                    let stderr_text = match stderr_task {
+                        Some(h) => h.await.unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    if status.success() {
                         info!("Job {} completed successfully", job_id);
 
                         // === BLOCKCHAIN ANCHORING ===
@@ -188,21 +196,27 @@ pub async fn execute_job(job: Job, store: Arc<JobStore>, config: ExecutorConfig)
                         // The run_id is the job_id (we use job_id as output directory name)
                         store.complete(&job_id, job_id.clone());
                     } else {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        error!("Job {} failed: {}", job_id, stderr);
+                        error!("Job {} failed: {}", job_id, stderr_text);
+                        let _ = tokio::fs::remove_dir_all(&output_dir).await;
                         store.fail(
                             &job_id,
-                            format!("Exit code: {:?}, stderr: {}", output.status.code(), stderr),
+                            format!("Exit code: {:?}, stderr: {}", status.code(), stderr_text),
                         );
                     }
                 }
                 Ok(Err(e)) => {
                     error!("Job {} failed to wait: {}", job_id, e);
+                    let _ = tokio::fs::remove_dir_all(&output_dir).await;
                     store.fail(&job_id, format!("Process wait error: {e}"));
                 }
                 Err(_) => {
+                    let _ = child.kill().await;
+                    if let Some(h) = stderr_task {
+                        h.abort();
+                    }
+                    let _ = tokio::fs::remove_dir_all(&output_dir).await;
                     error!(
-                        "Job {} timed out after {}s (process killed)",
+                        "Job {} timed out after {}s (process killed and reaped)",
                         job_id, RUNNER_TIMEOUT_SECS
                     );
                     store.fail(

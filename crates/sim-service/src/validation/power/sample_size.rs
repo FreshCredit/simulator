@@ -677,7 +677,7 @@ mod tests {
 
         // Near-1 correlation r=0.99999 vs r=0.9999 must not collapse to identical Fisher-z
         let n_high_r = calc.correlation_n(0.99999, 0.05, 0.80, false);
-        assert!(n_high_r >= 4 && n_high_r <= 6);
+        assert!((4..=6).contains(&n_high_r));
 
         // Single-sample / paired / correlation total_n must equal n_per_group (never 2x)
         let mut one_sample = PowerAnalysisConfig::default();

@@ -1,0 +1,47 @@
+# Standalone Simulator UI Service
+# Build from repository root: docker build -f infra/docker/Dockerfile.simulator -t simulator .
+
+ARG RUST_IMAGE=rust:1.91-slim-bookworm
+FROM ${RUST_IMAGE} AS builder
+
+WORKDIR /app
+RUN apt-get update && apt-get install -y \
+    pkg-config \
+    libssl-dev \
+    clang \
+    lld \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY apps/ ./apps/
+COPY crates/ ./crates/
+
+RUN cargo build --release --locked --package simulator
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get upgrade -y && apt-get install -y \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd -r simulator && useradd -r -g simulator simulator
+WORKDIR /app
+
+COPY --from=builder /app/target/release/simulator /app/simulator
+COPY apps/simulator/templates /app/templates
+COPY apps/simulator/static /app/static
+COPY apps/simulator/config.toml /app/config.toml
+
+RUN mkdir -p /app/data && chown -R simulator:simulator /app
+USER simulator
+
+ENV PORT=8081
+ENV RUST_LOG=info
+ENV SIM_SERVICE_URL=http://sim-service:8082
+EXPOSE 8081
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:8081/health || exit 1
+
+ENTRYPOINT ["/app/simulator"]
+CMD ["--port", "8081"]

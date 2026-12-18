@@ -211,6 +211,19 @@ pub fn plan_action_with_nudges(
     plan_action_with_nudges_and_horizon(agent, env, rng, choice_architecture_enabled, None)
 }
 
+/// Optional planning overrides for [`plan_action_full`].
+#[derive(Debug, Clone, Default)]
+pub struct DmnPlanningOptions<'a> {
+    /// Override for agent DMN rollout budget.
+    pub budget_override: Option<u32>,
+    /// Optional Choice Architecture nudge configuration.
+    pub nudge_config: Option<&'a NudgeConfig>,
+    /// Optional `(min, max)` planning rollout depth override.
+    pub k_range: Option<(u32, u32)>,
+    /// Optional `(min, max)` planning horizon override.
+    pub h_range: Option<(u32, u32)>,
+}
+
 /// DMN planning with optional Choice Architecture and horizon override
 pub fn plan_action_with_nudges_and_horizon(
     agent: &Agent,
@@ -225,10 +238,7 @@ pub fn plan_action_with_nudges_and_horizon(
         rng,
         choice_architecture_enabled,
         horizon_override,
-        None,
-        None,
-        None,
-        None,
+        DmnPlanningOptions::default(),
     )
 }
 
@@ -239,12 +249,9 @@ pub fn plan_action_full(
     rng: &mut StdRng,
     choice_architecture_enabled: bool,
     horizon_override: Option<u32>,
-    budget_override: Option<u32>,
-    nudge_config: Option<&NudgeConfig>,
-    k_range: Option<(u32, u32)>,
-    h_range: Option<(u32, u32)>,
+    options: DmnPlanningOptions<'_>,
 ) -> Action {
-    let k = if let Some((k_min, k_max)) = k_range {
+    let k = if let Some((k_min, k_max)) = options.k_range {
         let spread = k_max.saturating_sub(k_min);
         k_min + (agent.genome.get_trait(10) * spread as f32) as u32
     } else {
@@ -252,7 +259,7 @@ pub fn plan_action_full(
     }; // K = 3-20
 
     let h = horizon_override.unwrap_or_else(|| {
-        if let Some((h_min, h_max)) = h_range {
+        if let Some((h_min, h_max)) = options.h_range {
             let spread = h_max.saturating_sub(h_min);
             h_min + (agent.genome.get_trait(11) * spread as f32) as u32
         } else {
@@ -260,7 +267,7 @@ pub fn plan_action_full(
         }
     }); // H = 1-5 or override
 
-    let base_budget = budget_override.unwrap_or(agent.dmn_budget);
+    let base_budget = options.budget_override.unwrap_or(agent.dmn_budget);
     let budget = base_budget.max(1);
 
     // Limit rollouts by budget
@@ -276,7 +283,7 @@ pub fn plan_action_full(
 
     // Apply Choice Architecture nudges if enabled
     let default_nudge = NudgeConfig::default();
-    let effective_nudge = nudge_config.unwrap_or(&default_nudge);
+    let effective_nudge = options.nudge_config.unwrap_or(&default_nudge);
     let weighted_candidates = if choice_architecture_enabled {
         apply_nudges(&candidates, agent, effective_nudge)
     } else {

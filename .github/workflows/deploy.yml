@@ -1,0 +1,26 @@
+name: Deploy Standalone Simulator
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'apps/simulator/**'
+      - 'infra/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    if: ${{ secrets.GCP_CREDENTIALS != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_CREDENTIALS }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Submit Cloud Build Simulator Pipeline
+        run: |
+          gcloud builds submit --config=infra/gcp/cloudbuild-simulator.yaml .

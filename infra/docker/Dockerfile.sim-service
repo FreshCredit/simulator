@@ -1,0 +1,46 @@
+# Standalone Simulation Service (sim-service + sim-runner)
+# Build from repository root: docker build -f infra/docker/Dockerfile.sim-service -t sim-service .
+
+ARG RUST_IMAGE=rust:1.91-slim-bookworm
+FROM ${RUST_IMAGE} AS builder
+
+WORKDIR /app
+RUN apt-get update && apt-get install -y \
+    pkg-config \
+    libssl-dev \
+    libfontconfig1-dev \
+    clang \
+    lld \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY apps/ ./apps/
+COPY crates/ ./crates/
+
+RUN cargo build --release --locked --package sim-service --package sim-runner
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get upgrade -y && apt-get install -y \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd -r simulator && useradd -r -g simulator simulator
+WORKDIR /app
+
+COPY --from=builder /app/target/release/sim-service /app/sim-service
+COPY --from=builder /app/target/release/sim-runner /app/sim-runner
+
+RUN mkdir -p /app/artifacts && chown -R simulator:simulator /app
+USER simulator
+
+ENV PORT=8082
+ENV RUST_LOG=info
+ENV SIM_RUNNER_PATH=/app/sim-runner
+EXPOSE 8082
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD curl -f http://localhost:8082/health || exit 1
+
+ENTRYPOINT ["/app/sim-service"]
+CMD ["--port", "8082", "--artifacts-dir", "/app/artifacts"]

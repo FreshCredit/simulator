@@ -704,13 +704,49 @@ pub async fn live_intervention(
 /// DP-safe pilot calibration priors accepted by `POST /api/calibration/apply`.
 #[derive(Debug, Deserialize)]
 pub struct ApplyPilotCalibrationRequest {
-    /// Rounded-down cohort bucket (`>= 25`).
+    /// Unique calibration bundle identifier.
+    pub bundle_id: String,
+    /// Fixed/floored cohort anonymity bucket (`>= 25`).
     pub cohort_size_bucket: usize,
-    /// Calibrated priors block (`docas_lambda_plus`, `docas_leak_delta`, `gtt_sigma`).
+    /// Cumulative DP epsilon spent.
+    pub epsilon_spent: f64,
+    /// Target DP delta.
+    pub delta: f64,
+    /// DP-perturbed 5-channel `[D, O, C, A, S]` means in `[-1.0, 1.0]`.
+    pub dp_docas_means: [f64; 5],
+    /// Calibrated priors block (`docas_lambda_plus`, `docas_lambda_minus`, `docas_leak_delta`, `gtt_sigma`).
     pub simulator_priors: serde_json::Value,
-    /// Bundle SHA-256 digest.
-    #[serde(default)]
+    /// Canonical SHA-256 digest of the bundle payload (required).
     pub content_sha256: String,
+    /// Generation timestamp (RFC 3339).
+    pub created_at: String,
+}
+
+fn compute_calibration_bundle_sha256(
+    bundle_id: &str,
+    cohort_size_bucket: usize,
+    epsilon_spent: f64,
+    delta: f64,
+    dp_docas_means: &[f64; 5],
+    priors: (f64, f64, f64, f64),
+    created_at: &str,
+) -> String {
+    use sha2::{Digest as _, Sha256};
+    let canonical = format!(
+        "fc-dp-calib-v1:{bundle_id}:{cohort_size_bucket}:{epsilon_spent:.9}:{delta:.9}:{:.9},{:.9},{:.9},{:.9},{:.9}:{:.9},{:.9},{:.9},{:.9}:{created_at}",
+        dp_docas_means[0],
+        dp_docas_means[1],
+        dp_docas_means[2],
+        dp_docas_means[3],
+        dp_docas_means[4],
+        priors.0,
+        priors.1,
+        priors.2,
+        priors.3,
+    );
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 /// POST /api/calibration/apply — ingest a DP-noised pilot calibration bundle (`k >= 25`)
@@ -721,36 +757,73 @@ pub async fn apply_pilot_calibration_bundle(
     if req.cohort_size_bucket < 25 {
         return Err(axum::http::StatusCode::PRECONDITION_FAILED);
     }
-    if !req.content_sha256.is_empty()
-        && (req.content_sha256.len() != 64
-            || !req.content_sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+    let bundle_id = req.bundle_id.trim();
+    let created_at = req.created_at.trim();
+    let digest = req.content_sha256.trim();
+    if bundle_id.is_empty()
+        || created_at.is_empty()
+        || digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err(axum::http::StatusCode::BAD_REQUEST);
     }
-    let lambda_plus = req
+    if !req.epsilon_spent.is_finite()
+        || req.epsilon_spent <= 0.0
+        || req.epsilon_spent > 10.0
+        || !req.delta.is_finite()
+        || !(0.0..=1e-2).contains(&req.delta)
+        || !req
+            .dp_docas_means
+            .iter()
+            .all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+    {
+        return Err(axum::http::StatusCode::BAD_REQUEST);
+    }
+    let lambda_plus_f64 = req
         .simulator_priors
         .get("docas_lambda_plus")
         .and_then(serde_json::Value::as_f64)
         .filter(|v| v.is_finite() && *v > 0.0)
-        .ok_or(axum::http::StatusCode::BAD_REQUEST)? as f32;
-    let lambda_minus = req
+        .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+    let lambda_minus_f64 = req
         .simulator_priors
         .get("docas_lambda_minus")
         .and_then(serde_json::Value::as_f64)
         .filter(|v| v.is_finite() && *v > 0.0)
-        .ok_or(axum::http::StatusCode::BAD_REQUEST)? as f32;
-    let leak_delta = req
+        .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+    let leak_delta_f64 = req
         .simulator_priors
         .get("docas_leak_delta")
         .and_then(serde_json::Value::as_f64)
         .filter(|v| v.is_finite() && *v > 0.0)
-        .ok_or(axum::http::StatusCode::BAD_REQUEST)? as f32;
-    let gtt_sigma = req
+        .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+    let gtt_sigma_f64 = req
         .simulator_priors
         .get("gtt_sigma")
         .and_then(serde_json::Value::as_f64)
         .filter(|v| v.is_finite() && *v > 0.0)
-        .ok_or(axum::http::StatusCode::BAD_REQUEST)? as f32;
+        .ok_or(axum::http::StatusCode::BAD_REQUEST)?;
+    let expected_sha256 = compute_calibration_bundle_sha256(
+        bundle_id,
+        req.cohort_size_bucket,
+        req.epsilon_spent,
+        req.delta,
+        &req.dp_docas_means,
+        (
+            lambda_plus_f64,
+            lambda_minus_f64,
+            leak_delta_f64,
+            gtt_sigma_f64,
+        ),
+        created_at,
+    );
+    if !expected_sha256.eq_ignore_ascii_case(digest) {
+        return Err(axum::http::StatusCode::BAD_REQUEST);
+    }
+    let lambda_plus = lambda_plus_f64 as f32;
+    let lambda_minus = lambda_minus_f64 as f32;
+    let leak_delta = leak_delta_f64 as f32;
+    let gtt_sigma = gtt_sigma_f64 as f32;
     let docas_alpha_base = sanitize_f32(Some(lambda_plus * 10.0), 0.12, 0.01, 1.0);
     let emotion_decay_rate = sanitize_f32(Some(lambda_minus), 0.04, 0.005, 0.5);
     let trust_decay_rate = sanitize_f32(Some(leak_delta), 0.01, 0.001, 0.5);
@@ -765,8 +838,9 @@ pub async fn apply_pilot_calibration_bundle(
     apply_live_intervention(params);
     Ok(axum::Json(serde_json::json!({
         "status": "applied",
+        "bundle_id": bundle_id,
         "cohort_size_bucket": req.cohort_size_bucket,
-        "content_sha256": req.content_sha256,
+        "content_sha256": expected_sha256,
         "applied_params": {
             "docas_alpha_base": docas_alpha_base,
             "emotion_decay_rate": emotion_decay_rate,
@@ -1227,5 +1301,59 @@ mod tests {
         assert_eq!(nan_resp.delay_ms, 100);
         let cur = get_speed().await.0;
         assert!(cur.factor.is_finite() && cur.delay_ms >= 20);
+    }
+
+    #[tokio::test]
+    async fn test_apply_pilot_calibration_bundle_verifies_canonical_digest_and_k25() {
+        let means = [0.4, 0.2, -0.1, 0.3, 0.5];
+        let priors = (0.0138, 0.0388, 0.0124, 0.0465);
+        let valid_sha = compute_calibration_bundle_sha256(
+            "bundle-1",
+            25,
+            1.25,
+            1e-5,
+            &means,
+            priors,
+            "2026-12-17T00:00:00Z",
+        );
+        let mk_req =
+            |cohort_size_bucket: usize, sha: String, gtt_sigma: f64| ApplyPilotCalibrationRequest {
+                bundle_id: "bundle-1".to_string(),
+                cohort_size_bucket,
+                epsilon_spent: 1.25,
+                delta: 1e-5,
+                dp_docas_means: means,
+                simulator_priors: serde_json::json!({
+                    "docas_lambda_plus": priors.0,
+                    "docas_lambda_minus": priors.1,
+                    "docas_leak_delta": priors.2,
+                    "gtt_sigma": gtt_sigma,
+                }),
+                content_sha256: sha,
+                created_at: "2026-12-17T00:00:00Z".to_string(),
+            };
+        assert_eq!(
+            apply_pilot_calibration_bundle(axum::Json(mk_req(24, valid_sha.clone(), priors.3)))
+                .await
+                .unwrap_err(),
+            axum::http::StatusCode::PRECONDITION_FAILED
+        );
+        assert_eq!(
+            apply_pilot_calibration_bundle(axum::Json(mk_req(25, String::new(), priors.3)))
+                .await
+                .unwrap_err(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            apply_pilot_calibration_bundle(axum::Json(mk_req(25, valid_sha.clone(), 0.19)))
+                .await
+                .unwrap_err(),
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        let ok = apply_pilot_calibration_bundle(axum::Json(mk_req(25, valid_sha, priors.3)))
+            .await
+            .expect("canonical digest should apply")
+            .0;
+        assert_eq!(ok["status"], "applied");
     }
 }

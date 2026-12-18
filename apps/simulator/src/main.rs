@@ -161,10 +161,16 @@ fn create_router(state: Arc<AppState>) -> Router {
         // Artifact routes
         .route("/api/runs", get(handlers::list_runs))
         .route("/api/runs/:run_id/manifest", get(handlers::get_manifest))
+        .route("/api/runs/:run_id/metrics", get(handlers::get_run_metrics))
         .route(
             "/api/runs/:run_id/replay/:tick",
             get(handlers::get_replay_frame),
         )
+        .route(
+            "/api/runs/:run_id/figures/:file",
+            get(handlers::get_run_figure),
+        )
+        .route("/api/health/dashboard", get(handlers::get_health_dashboard))
         // Neural data routes
         .route(
             "/api/neural/agent/:agent_id",

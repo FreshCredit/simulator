@@ -1,0 +1,135 @@
+# Standalone Simulator Cloud Build Configuration (`research/simulator`)
+substitutions:
+  _REGISTRY: 'us-central1-docker.pkg.dev/freshcredit-app/freshcredit'
+  _RUST_VERSION: '1.91-bookworm'
+  _IMAGE_TAG: ${SHORT_SHA}
+  _SIM_SERVICE_URL: 'https://sim-service-938403049661.us-central1.run.app'
+
+steps:
+  - name: 'rust:${_RUST_VERSION}'
+    id: 'sim-determinism-check'
+    timeout: 900s
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        set -e
+        apt-get update -qq && apt-get install -y -qq clang lld > /dev/null 2>&1
+        export CARGO_HOME=/workspace/.cargo
+        chmod +x scripts/determinism-check.sh
+        ./scripts/determinism-check.sh
+    waitFor: ['-']
+
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-simulator'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        docker build \
+          --build-arg BUILDKIT_INLINE_CACHE=1 \
+          -t ${_REGISTRY}/simulator:${_IMAGE_TAG} \
+          -t ${_REGISTRY}/simulator:latest \
+          -f infra/docker/Dockerfile.simulator .
+    waitFor: ['-']
+
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-sim-service'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        docker build \
+          --build-arg BUILDKIT_INLINE_CACHE=1 \
+          -t ${_REGISTRY}/sim-service:${_IMAGE_TAG} \
+          -t ${_REGISTRY}/sim-service:latest \
+          -f infra/docker/Dockerfile.sim-service .
+    waitFor: ['-']
+
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-simulator'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        docker push ${_REGISTRY}/simulator:${_IMAGE_TAG}
+        docker push ${_REGISTRY}/simulator:latest
+    waitFor: ['build-simulator', 'sim-determinism-check']
+
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-sim-service'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        docker push ${_REGISTRY}/sim-service:${_IMAGE_TAG}
+        docker push ${_REGISTRY}/sim-service:latest
+    waitFor: ['build-sim-service', 'sim-determinism-check']
+
+  - name: 'aquasec/trivy:0.48.0'
+    id: 'scan-simulator'
+    entrypoint: 'sh'
+    args:
+      - '-c'
+      - |
+        trivy image --exit-code 1 --severity CRITICAL --ignore-unfixed --no-progress ${_REGISTRY}/simulator:${_IMAGE_TAG}
+    waitFor: ['push-simulator']
+
+  - name: 'aquasec/trivy:0.48.0'
+    id: 'scan-sim-service'
+    entrypoint: 'sh'
+    args:
+      - '-c'
+      - |
+        trivy image --exit-code 1 --severity CRITICAL --ignore-unfixed --no-progress ${_REGISTRY}/sim-service:${_IMAGE_TAG}
+    waitFor: ['push-sim-service']
+
+  - name: 'gcr.io/cloud-builders/gcloud'
+    id: 'deploy-sim-service'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        gcloud run deploy sim-service \
+          --image=${_REGISTRY}/sim-service:${_IMAGE_TAG} \
+          --platform=managed \
+          --region=us-central1 \
+          --allow-unauthenticated \
+          --memory=1Gi \
+          --cpu=1 \
+          --max-instances=3 \
+          --port=8082 \
+          --set-env-vars=ENVIRONMENT=production,RUST_LOG=info \
+          --use-http2 \
+          --project=${PROJECT_ID}
+    waitFor: ['scan-sim-service']
+
+  - name: 'gcr.io/cloud-builders/gcloud'
+    id: 'deploy-simulator'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        gcloud run deploy simulator \
+          --image=${_REGISTRY}/simulator:${_IMAGE_TAG} \
+          --platform=managed \
+          --region=us-central1 \
+          --allow-unauthenticated \
+          --memory=2Gi \
+          --cpu=2 \
+          --timeout=3600 \
+          --concurrency=1000 \
+          --no-cpu-throttling \
+          --min-instances=1 \
+          --max-instances=10 \
+          --port=8081 \
+          --set-env-vars=ENVIRONMENT=production,RUST_LOG=info,SIM_SERVICE_URL=$_SIM_SERVICE_URL \
+          --project=${PROJECT_ID}
+    waitFor: ['deploy-sim-service', 'scan-simulator']
+
+options:
+  machineType: 'E2_HIGHCPU_8'
+  logging: CLOUD_LOGGING_ONLY
+  diskSizeGb: 100
+
+timeout: '1800s'

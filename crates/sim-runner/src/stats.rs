@@ -977,7 +977,7 @@ mod tests {
         let tied1 = vec![2.0, 2.0, 4.0];
         let tied2 = vec![2.0, 3.0, 5.0];
         let (u_tied, p_tied) = mann_whitney_u(&tied1, &tied2);
-        assert!(u_tied >= 0.0 && u_tied <= 9.0);
+        assert!((0.0..=9.0).contains(&u_tied));
         assert!(p_tied <= 1.0);
 
         // Scale invariance down to 1e-18

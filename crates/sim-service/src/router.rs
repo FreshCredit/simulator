@@ -475,6 +475,10 @@ fn build_artifact_routes(artifact_store: &Arc<ArtifactStore>) -> Router {
             "/runs/:run_id/replay/:tick",
             get(artifacts::get_replay_frame),
         )
+        .route(
+            "/runs/:run_id/figures/:file",
+            get(artifacts::get_run_figure),
+        )
         .with_state(artifact_store.clone())
 }
 

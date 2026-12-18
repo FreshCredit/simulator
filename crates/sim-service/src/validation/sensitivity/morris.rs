@@ -18,6 +18,12 @@ pub struct MorrisAnalyzer {
     config: MorrisConfig,
 }
 
+struct MorrisTrajectoryState<'a> {
+    elementary_effects: &'a mut HashMap<String, HashMap<String, Vec<f64>>>,
+    total_runs: &'a mut usize,
+    delta: f64,
+}
+
 impl MorrisAnalyzer {
     /// Create a new Morris analyzer
     #[must_use]
@@ -66,13 +72,14 @@ impl MorrisAnalyzer {
         parameters: &[SensitivityParameter],
         outputs: &[String],
         model: &F,
-        elementary_effects: &mut HashMap<String, HashMap<String, Vec<f64>>>,
-        total_runs: &mut usize,
-        delta: f64,
+        state: &mut MorrisTrajectoryState<'_>,
         rng: &mut R,
     ) where
         F: Fn(&HashMap<String, f64>) -> HashMap<String, f64>,
     {
+        let elementary_effects = &mut *state.elementary_effects;
+        let total_runs = &mut *state.total_runs;
+        let delta = state.delta;
         let num_params = parameters.len();
         if num_params == 0 {
             return;
@@ -183,16 +190,13 @@ impl MorrisAnalyzer {
         let mut elementary_effects = self.init_effects_storage(outputs, parameters);
         let mut total_runs = 0;
 
+        let mut traj_state = MorrisTrajectoryState {
+            elementary_effects: &mut elementary_effects,
+            total_runs: &mut total_runs,
+            delta,
+        };
         for _ in 0..self.config.num_trajectories {
-            self.run_trajectory(
-                parameters,
-                outputs,
-                &model,
-                &mut elementary_effects,
-                &mut total_runs,
-                delta,
-                &mut rng,
-            );
+            self.run_trajectory(parameters, outputs, &model, &mut traj_state, &mut rng);
         }
 
         let output_results = self.compute_statistics(&elementary_effects, outputs, parameters);

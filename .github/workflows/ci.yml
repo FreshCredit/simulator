@@ -8,7 +8,7 @@ on:
 
 jobs:
   rust-workspace:
-    name: Rust Workspace Build & Tests
+    name: Rust Workspace Build, Clippy & Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,6 +16,7 @@ jobs:
         with:
           components: clippy, rustfmt
       - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --no-fail-fast
 
   simulator-frontend:

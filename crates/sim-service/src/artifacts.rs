@@ -75,10 +75,31 @@ impl ArtifactStore {
     }
 
     // TAG: surface=simulation owner=research-team rule=SIM-001
+    /// Validate a figure filename (`[A-Za-z0-9_.-]+\.png`, no traversal).
+    #[must_use]
+    pub fn is_valid_figure_file(file: &str) -> bool {
+        !file.is_empty()
+            && file.len() <= 128
+            && !file.contains("..")
+            && file.ends_with(".png")
+            && file
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+
     /// Get the path to a run's metrics file
     #[must_use]
     pub fn metrics_path(&self, run_id: &str) -> PathBuf {
         self.run_dir(run_id).join("metrics.jsonl")
+    }
+
+    /// Get the path to a generated PNG chart under `figures/`.
+    #[must_use]
+    pub fn figure_path(&self, run_id: &str, file: &str) -> Option<PathBuf> {
+        if !Self::is_valid_run_id(run_id) || !Self::is_valid_figure_file(file) {
+            return None;
+        }
+        Some(self.run_dir(run_id).join("figures").join(file))
     }
 
     /// Load manifest for a specific run
@@ -329,6 +350,33 @@ pub async fn get_metrics(
             })),
         )
             .into_response()
+    }
+}
+
+/// Serve a generated PNG visualization chart for a specific run (`CWE-22` guarded).
+pub async fn get_run_figure(
+    State(store): State<Arc<ArtifactStore>>,
+    Path((run_id, file)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let Some(fig_path) = store.figure_path(&run_id, &file) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid run_id or figure filename" })),
+        )
+            .into_response();
+    };
+    match task::spawn_blocking(move || std::fs::read(&fig_path)).await {
+        Ok(Ok(bytes)) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "image/png")],
+            bytes,
+        )
+            .into_response(),
+        _ => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("Figure not found: {file}") })),
+        )
+            .into_response(),
     }
 }
 

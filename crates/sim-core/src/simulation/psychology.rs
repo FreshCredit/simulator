@@ -117,11 +117,13 @@ impl Simulation {
             agent.docas.update_with_dials(
                 &agent.genome,
                 &self.config.toggles.dials,
-                reward_error,
-                social_validation,
-                centered_threat,
-                action_urgency,
-                centered_stability,
+                [
+                    reward_error,
+                    social_validation,
+                    centered_threat,
+                    action_urgency,
+                    centered_stability,
+                ],
             );
 
             // Update wet-lab & IoT wearable biomarkers (Apple Watch HRV/Sleep, Muse EEG, Stelo CGM)

@@ -375,11 +375,13 @@ fn build_agent_snapshots(sim: &Simulation) -> AgentSnapshotData {
         agents.push(build_agent_snapshot(
             agent,
             tau,
-            generation,
-            parent1_id,
-            parent2_id,
-            children_count,
-            grandchildren_count,
+            AgentLineageStats {
+                generation,
+                parent1_id,
+                parent2_id,
+                children_count,
+                grandchildren_count,
+            },
             &sim.config.toggles.dials,
         ));
     }
@@ -406,14 +408,18 @@ fn build_agent_snapshots(sim: &Simulation) -> AgentSnapshotData {
     }
 }
 
-fn build_agent_snapshot(
-    agent: &sim_core::Agent,
-    tau: f32,
+struct AgentLineageStats {
     generation: u32,
     parent1_id: Option<u64>,
     parent2_id: Option<u64>,
     children_count: u32,
     grandchildren_count: u32,
+}
+
+fn build_agent_snapshot(
+    agent: &sim_core::Agent,
+    tau: f32,
+    lineage: AgentLineageStats,
     dials: &sim_core::toggles::DialConfig,
 ) -> AgentSnapshot {
     AgentSnapshot {
@@ -432,11 +438,11 @@ fn build_agent_snapshot(
         sex: agent.sex,
         tau,
         reputation: agent.interaction_reputation(),
-        generation,
-        parent1_id,
-        parent2_id,
-        children_count,
-        grandchildren_count,
+        generation: lineage.generation,
+        parent1_id: lineage.parent1_id,
+        parent2_id: lineage.parent2_id,
+        children_count: lineage.children_count,
+        grandchildren_count: lineage.grandchildren_count,
         last_dx: agent.last_dx,
         last_dy: agent.last_dy,
         lexicon: build_lexicon_summary(agent),
