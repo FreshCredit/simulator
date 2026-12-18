@@ -101,12 +101,25 @@ impl ConnectionLimiter {
             self.window
         );
 
-        // Prune expired IP entries when map grows large to keep memory bounded
-        if attempts.len() >= 10_000 {
+        // Prune expired IP entries and hard-cap map size to prevent unbounded growth under IP rotation
+        const MAX_TRACKED_IPS: usize = 10_000;
+        if attempts.len() >= MAX_TRACKED_IPS {
             attempts.retain(|_, timestamps| {
                 timestamps.retain(|&t| window_start.is_none_or(|start| t > start));
                 !timestamps.is_empty()
             });
+            while attempts.len() >= MAX_TRACKED_IPS {
+                if let Some(evict_ip) = attempts
+                    .iter()
+                    .filter(|(k, _)| *k != &ip)
+                    .min_by_key(|(_, ts)| ts.last().copied().unwrap_or(now))
+                    .map(|(k, _)| *k)
+                {
+                    attempts.remove(&evict_ip);
+                } else {
+                    break;
+                }
+            }
         }
 
         true

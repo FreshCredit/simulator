@@ -29,6 +29,9 @@ static PAUSED: AtomicBool = AtomicBool::new(true);
 /// Track if user has explicitly launched a session
 static HAS_STARTED: AtomicBool = AtomicBool::new(false);
 
+/// Track whether an administrator explicitly paused the simulation via `/api/live/pause`.
+static ADMIN_PAUSED: AtomicBool = AtomicBool::new(false);
+
 /// Stop state - when true, simulation loop exits
 static STOPPED: AtomicBool = AtomicBool::new(false);
 
@@ -115,6 +118,7 @@ pub fn restart_simulation_with_params(params: SimulationParams) {
     let mut sim_params = SIMULATION_PARAMS.write();
     *sim_params = params;
     HAS_STARTED.store(true, Ordering::Release);
+    ADMIN_PAUSED.store(false, Ordering::Release);
     PAUSED.store(false, Ordering::Release);
     RESTART_REQUESTED.store(true, Ordering::Release);
     stop_simulation();
@@ -160,14 +164,29 @@ pub fn get_tick_delay() -> u64 {
     TICK_DELAY_MS.load(Ordering::Acquire)
 }
 
-/// Pause the simulation
+/// Pause the simulation (explicit admin pause; stays paused across viewer connects until resumed)
 pub fn pause_simulation() {
+    ADMIN_PAUSED.store(true, Ordering::Release);
     PAUSED.store(true, Ordering::Release);
     info!("[SIM-CONTROL] Simulation paused");
 }
 
+/// Auto-pause the simulation when idle with zero subscribers (eligible to auto-wake on viewer connect)
+pub(crate) fn auto_pause_idle() {
+    PAUSED.store(true, Ordering::Release);
+}
+
+/// Auto-wake the simulation when a passive SSE viewer connects, unless explicitly admin-paused
+pub fn wake_on_viewer_connect() {
+    if !ADMIN_PAUSED.load(Ordering::Acquire) {
+        HAS_STARTED.store(true, Ordering::Release);
+        PAUSED.store(false, Ordering::Release);
+    }
+}
+
 /// Resume the simulation
 pub fn resume_simulation() {
+    ADMIN_PAUSED.store(false, Ordering::Release);
     PAUSED.store(false, Ordering::Release);
     info!("[SIM-CONTROL] Simulation resumed");
 }
@@ -314,7 +333,7 @@ fn process_tick(
     if receiver_count == 0 {
         *empty_client_count += 1;
         if *empty_client_count >= MAX_BACKGROUND_TICKS && !is_paused() {
-            pause_simulation();
+            auto_pause_idle();
             info!(
                 "[SimLoop] Max background budget reached ({} ticks) - auto-paused in place at tick {} (preserving state)",
                 MAX_BACKGROUND_TICKS, sim.tick

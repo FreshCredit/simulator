@@ -28,8 +28,9 @@ pub async fn live_stream(
     );
     info!("[SSE] Timestamp: {:?}", std::time::SystemTime::now());
 
-    // Subscribe to broadcast channel
+    // Subscribe to broadcast channel and wake the simulation loop if idle (unless admin-paused)
     let rx = state.sender.subscribe();
+    wake_on_viewer_connect();
     info!("[SSE] Client {} subscribed to broadcast channel", client_id);
 
     // Send current frame first (for late joiners)

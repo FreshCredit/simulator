@@ -2,7 +2,7 @@
 //!
 //! Collects and aggregates health metrics from simulations
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::time::{interval, Duration};
@@ -14,6 +14,9 @@ use super::metrics::{
 };
 use super::status::{evaluate_health, HealthConfig, HealthStatus, SimulationHealth};
 
+const MAX_TRACKED_SIMULATIONS: usize = 1_000;
+const MAX_ALERTS: usize = 1_000;
+
 // TAG: surface=simulation owner=research-team rule=SIM-001
 /// Collector for health metrics
 #[derive(Clone, Debug)]
@@ -21,9 +24,9 @@ pub struct HealthCollector {
     /// Current metrics for all simulations
     metrics: Arc<RwLock<HashMap<String, SimulationMetrics>>>,
     /// Historical time-series data
-    time_series: Arc<RwLock<HashMap<String, Vec<TimeSeriesPoint>>>>,
+    time_series: Arc<RwLock<HashMap<String, VecDeque<TimeSeriesPoint>>>>,
     /// Active alerts
-    alerts: Arc<RwLock<Vec<Alert>>>,
+    alerts: Arc<RwLock<VecDeque<Alert>>>,
     /// Alert thresholds
     thresholds: Arc<RwLock<Vec<AlertThreshold>>>,
     /// Health configuration
@@ -46,7 +49,7 @@ impl HealthCollector {
         Self {
             metrics: Arc::new(RwLock::new(HashMap::new())),
             time_series: Arc::new(RwLock::new(HashMap::new())),
-            alerts: Arc::new(RwLock::new(Vec::new())),
+            alerts: Arc::new(RwLock::new(VecDeque::new())),
             thresholds: Arc::new(RwLock::new(super::metrics::default_thresholds())),
             config,
             max_history: 1440, // 24 hours at 1 sample/minute
@@ -78,15 +81,29 @@ impl HealthCollector {
         let sim_id = metrics.simulation_id.clone();
         let timestamp = metrics.collected_at.clone();
 
+        let mut evicted_sim_id: Option<String> = None;
         // Update current metrics
         {
             let mut guard = self.metrics.write().await;
+            if guard.len() >= MAX_TRACKED_SIMULATIONS && !guard.contains_key(&sim_id) {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by(|(_, a), (_, b)| a.collected_at.cmp(&b.collected_at))
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                    evicted_sim_id = Some(oldest_key);
+                }
+            }
             guard.insert(sim_id.clone(), metrics.clone());
         }
 
         // Add to time series
         {
             let mut ts_guard = self.time_series.write().await;
+            if let Some(ref evicted) = evicted_sim_id {
+                ts_guard.retain(|k, _| !k.starts_with(evicted));
+            }
 
             // CPU time series
             let cpu_key = format!("{sim_id}/cpu");
@@ -94,7 +111,11 @@ impl HealthCollector {
                 timestamp: timestamp.clone(),
                 value: metrics.resources.cpu_percent,
             };
-            ts_guard.entry(cpu_key).or_default().push(cpu_point);
+            let cpu_series = ts_guard.entry(cpu_key).or_default();
+            cpu_series.push_back(cpu_point);
+            while cpu_series.len() > self.max_history {
+                cpu_series.pop_front();
+            }
 
             // Memory time series
             let mem_key = format!("{sim_id}/memory");
@@ -102,7 +123,11 @@ impl HealthCollector {
                 timestamp: timestamp.clone(),
                 value: metrics.resources.memory_percent,
             };
-            ts_guard.entry(mem_key).or_default().push(mem_point);
+            let mem_series = ts_guard.entry(mem_key).or_default();
+            mem_series.push_back(mem_point);
+            while mem_series.len() > self.max_history {
+                mem_series.pop_front();
+            }
 
             // TPS time series
             let tps_key = format!("{sim_id}/tps");
@@ -110,7 +135,11 @@ impl HealthCollector {
                 timestamp,
                 value: metrics.performance.ticks_per_second,
             };
-            ts_guard.entry(tps_key).or_default().push(tps_point);
+            let tps_series = ts_guard.entry(tps_key).or_default();
+            tps_series.push_back(tps_point);
+            while tps_series.len() > self.max_history {
+                tps_series.pop_front();
+            }
         }
 
         trace!(simulation_id = %sim_id, "Metrics submitted");
@@ -163,7 +192,7 @@ impl HealthCollector {
         guard.get(&key).map(|data| {
             let limited_data = match limit {
                 Some(n) => data.iter().rev().take(n).cloned().rev().collect(),
-                None => data.clone(),
+                None => data.iter().cloned().collect(),
             };
 
             TimeSeries {
@@ -339,14 +368,14 @@ impl HealthCollector {
         }
 
         // Limit total alerts
-        while alerts_guard.len() > 1000 {
-            alerts_guard.remove(0);
+        while alerts_guard.len() > MAX_ALERTS {
+            alerts_guard.pop_front();
         }
     }
 
     /// Check a single metric against its threshold and push an alert if breached.
     fn check_metric_alert(
-        alerts: &mut Vec<Alert>,
+        alerts: &mut VecDeque<Alert>,
         sim_id: &str,
         thresholds: &[AlertThreshold],
         metric_name: &str,
@@ -372,7 +401,7 @@ impl HealthCollector {
                 && a.metric_name == metric_name
                 && !a.acknowledged
         }) {
-            alerts.push(alert);
+            alerts.push_back(alert);
             on_trigger(value);
         }
     }
@@ -382,9 +411,8 @@ impl HealthCollector {
         let mut guard = self.time_series.write().await;
 
         for series in guard.values_mut() {
-            if series.len() > self.max_history {
-                let excess = series.len() - self.max_history;
-                series.drain(0..excess);
+            while series.len() > self.max_history {
+                series.pop_front();
             }
         }
     }

@@ -169,14 +169,44 @@ impl ResultStore {
         }
         drop(run_index);
 
-        // Store the result
-        let mut results = self.results.write().await;
-        results.insert(id.clone(), result);
-        drop(results);
+        const MAX_RESULTS: usize = 5_000;
+        // Store the result with bounded capacity eviction & index hygiene
+        let evicted: Option<(String, String, String)> = {
+            let mut results = self.results.write().await;
+            let victim_id = if results.len() >= MAX_RESULTS && !results.contains_key(&id) {
+                results
+                    .iter()
+                    .filter(|(_, r)| r.is_deleted)
+                    .min_by(|(_, a), (_, b)| a.created_at.cmp(&b.created_at))
+                    .or_else(|| {
+                        results
+                            .iter()
+                            .min_by(|(_, a), (_, b)| a.created_at.cmp(&b.created_at))
+                    })
+                    .map(|(k, _)| k.clone())
+            } else {
+                None
+            };
+            let evicted = victim_id.and_then(|vid| {
+                results
+                    .remove(&vid)
+                    .map(|r| (vid, r.experiment_id, r.run_id))
+            });
+            results.insert(id.clone(), result);
+            evicted
+        };
 
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
         // Update indexes
         let mut experiment_index = self.experiment_index.write().await;
+        if let Some((ref old_id, ref old_exp, _)) = evicted {
+            if let Some(ids) = experiment_index.get_mut(old_exp) {
+                ids.retain(|x| x != old_id);
+                if ids.is_empty() {
+                    experiment_index.remove(old_exp);
+                }
+            }
+        }
         experiment_index
             .entry(experiment_id)
             .or_default()
@@ -184,11 +214,17 @@ impl ResultStore {
         drop(experiment_index);
 
         let mut run_index = self.run_index.write().await;
+        if let Some((_, _, ref old_run)) = evicted {
+            run_index.remove(old_run);
+        }
         run_index.insert(run_id, id.clone());
         drop(run_index);
 
         // Initialize version history
         let mut versions = self.versions.write().await;
+        if let Some((ref old_id, _, _)) = evicted {
+            versions.remove(old_id);
+        }
         let version_entry = ResultVersion {
             version: 1,
             created_at: chrono::Utc::now().to_rfc3339(),

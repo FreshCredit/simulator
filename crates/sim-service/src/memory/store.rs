@@ -82,37 +82,60 @@ impl MemoryStore {
         let memory_id = entry.id.clone();
         let agent_id = entry.agent_id.clone();
 
-        // Store the memory with bounded capacity eviction
+        // Store the memory with bounded capacity eviction and secondary index hygiene
         const MAX_MEMORIES: usize = 10_000;
-        {
+        let evicted_entry: Option<(String, String, Vec<String>)> = {
             let mut memories = self.memories.write().await;
-            if memories.len() >= MAX_MEMORIES {
-                if let Some(oldest_id) = memories
+            let evicted = if memories.len() >= MAX_MEMORIES {
+                memories
                     .iter()
                     .min_by_key(|(_, m)| m.tick)
                     .map(|(k, _)| k.clone())
-                {
-                    memories.remove(&oldest_id);
-                }
-            }
+                    .and_then(|oldest_id| {
+                        memories
+                            .remove(&oldest_id)
+                            .map(|m| (oldest_id, m.agent_id, m.tags))
+                    })
+            } else {
+                None
+            };
             memories.insert(memory_id.clone(), entry);
-        }
+            evicted
+        };
 
         // TAG: surface=simulation owner=research-team rule=SIM-001
-        // Update indexes
+        // Update agent index and purge evicted ID if any
         {
             let mut agent_idx = self.agent_index.write().await;
+            if let Some((ref old_id, ref old_agent, _)) = evicted_entry {
+                if let Some(ids) = agent_idx.get_mut(old_agent) {
+                    ids.retain(|id| id != old_id);
+                    if ids.is_empty() {
+                        agent_idx.remove(old_agent);
+                    }
+                }
+            }
             agent_idx
                 .entry(agent_id.clone())
                 .or_default()
                 .push(memory_id.clone());
         }
 
-        // Update tag index
+        // Update tag index and purge evicted ID if any
         {
             let memories = self.memories.read().await;
+            let mut tag_idx = self.tag_index.write().await;
+            if let Some((ref old_id, _, ref old_tags)) = evicted_entry {
+                for old_tag in old_tags {
+                    if let Some(ids) = tag_idx.get_mut(old_tag) {
+                        ids.retain(|id| id != old_id);
+                        if ids.is_empty() {
+                            tag_idx.remove(old_tag);
+                        }
+                    }
+                }
+            }
             if let Some(memory) = memories.get(&memory_id) {
-                let mut tag_idx = self.tag_index.write().await;
                 for tag in &memory.tags {
                     tag_idx
                         .entry(tag.clone())

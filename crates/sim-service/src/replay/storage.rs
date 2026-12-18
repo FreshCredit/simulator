@@ -53,10 +53,33 @@ impl ReplayStorage {
     ///
     /// Returns an error if the operation fails.
     pub async fn store_session(&self, session: ReplaySession) -> Result<String, String> {
+        const MAX_SESSIONS: usize = 500;
         let session_id = session.session_id.clone();
 
-        let mut sessions = self.sessions.write().await;
-        sessions.insert(session_id.clone(), session);
+        let evicted_id = {
+            let mut sessions = self.sessions.write().await;
+            let victim = if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(&session_id) {
+                sessions
+                    .iter()
+                    .min_by(|(_, a), (_, b)| a.created_at.cmp(&b.created_at))
+                    .map(|(k, _)| k.clone())
+            } else {
+                None
+            };
+            if let Some(ref vid) = victim {
+                sessions.remove(vid);
+            }
+            sessions.insert(session_id.clone(), session);
+            victim
+        };
+        if let Some(old_id) = evicted_id {
+            let mut frames = self.frames.write().await;
+            if let Some(old_frames) = frames.remove(&old_id) {
+                let est = old_frames.len() * std::mem::size_of::<ReplayFrame>();
+                let mut current = self.current_size.write().await;
+                *current = current.saturating_sub(est);
+            }
+        }
 
         info!(session_id = %session_id, "Replay session stored");
         Ok(session_id)
@@ -177,9 +200,19 @@ impl ReplayStorage {
 
     /// Store a diff
     pub async fn store_diff(&self, diff: RunDiff) -> String {
+        const MAX_DIFFS: usize = 1_000;
         let key = format!("{}_{}", diff.base_run_id, diff.compare_run_id);
 
         let mut diffs = self.diffs.write().await;
+        if diffs.len() >= MAX_DIFFS && !diffs.contains_key(&key) {
+            if let Some(oldest_key) = diffs
+                .iter()
+                .min_by(|(_, a), (_, b)| a.compared_at.cmp(&b.compared_at))
+                .map(|(k, _)| k.clone())
+            {
+                diffs.remove(&oldest_key);
+            }
+        }
         diffs.insert(key.clone(), diff);
 
         debug!(diff_key = %key, "Diff stored");
