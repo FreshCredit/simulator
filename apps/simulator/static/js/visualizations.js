@@ -158,7 +158,7 @@ const VisualizationPanel = (function() {
             <div class="viz-chart" data-file="${file}">
                 <div class="viz-chart-title">${formatTitle(file)}</div>
                 <img 
-                    src="/api/runs/${currentRunId}/figures/${file}" 
+                    src="${window.SIM_SERVICE_URL || ''}/api/runs/${currentRunId}/figures/${file}" 
                     alt="${formatTitle(file)}"
                     class="viz-chart-img"
                 >

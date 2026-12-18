@@ -2,9 +2,11 @@
 
 {% block title %}Agent Society Simulator | FreshCredit{% endblock %}
 
+{% block base_href %}{{ base_href }}{% endblock %}
+
 {% block head %}
     <!-- Simulator CSS -->
-    <link rel="stylesheet" href="/static/css/simulator.css?v=4.0.1">
+    <link rel="stylesheet" href="static/css/simulator.css?v=4.0.1">
     <style>
         /* Embedded mode: hide standalone header/logo when served inside the FreshCredit app iframe */
         body.sim-embedded .simulator-header { display: none; }
@@ -1453,18 +1455,17 @@
 
 {% block scripts %}
     <!-- Local Vendored Three.js for Brain Visualization (zero external CDN dependency) -->
-    <script src="/static/js/vendor/three.min.js?v=4.0.1"></script>
-    <script src="/static/js/vendor/OrbitControls.js?v=4.0.1"></script>
+    <script src="static/js/vendor/three.min.js?v=4.0.1"></script>
+    <script src="static/js/vendor/OrbitControls.js?v=4.0.1"></script>
     
     <!-- Local Vendored D3.js for CLICS-4 Visualization -->
-    <script src="/static/js/vendor/d3.v7.min.js?v=4.0.1"></script>
+    <script src="static/js/vendor/d3.v7.min.js?v=4.0.1"></script>
     
     <!-- Simulator Scripts -->
-    <script src="/static/js/pixelated_loader.js?v=4.0.1"></script>
-    <script src="/static/js/brain_visualization.js?v=4.0.1"></script>
-    <script src="/static/js/clics_visualization.js?v=4.0.1"></script>
-    <script src="/static/js/viewer.js?v=4.0.1"></script>
-    <script src="/static/js/controls.js?v=4.0.1"></script>
-    <script src="/static/js/info_tooltips.js?v=4.0.1"></script>
-    <script type="module" src="/static/js/agent-widget.js?v=4.0.1"></script>
+    <script src="static/js/pixelated_loader.js?v=4.0.1"></script>
+    <script src="static/js/brain_visualization.js?v=4.0.1"></script>
+    <script src="static/js/clics_visualization.js?v=4.0.1"></script>
+    <script src="static/js/viewer.js?v=4.0.1"></script>
+    <script src="static/js/controls.js?v=4.0.1"></script>
+    <script src="static/js/info_tooltips.js?v=4.0.1"></script>
 {% endblock %}

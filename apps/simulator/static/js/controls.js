@@ -1502,7 +1502,7 @@ const SimulatorControls = (function() {
             }
             const resp = await fetch(`${apiUrl}/api/batteries/${encodeURIComponent(batteryId)}/evaluate`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: window.simCsrfHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify(payload)
             });
             if (!resp.ok) {
@@ -1841,7 +1841,7 @@ const SimulatorControls = (function() {
                 
                 const response = await fetch(`${apiUrl}/api/live/restart`, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: window.simCsrfHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify(params)
                 });
                 
@@ -2107,7 +2107,7 @@ const SimulatorControls = (function() {
             try {
                 await fetch(`${apiUrl}/api/live/intervention`, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: window.simCsrfHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify(payload)
                 });
             } catch (err) {
@@ -2120,7 +2120,7 @@ const SimulatorControls = (function() {
         try {
             await fetch(`${apiUrl}/api/live/intervention`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: window.simCsrfHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify(params)
             });
             if (window.SimulatorViewer && window.SimulatorViewer.invalidateCaches) {

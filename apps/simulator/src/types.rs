@@ -51,6 +51,7 @@ pub struct AppState {
 #[template(path = "simulator/index.html")]
 pub struct IndexTemplate {
     pub sim_service_url: String,
+    pub base_href: String,
 }
 
 #[derive(Template)]

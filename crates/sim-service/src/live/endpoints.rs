@@ -701,6 +701,81 @@ pub async fn live_intervention(
     }))
 }
 
+/// DP-safe pilot calibration priors accepted by `POST /api/calibration/apply`.
+#[derive(Debug, Deserialize)]
+pub struct ApplyPilotCalibrationRequest {
+    /// Rounded-down cohort bucket (`>= 25`).
+    pub cohort_size_bucket: usize,
+    /// Calibrated priors block (`docas_lambda_plus`, `docas_leak_delta`, `gtt_sigma`).
+    pub simulator_priors: serde_json::Value,
+    /// Bundle SHA-256 digest.
+    #[serde(default)]
+    pub content_sha256: String,
+}
+
+/// POST /api/calibration/apply — ingest a DP-noised pilot calibration bundle (`k >= 25`)
+/// and update live simulator priors without restarting.
+pub async fn apply_pilot_calibration_bundle(
+    axum::Json(req): axum::Json<ApplyPilotCalibrationRequest>,
+) -> Result<axum::Json<serde_json::Value>, axum::http::StatusCode> {
+    if req.cohort_size_bucket < 25 {
+        return Err(axum::http::StatusCode::PRECONDITION_FAILED);
+    }
+    if !req.content_sha256.is_empty()
+        && (req.content_sha256.len() != 64
+            || !req.content_sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(axum::http::StatusCode::BAD_REQUEST);
+    }
+    let lambda_plus = req
+        .simulator_priors
+        .get("docas_lambda_plus")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or(axum::http::StatusCode::BAD_REQUEST)? as f32;
+    let lambda_minus = req
+        .simulator_priors
+        .get("docas_lambda_minus")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or(axum::http::StatusCode::BAD_REQUEST)? as f32;
+    let leak_delta = req
+        .simulator_priors
+        .get("docas_leak_delta")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or(axum::http::StatusCode::BAD_REQUEST)? as f32;
+    let gtt_sigma = req
+        .simulator_priors
+        .get("gtt_sigma")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or(axum::http::StatusCode::BAD_REQUEST)? as f32;
+    let docas_alpha_base = sanitize_f32(Some(lambda_plus * 10.0), 0.12, 0.01, 1.0);
+    let emotion_decay_rate = sanitize_f32(Some(lambda_minus), 0.04, 0.005, 0.5);
+    let trust_decay_rate = sanitize_f32(Some(leak_delta), 0.01, 0.001, 0.5);
+    let worldview_drift_rate = sanitize_f32(Some(gtt_sigma), 0.05, 0.01, 0.5);
+    let params = SimulationParams {
+        docas_alpha_base: Some(docas_alpha_base),
+        emotion_decay_rate: Some(emotion_decay_rate),
+        trust_decay_rate: Some(trust_decay_rate),
+        worldview_drift_rate: Some(worldview_drift_rate),
+        ..Default::default()
+    };
+    apply_live_intervention(params);
+    Ok(axum::Json(serde_json::json!({
+        "status": "applied",
+        "cohort_size_bucket": req.cohort_size_bucket,
+        "content_sha256": req.content_sha256,
+        "applied_params": {
+            "docas_alpha_base": docas_alpha_base,
+            "emotion_decay_rate": emotion_decay_rate,
+            "trust_decay_rate": trust_decay_rate,
+            "worldview_drift_rate": worldview_drift_rate,
+        }
+    })))
+}
+
 /// GET /api/live/status - Get current simulation status
 pub async fn get_status() -> axum::Json<serde_json::Value> {
     let paused = is_paused();

@@ -262,7 +262,7 @@ fn create_router(state: Arc<AppState>) -> Router {
                  font-src 'self' https://fonts.gstatic.com; \
                  img-src 'self' data: https: blob:; \
                  connect-src 'self' https: wss:; \
-                 frame-ancestors 'self' https://freshcredit.com https://app.freshcredit.com;"
+                 frame-ancestors 'self' https://freshcredit.com https://app.freshcredit.com https://app-staging.freshcredit.com;"
             } else {
                 "default-src 'self'; \
                  script-src 'self' 'wasm-unsafe-eval'; \
@@ -270,7 +270,7 @@ fn create_router(state: Arc<AppState>) -> Router {
                  font-src 'self' https://fonts.gstatic.com; \
                  img-src 'self' data: https: blob:; \
                  connect-src 'self' http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:* https: wss:; \
-                 frame-ancestors 'self' https://freshcredit.com https://app.freshcredit.com http://localhost:*;"
+                 frame-ancestors 'self' https://freshcredit.com https://app.freshcredit.com https://app-staging.freshcredit.com http://localhost:*;"
             }),
         ))
         .with_state(state)

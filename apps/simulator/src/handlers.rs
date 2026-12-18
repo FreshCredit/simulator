@@ -19,12 +19,28 @@ use crate::types::{AppState, IndexTemplate, MAX_BODY_SIZE, PROXY_TIMEOUT};
 // ============================================================================
 
 /// Main simulator page
-pub async fn index(State(_state): State<Arc<AppState>>) -> impl IntoResponse {
-    // Use empty string for same-origin proxy (most reliable for deployments)
-    // This ensures the frontend uses relative URLs that go through this UI service
-    // SEC-001: HTML escape the value to prevent XSS
+pub async fn index(
+    headers: axum::http::HeaderMap,
+    State(_state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    // Use empty string for same-origin proxy standalone, or allowlisted mount prefix
+    // when embedded inside a host app reverse-proxy (`/playground/simulator/module`).
+    let mount_prefix = headers
+        .get("x-simulator-base-path")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|p| *p == "/playground/simulator/module")
+        .unwrap_or("");
+    let (sim_service_url, base_href) = match mount_prefix {
+        "/playground/simulator/module" => (
+            "/playground/simulator/module".to_string(),
+            "/playground/simulator/module/".to_string(),
+        ),
+        _ => (String::new(), "/".to_string()),
+    };
     let template = IndexTemplate {
-        sim_service_url: html_escape::encode_safe("").to_string(),
+        sim_service_url,
+        base_href,
     };
     match template.render() {
         Ok(html) => Html(html).into_response(),
@@ -281,13 +297,38 @@ mod tests {
             sim_service_api_key: None,
             http_client: test_http_client(),
         });
-        let response = index(State(state)).await.into_response();
+        let response = index(axum::http::HeaderMap::new(), State(state))
+            .await
+            .into_response();
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), MAX_BODY_SIZE)
             .await
             .unwrap();
         let html = String::from_utf8(body.to_vec()).unwrap();
         assert!(html.contains("Agent Society Simulator"));
+        assert!(html.contains("<base href=\"/\">"));
+    }
+
+    #[tokio::test]
+    async fn test_index_handler_mounted_module_prefix() {
+        let state = Arc::new(AppState {
+            sim_service_url: "http://localhost:8082".to_string(),
+            sim_service_api_key: None,
+            http_client: test_http_client(),
+        });
+        let mut hdrs = axum::http::HeaderMap::new();
+        hdrs.insert(
+            "x-simulator-base-path",
+            axum::http::HeaderValue::from_static("/playground/simulator/module"),
+        );
+        let response = index(hdrs, State(state)).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), MAX_BODY_SIZE)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("<base href=\"/playground/simulator/module/\">"));
+        assert!(html.contains("data-sim-service-url=\"/playground/simulator/module\""));
     }
 
     #[tokio::test]

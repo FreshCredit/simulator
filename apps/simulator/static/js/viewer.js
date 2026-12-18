@@ -15,6 +15,16 @@
  */
 
 window.SIM_SERVICE_URL = window.SIM_SERVICE_URL || document.body?.dataset?.simServiceUrl || '';
+window.simCsrfHeaders = function(extra) {
+    const headers = Object.assign({}, extra || {});
+    if (typeof document !== 'undefined' && document.cookie) {
+        const match = document.cookie.split(';').map(c => c.trim()).find(c => c.startsWith('csrf_token='));
+        if (match) {
+            headers['X-CSRF-Token'] = decodeURIComponent(match.slice('csrf_token='.length));
+        }
+    }
+    return headers;
+};
 if (new URLSearchParams(window.location.search).get('embedded') === '1') {
     document.documentElement.classList.add('sim-embedded');
     document.addEventListener('DOMContentLoaded', function() {
@@ -3728,7 +3738,7 @@ const SimulatorViewer = (function() {
             try {
                 const response = await fetch(`${apiUrl}/api/live/speed`, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: window.simCsrfHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify({ factor })
                 });
                 if (response.ok) {
@@ -3763,7 +3773,7 @@ const SimulatorViewer = (function() {
         pause: async () => {
             const apiUrl = window.SIM_SERVICE_URL || '';
             try {
-                const response = await fetch(`${apiUrl}/api/live/pause`, { method: 'POST' });
+                const response = await fetch(`${apiUrl}/api/live/pause`, { method: 'POST', headers: window.simCsrfHeaders() });
                 if (response.ok) {
                     isSimulationPaused = true;
                     stopRenderLoop();
@@ -3778,7 +3788,7 @@ const SimulatorViewer = (function() {
         resume: async () => {
             const apiUrl = window.SIM_SERVICE_URL || '';
             try {
-                const response = await fetch(`${apiUrl}/api/live/resume`, { method: 'POST' });
+                const response = await fetch(`${apiUrl}/api/live/resume`, { method: 'POST', headers: window.simCsrfHeaders() });
                 if (response.ok) {
                     isSimulationPaused = false;
                     frameInterpStartTime = performance.now();
@@ -3796,7 +3806,7 @@ const SimulatorViewer = (function() {
             isSimulationPaused = false;
             const apiUrl = window.SIM_SERVICE_URL || '';
             try {
-                const response = await fetch(`${apiUrl}/api/live/stop`, { method: 'POST' });
+                const response = await fetch(`${apiUrl}/api/live/stop`, { method: 'POST', headers: window.simCsrfHeaders() });
                 if (response.ok) {
                     console.log('[Viewer] Simulation stopped');
                     return true;
@@ -3889,7 +3899,7 @@ const SimulatorViewer = (function() {
                 const apiUrl = window.SIM_SERVICE_URL || '';
                 const response = await fetch(`${apiUrl}/api/live/state/import`, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: window.simCsrfHeaders({ 'Content-Type': 'application/json' }),
                     body: text
                 });
                 
@@ -3932,7 +3942,7 @@ const SimulatorViewer = (function() {
                 
                 const response = await fetch(`${apiUrl}/api/live/restart`, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: window.simCsrfHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify(params)
                 });
                 

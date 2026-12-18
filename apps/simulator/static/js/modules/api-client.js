@@ -89,12 +89,16 @@ export class APIClient {
 
         for (let attempt = 0; attempt < this.config.retries; attempt++) {
             try {
+                const csrf = (typeof window !== 'undefined' && typeof window.simCsrfHeaders === 'function')
+                    ? window.simCsrfHeaders()
+                    : {};
                 const response = await fetch(url, {
                     ...options,
                     signal: controller.signal,
                     headers: {
                         Accept: 'application/json',
                         'Content-Type': 'application/json',
+                        ...csrf,
                         ...options.headers,
                     },
                 });

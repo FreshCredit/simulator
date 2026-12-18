@@ -453,6 +453,10 @@ fn build_live_routes(live_state: &LiveSimulationState) -> Router {
         .route("/live/stop", post(live::stop))
         .route("/live/restart", post(live::restart))
         .route("/live/intervention", post(live::live_intervention))
+        .route(
+            "/calibration/apply",
+            post(live::apply_pilot_calibration_bundle),
+        )
         .route("/live/status", get(live::get_status))
         .route("/live/state/export", get(live::export_state))
         .route("/live/state/import", post(live::import_state))
