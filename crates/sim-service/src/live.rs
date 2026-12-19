@@ -371,9 +371,9 @@ fn record_historical_metrics(state: &LiveSimulationState, sim: &Simulation) {
         gini_index: gini,
     };
     let mut hist = state.history.write();
-    hist.push(point);
-    if hist.len() > 500 {
-        hist.remove(0);
+    hist.push_back(point);
+    while hist.len() > 500 {
+        hist.pop_front();
     }
 }
 

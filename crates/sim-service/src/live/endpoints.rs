@@ -901,7 +901,7 @@ pub async fn export_state(
 ) -> axum::Json<SimulationStateExport> {
     let frame = state.current_frame.read().clone();
     let config = get_live_simulation_config();
-    let history = state.history.read().clone();
+    let history: Vec<HistoricalMetricPoint> = state.history.read().iter().cloned().collect();
 
     if let Some(frame) = frame {
         let export = SimulationStateExport {
@@ -991,7 +991,7 @@ pub async fn import_state(
         let keep_from = export.history.len() - MAX_HISTORY_FRAMES;
         export.history.drain(..keep_from);
     }
-    *state.history.write() = export.history.clone();
+    *state.history.write() = export.history.iter().cloned().collect();
 
     // Sanitize grid bounds, agent count, and float fields to prevent OOM DoS
     let clamped_w = export.config.environment.width.clamp(16, 256);

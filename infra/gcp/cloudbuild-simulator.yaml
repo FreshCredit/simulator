@@ -1,4 +1,4 @@
-# Standalone Simulator Cloud Build Configuration (`research/simulator`)
+# Standalone Simulator Cloud Build Configuration (`simulator`)
 substitutions:
   _REGISTRY: 'us-central1-docker.pkg.dev/freshcredit-app/freshcredit'
   _RUST_VERSION: '1.91-bookworm'

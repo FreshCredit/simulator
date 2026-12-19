@@ -5,6 +5,7 @@ use sim_core::Sex;
 
 use crate::ai::AiState;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -398,7 +399,7 @@ pub struct LiveSimulationState {
     /// AI service state (Gemini integration)
     pub ai_state: Arc<AiState>,
     /// Historical time-series metrics buffer
-    pub history: Arc<RwLock<Vec<HistoricalMetricPoint>>>,
+    pub history: Arc<RwLock<VecDeque<HistoricalMetricPoint>>>,
 }
 
 // TAG: surface=simulation owner=platform-team rule=GENERAL-001
@@ -410,7 +411,7 @@ impl LiveSimulationState {
             sender,
             current_frame: Arc::new(RwLock::new(None)),
             ai_state,
-            history: Arc::new(RwLock::new(Vec::new())),
+            history: Arc::new(RwLock::new(VecDeque::new())),
         }
     }
 
@@ -508,7 +509,7 @@ pub struct AiFrameBuffer {
     /// Maximum number of frames to keep in buffer
     pub max_frames: usize,
     /// Recent frames (oldest first, newest last)
-    pub frames: Arc<RwLock<Vec<AiSimulationFrame>>>,
+    pub frames: Arc<RwLock<VecDeque<AiSimulationFrame>>>,
 }
 
 impl AiFrameBuffer {
@@ -517,32 +518,34 @@ impl AiFrameBuffer {
     pub fn new(max_frames: usize) -> Self {
         Self {
             max_frames,
-            frames: Arc::new(RwLock::new(Vec::with_capacity(max_frames))),
+            frames: Arc::new(RwLock::new(VecDeque::with_capacity(max_frames))),
         }
     }
 
     /// Add a new frame to the buffer, evicting oldest if at capacity
     pub fn push(&self, frame: AiSimulationFrame) {
         let mut frames = self.frames.write();
-        if frames.len() >= self.max_frames {
-            frames.remove(0);
+        while frames.len() >= self.max_frames && self.max_frames > 0 {
+            frames.pop_front();
         }
         // TAG: surface=simulation owner=platform-team rule=GENERAL-001
-        frames.push(frame);
+        if self.max_frames > 0 {
+            frames.push_back(frame);
+        }
     }
 
     /// Get recent frames for context
     #[must_use]
     pub fn get_recent(&self, count: usize) -> Vec<AiSimulationFrame> {
         let frames = self.frames.read();
-        let start = frames.len().saturating_sub(count);
-        frames[start..].to_vec()
+        let skip = frames.len().saturating_sub(count);
+        frames.iter().skip(skip).cloned().collect()
     }
 
     /// Get all frames
     #[must_use]
     pub fn get_all(&self) -> Vec<AiSimulationFrame> {
-        self.frames.read().clone()
+        self.frames.read().iter().cloned().collect()
     }
 
     /// Get frame count

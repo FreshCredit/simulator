@@ -7,6 +7,13 @@ use tracing::{debug, info};
 
 use super::types::*;
 
+const MAX_TRACKED_PATTERN_EXECUTIONS: usize = 256;
+
+fn pattern_exec_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(8)))
+}
+
 // TAG: surface=simulation owner=research-team rule=SIM-001
 /// Executes experiment patterns
 #[derive(Debug)]
@@ -70,15 +77,43 @@ impl PatternExecutor {
 
         {
             let mut executions = self.executions.write().await;
+            if executions.len() >= MAX_TRACKED_PATTERN_EXECUTIONS
+                && !executions.contains_key(&pattern_id)
+            {
+                let finished_keys: Vec<String> = executions
+                    .iter()
+                    .filter(|(_, e)| {
+                        matches!(
+                            e.status,
+                            ExecutionStatus::Completed
+                                | ExecutionStatus::Cancelled
+                                | ExecutionStatus::Failed
+                        )
+                    })
+                    .take(executions.len() / 4 + 1)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in finished_keys {
+                    executions.remove(&k);
+                }
+                if executions.len() >= MAX_TRACKED_PATTERN_EXECUTIONS {
+                    if let Some(oldest) = executions.keys().next().cloned() {
+                        executions.remove(&oldest);
+                    }
+                }
+            }
             executions.insert(pattern_id.clone(), execution);
         }
 
-        // Start execution in background
+        // Start execution in background bounded by PATTERN_EXEC_SEM(8)
         let executor_clone = self.clone();
         let pattern_id_clone = pattern_id.clone();
         let config_clone = request.config.clone();
 
         tokio::spawn(async move {
+            let Ok(_permit) = Arc::clone(pattern_exec_semaphore()).acquire_owned().await else {
+                return;
+            };
             executor_clone
                 .run_executions(pattern_id_clone, config_clone, run_configs)
                 .await;

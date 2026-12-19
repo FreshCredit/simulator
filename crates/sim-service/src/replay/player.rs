@@ -317,6 +317,9 @@ impl ReplayPlayer {
     }
 }
 
+/// Maximum tracked replay players before oldest-key eviction
+const MAX_REPLAY_PLAYERS: usize = 256;
+
 /// Player manager for multiple replay sessions
 #[derive(Debug)]
 pub struct PlayerManager {
@@ -339,11 +342,17 @@ impl PlayerManager {
         session_id: impl Into<String>,
         session: ReplaySession,
     ) -> mpsc::Receiver<ReplayFrame> {
+        let sid = session_id.into();
         let (tx, rx) = mpsc::channel(100);
         let player = ReplayPlayer::new(session, tx);
 
         let mut players = self.players.write().await;
-        players.insert(session_id.into(), player);
+        if players.len() >= MAX_REPLAY_PLAYERS && !players.contains_key(&sid) {
+            if let Some(evict_id) = players.keys().next().cloned() {
+                players.remove(&evict_id);
+            }
+        }
+        players.insert(sid, player);
 
         rx
     }

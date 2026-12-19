@@ -2,10 +2,14 @@ version: 1.0.0
 profile: "rust"
 pallets:
   - "core"
+  - "research"
 languages: ["rust"]
 root_allow_dirs:
-  - "crates"
   - "apps"
+  - "crates"
+  - "infra"
+  - "scripts"
+  - "spec"
 exclude:
   - "**/target/**"
   - "**/.ais/**"
