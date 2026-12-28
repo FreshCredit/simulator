@@ -25,6 +25,7 @@ use axum::{
 use clap::Parser;
 use std::sync::Arc;
 use tokio::net::TcpListener;
+use tower_http::compression::predicate::Predicate;
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -240,6 +241,24 @@ fn create_router(state: Arc<AppState>) -> Router {
     router
         // Static files (CSS, JS) with >= 30-day success-only Cache-Control
         .nest("/static", static_router)
+        .layer(
+            tower_http::compression::CompressionLayer::new()
+                .quality(tower_http::compression::CompressionLevel::Fastest)
+                .compress_when(
+                    tower_http::compression::predicate::DefaultPredicate::new()
+                        .and(tower_http::compression::predicate::SizeAbove::new(256))
+                        .and(
+                            tower_http::compression::predicate::NotForContentType::const_new(
+                                "video/",
+                            ),
+                        )
+                        .and(
+                            tower_http::compression::predicate::NotForContentType::const_new(
+                                "application/wasm",
+                            ),
+                        ),
+                ),
+        )
         .layer(cors)
         // P1-SECURITY: Allow this service to be embedded as a credentialless
         // cross-origin iframe from the staging/production web app.

@@ -31,6 +31,7 @@ use axum::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
+use tower_http::compression::predicate::Predicate;
 use tower_http::cors::CorsLayer;
 use tracing::info;
 
@@ -386,6 +387,24 @@ fn create_router_with_config_and_auth(
         .layer(axum::extract::DefaultBodyLimit::max(
             MAX_SIM_SERVICE_BODY_BYTES,
         ))
+        .layer(
+            tower_http::compression::CompressionLayer::new()
+                .quality(tower_http::compression::CompressionLevel::Fastest)
+                .compress_when(
+                    tower_http::compression::predicate::DefaultPredicate::new()
+                        .and(tower_http::compression::predicate::SizeAbove::new(256))
+                        .and(
+                            tower_http::compression::predicate::NotForContentType::const_new(
+                                "video/",
+                            ),
+                        )
+                        .and(
+                            tower_http::compression::predicate::NotForContentType::const_new(
+                                "application/wasm",
+                            ),
+                        ),
+                ),
+        )
         .layer(cors)
 }
 
